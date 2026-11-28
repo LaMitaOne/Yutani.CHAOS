@@ -52,10 +52,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
       
 *C.H.A.O.S. running on an ASUS ZenScreen OLED at 1% brightness (drawing just 2–3 watts)     
 — one-click **Send to Monitor** coming in the next update ;)*     
-*(or maybe it's already hiding in here right on my 1-year GitHub anniversary...(vcl flowmotion upload)      
-and maybe even a little more than just Send to Monitor :D)*       
-      
-            
+                  
 ## 🚧 Work in Progress / Roadmap    
      
 - **AI API & Lip-Sync Integration:** Connecting an OpenAI-compatible REST bridge (`/v1/chat/completions` supporting local Ollama / `llama.cpp` as well as free cloud APIs) paired with real-time audio-driven jaw/lip-sync (`MouthOpen`) and optional offline speech recognition (**Vosk**) + neural TTS (**Piper** / `MiniAudio4Delphi`).
