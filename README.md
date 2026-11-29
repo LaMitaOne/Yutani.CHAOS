@@ -18,6 +18,7 @@ The first Delphian lifeform :D
             
 Looking at this now…   
 those 4 days of fighting with compute shaders before seeing the first pixel were absolutely worth it.    
+(Now i wish I*d have an ai capable laptop :P)   
      
 
 
