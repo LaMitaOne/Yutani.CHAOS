@@ -38,7 +38,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 ## ✨ Key Features      
     
 - **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 7 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
-- **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com) speech-to-text, [`PiperTTS4Delphi`](https://github.com) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
+- **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com/LaMitaOne/Vosk4Delphi) speech-to-text, [`PiperTTS4Delphi`](https://github.com/LaMitaOne/PiperTTS4Delphi) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
 - **Autonomous AI & Living Expression:** Zero-dependency REST bridge for local LLMs (Ollama / LM Studio) or cloud APIs (`OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).   
 - **3D Mesh Loader & Presets:** Load custom `.glb` / `.obj` heads and inner cores with live X/Y/Z rotation sliders, eye part tagging, and persistent INI presets.  
 - **Multi-Monitor & Desktop Integration:** DPI-aware monitor switching, click-through topmost transparency, Skia desktop `AliveHighlighter`, and live Windows Taskbar / `Alt+Tab` hologram previews.     
