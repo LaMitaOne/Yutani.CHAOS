@@ -109,9 +109,8 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
 - **[Skia FlowMotion](https://github.com/LaMitaOne/skia-flowmotion)** (spring physics & the autonomous *AliveHighlighter* companion)    
 - **[Yutani.NanoFog](https://github.com/LaMitaOne/Yutani-Building-better-worlds)** & **[Yutani Particle Engine](https://github.com/LaMitaOne/Yutani-Particle-Engine)** (high-count particle simulation & morphing)    
 - **[GPU Particle Engine](https://github.com/LaMitaOne/Yutani-GPU-Particles)** (native Raylib / OpenGL compute & instanced rendering pipeline)    
-- **[Skia GPU Liquid](https://github.com/LaMitaOne/Skia-GPU-Liquid)** & **[Skia Holo Intro](https://github.com/LaMitaOne/Yutani-Skia-Holographic-Splash)** (custom GLSL shaders, glow, falloff & hologram aesthetics)    
-          
-    
+- **[Skia GPU Liquid](https://github.com/LaMitaOne/Skia-GPU-Liquid)** & **[Skia Holo Intro](https://github.com/LaMitaOne/Yutani-Skia-Holographic-Splash)** (custom GLSL shaders, glow, falloff & hologram aesthetics)              
+
 ---    
          
 ## 📝 Changelog       
@@ -205,8 +204,10 @@ includes:
 - uSkiaAliveHighlighter out of https://github.com/LaMitaOne/skia-flowmotion   
 - [Vosk (`libvosk.dll`)](https://github.com/alphacep/vosk-api) – Copyright Alpha Cephei Inc., Apache License 2.0      
 - [Sherpa-ONNX (`sherpa-onnx-c-api.dll`, `onnxruntime.dll`)](https://github.com/k2-fsa/sherpa-onnx) – Copyright Xiaomi Corporation / k2-fsa, Apache License 2.0 (MIT for ONNX Runtime)          
-- MiniAudio for Delphi https://github.com/LaMitaOne/MiniAudio4Delphi    
-- Yutani GPU Info https://github.com/LaMitaOne/Yutani-GPUInfo     
+- Yutani GPU Info https://github.com/LaMitaOne/Yutani-GPUInfo   
+- **[MiniAudio for Delphi (3D Spatial Audio, MP3/WAV/FLAC & DSP)](https://github.com/LaMitaOne/MiniAudio4Delphi)**     
+- **[Piper Text-to-Speech (TTS Sherpa-ONNX) for Delphi](https://github.com/LaMitaOne/PiperTTS4Delphi)**    
+- **[Vosk Speech-to-Text (STT) for Delphi](https://github.com/LaMitaOne/Vosk4Delphi)**          
     
 and some day maybe...     
 -Skia GPU Alive Particle Components     
