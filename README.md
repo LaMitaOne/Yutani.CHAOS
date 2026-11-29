@@ -13,6 +13,8 @@ Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs na
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/259fb660-3919-4576-8c8f-2a39fddffe42" />
      
 https://github.com/user-attachments/assets/ea00aa21-54c7-4403-a10e-86d1bb049e98
+
+The first Delphian lifeform :D    
             
 Looking at this now…   
 those 4 days of fighting with compute shaders before seeing the first pixel were absolutely worth it.    
