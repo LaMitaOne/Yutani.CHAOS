@@ -1,18 +1,19 @@
-# Yutani C.H.A.O.S. – GPU Edition  v0.42
+# Yutani C.H.A.O.S. – GPU Edition  v0.50
            
 > 😼😵‍💫 *Waves hand* — You want to click on that **⭐ Star** button... you really want to click on that star...       
 > *Damn, the Force doesn't work online :P*     
        
-**An ultra-lightweight, GPU-accelerated 3D holographic AI desktop overlay written in Delphi (FireMonkey + Skia4Delphi + OpenGL 4.3 Compute Shaders).**  
+**An ultra-lightweight, GPU-accelerated 3D holographic AI desktop companion written in Delphi (FireMonkey + Skia4Delphi + OpenGL 4.3 Compute Shaders).**
      
-Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows with virtually zero system overhead—making it ideal as an **always-on AI companion** and **interactive visual desktop canvas**.  
+Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows at **~50 MB RAM** with virtually zero system overhead—combining up to **2,000,000 real-time compute particles** with **offline speech recognition (Vosk STT)**, **neural text-to-speech (Piper / Sherpa-ONNX & SAPI)**, **autonomous moods**, and **interactive GPU touch effects**.      
      
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani.CHAOS)  
      
       
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/259fb660-3919-4576-8c8f-2a39fddffe42" />
-<img height="350" alt="b6pwb1" src="https://github.com/user-attachments/assets/d682b365-ae38-424a-a412-946e67bdbf4b" />
-      
+     
+https://github.com/user-attachments/assets/ea00aa21-54c7-4403-a10e-86d1bb049e98
+            
 Looking at this now…   
 those 4 days of fighting with compute shaders before seeing the first pixel were absolutely worth it.    
      
@@ -33,6 +34,11 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
           
 ## ✨ Key Features      
     
+- **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 7 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
+- **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com) speech-to-text, [`PiperTTS4Delphi`](https://github.com) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
+- **Autonomous AI & Living Expression:** Zero-dependency REST bridge for local LLMs (Ollama / LM Studio) or cloud APIs (`OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).   
+- **3D Mesh Loader & Presets:** Load custom `.glb` / `.obj` heads and inner cores with live X/Y/Z rotation sliders, eye part tagging, and persistent INI presets.  
+- **Multi-Monitor & Desktop Integration:** DPI-aware monitor switching, click-through topmost transparency, Skia desktop `AliveHighlighter`, and live Windows Taskbar / `Alt+Tab` hologram previews.     
 - **100% GPU Particle Simulation & Splatting:** Spring-damper physics, 3D perspective projection, normal-based rim lighting, volumetric depth shading, and soft radial glow splatting executed directly Inside OpenGL 4.3 Compute Shaders (`SSBO` + coherent `imageLoad`/`imageStore`).   
 - **Interactive 3D Cursor Force-Field (`MouseForceField`):** Passing the mouse cursor through the hologram radially displaces, swirls, and gently depresses particles in 3D depth before smoothly springing them back into shape—working seamlessly even in full click-through mode.
 - **Organic Liveliness (`IdleLifeMotion` & `NaturalBlinking`):** Combines global cursor tracking (`GetCursorPos`) with multi-frequency idle breathing drift, subtle saccadic micro-glances when the cursor is stationary, and randomized natural blink intervals with occasional double-blinks.   
@@ -51,11 +57,9 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 <img width="1280" height="591" alt="photo_2026-11-27_07-55-24" src="https://github.com/user-attachments/assets/7a7ae0f6-6d02-438d-8f1e-018ab4a6bb7c" />
       
 *C.H.A.O.S. running on an ASUS ZenScreen OLED at 1% brightness (drawing just 2–3 watts)     
-— one-click **Send to Monitor** coming in the next update ;)*     
                   
 ## 🚧 Work in Progress / Roadmap    
      
-- **AI API & Lip-Sync Integration:** Connecting an OpenAI-compatible REST bridge (`/v1/chat/completions` supporting local Ollama / `llama.cpp` as well as free cloud APIs) paired with real-time audio-driven jaw/lip-sync (`MouthOpen`) and optional offline speech recognition (**Vosk**) + neural TTS (**Piper** / `MiniAudio4Delphi`).
 - **Self-Reflection & Embodied Avatar Control:** Giving the AI direct runtime control over its own visual appearance—switching meshes (`angelica.glb`, `cyberhead`, etc.), hologram styles, colors, emotions, and `HeadLook` / `EyeLook` vectors to express context and mood.
 - **Expanded Fullscreen Desktop Overlay Drawing & Writing:** Extending the decoupled `DirtyRect` fullscreen overlay layer so the AI can draw callouts, annotations, arrows, and live desktop hints directly alongside `TAliveHighlighter`.
 - **Mobile Version:** Trying to get it running on...old...phones :D.    
@@ -78,17 +82,21 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
      
 ---     
      
-## 🧩 Project Architecture  
-     
-- `Yutani.Chaos.Skia.GPU.pas` — Offscreen OpenGL 4.3 context, compute shaders (`PARTICLE_SRC`, `HOLO_PARTICLE_SRC`, `CLEAR_SRC`, `BLUR_SRC`), dual-PBO readback, preset serialization, and `TSkChaos` component.  
-- `Yutani.MeshLoader.pas` — Zero-dependency `.glb` (glTF 2.0) and `.obj` parser with scene-graph transforms, sub-mesh filtering, normal calculation, and blend-shape support.  
-- `Yutani.PhotoTo3D.pas` — 2D portrait-to-3D point-cloud pipeline with Sobel depth-gradient normals and hybrid stitching.  
-- `uSkiaCustomThreadedBase.pas` — High-precision QPC background render thread with hybrid `Sleep`/spin-wait pacing, `RealFPS` counter, and Adaptive Idle-FPS controller.  
-- `uSkiaAliveHighlighter.pas` — Organic Skia energy-trail screen highlighter driven directly from the overlay canvas.  
-- `uControls.pas` — Runtime-generated tabbed control form (`Appearance / Shader`, `Mesh & Sources`, `Inner Core / Brain`, `Photo`, `Face / Animation`, `Desktop Overlay`, `System / Performance`).  
-- `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.  
-- `Unit1.pas` — Transparent, click-through desktop host window.  
-      
+## 🧩 Project Architecture     
+    
+- `Yutani.Chaos.Skia.GPU.pas` — Offscreen OpenGL 4.3 context, compute shaders (`PARTICLE_SRC`, `HOLO_PARTICLE_SRC`, `CLEAR_SRC`, `BLUR_SRC`), dual-PBO readback, speech-reactive lip-slit forcefield, living eye blink/look-around, 3D mesh rotation, preset serialization, and `TSkChaos` component.
+- `Yutani.AI.Client.pas` — Asynchronous REST client for OpenAI-compatible LLMs (local Ollama / LM Studio or OpenRouter) with persistent `ai.ini` config and mood/gesture tag parsing (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).
+- `Yutani.Audio.Vosk.pas` — Native offline Speech-to-Text (`libvosk`) wrapper with real-time partial/final transcription, wake-word filtering, and microphone RMS lip-sync capture.
+- `Yutani.Audio.PiperTTS.pas` — Non-blocking neural Text-to-Speech (`Sherpa-ONNX` / Piper) wrapper with automatic Windows SAPI fallback and live voice amplitude output.
+- `Yutani.GPUInfo.pas` — Live GPU hardware detection and 15 ms OpenGL compute benchmark diagnostics.
+- `Yutani.MeshLoader.pas` — Zero-dependency `.glb` (glTF 2.0) and `.obj` parser with scene-graph transforms, sub-mesh filtering, normal calculation, and blend-shape support.
+- `Yutani.PhotoTo3D.pas` — 2D portrait-to-3D point-cloud pipeline with Sobel depth-gradient normals and hybrid stitching.
+- `uSkiaCustomThreadedBase.pas` — High-precision QPC background render thread with hybrid `Sleep`/spin-wait pacing, `RealFPS` counter, and Adaptive Idle-FPS controller.
+- `uSkiaAliveHighlighter.pas` — Organic Skia energy-trail screen highlighter driven directly from the overlay canvas.
+- `uControls.pas` — Runtime-generated tabbed control form (`Appearance`, `Mesh`, `Photo`, `Face / Animation`, `AI & Voice`, `Direct Speak`, `Config`, `Info / Debug`).
+- `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.
+- `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with live Windows Taskbar / `Alt+Tab` DWM hologram previews.
+             
 
 🖥️ Finally, a real purpose for those tiny secondary screens built into laptops (ThinkBook Plus Gen3, ZenBook ScreenPad & co.)        
                
@@ -104,7 +112,22 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
     
 ---    
          
-## 📝 Changelog     
+## 📝 Changelog       
+     
+# v0.5.0 – The "Interactive Voice, AI & Touch" (or "I'm taking a break a few days") Update    
+     
+Instead of actually taking a break, CHAOS just learned how to listen, think, talk back, blink, rotate in 3D, change its mood on its own.    
+    
+### What's New      
+* **TouchEffects (GPU Shader):** 4 smooth interactive modes (`Forcefield`, `Glow`, `ColorFade`, `Ripple`) with custom accent color picker and automatic INI preset saving.   
+* **Multi-Monitor Support:** One-click `Send to Monitor` with DPI-aware positioning for secondary displays, portable OLEDs, or projectors.   
+* **Async AI Client & Autonomous Moods (`Yutani.AI.Client.pas`):** Zero-dependency REST bridge for OpenAI-compatible endpoints (local Ollama / LM Studio or cloud APIs like OpenRouter), a master **Enable AI (LLM)** toggle, and live gesture/emotion triggers (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`) that dynamically shift CHAOS's visual state. (damn, my ryzen4500u cant handle a Little ai).   
+* **Offline Speech-to-Text (`Vosk4Delphi` / `Yutani.Audio.Vosk.pas`):** Lightweight native `libvosk` wrapper for real-time offline voice recognition without Python overhead, optional wake-word activation, and an OBS-style **Mic Lip-Sync Only** mode.  
+* **Neural Text-to-Speech & Direct Speak (`PiperTTS4Delphi` / `Yutani.Audio.PiperTTS.pas`):** Non-blocking `Sherpa-ONNX` / Piper TTS integration (supports GLaDOS, Amy, and 100+ offline voices) with automatic Windows SAPI fallback and a dedicated **Direct Speak** tab for instant offline TTS without an LLM.  
+* **Speech Forcefield Mouth & Living Eyes (Compute Shader):** Adjustable lip-slit forcefield (`Mouth Y`, `Mouth Force`, `Mouth Width` + live `Test TTS` button) paired with natural eye blinking, subtle look-around motion, and an `Eye Brightness` control.   
+* **3D Mesh Rotation & 2M Particle Cap:** Live X/Y/Z rotation sliders for both the main mesh and inner core (saved per preset), plus an expanded particle budget up to **2,000,000** GPU particles.  
+* **New Shader Styles & Desktop Integration:** Added `Darkmode` and `Cartoon` shader Presets(some more to do on those & Solid), Skia desktop `AliveHighlighter` overlay, and live hologram rendering in Windows Taskbar / `Alt+Tab` previews.  
+     
      
 ### v0.42 — Visuals & Organic Liveliness       
       
