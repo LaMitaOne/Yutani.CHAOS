@@ -5,7 +5,7 @@
        
 **An ultra-lightweight, GPU-accelerated 3D holographic AI desktop companion written in Delphi (FireMonkey + Skia4Delphi + OpenGL 4.3 Compute Shaders).**
      
-Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows at **~50 MB RAM** with virtually zero system overhead—combining up to **2,000,000 real-time compute particles** with **offline speech recognition (Vosk STT)**, **neural text-to-speech (Piper / Sherpa-ONNX & SAPI)**, **autonomous moods**, and **interactive GPU touch effects**.      
+Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows at **~150 MB RAM** with virtually zero system overhead—combining up to **2,000,000 real-time compute particles** with **offline speech recognition (Vosk STT)**, **neural text-to-speech (Piper / Sherpa-ONNX & SAPI)**, **autonomous moods**, and **interactive GPU touch effects**.      
      
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani.CHAOS)  
      
