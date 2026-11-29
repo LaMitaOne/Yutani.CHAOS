@@ -1,6 +1,6 @@
-unit Yutani.Chaos.Skia.GPU;
+﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
- *  Yutani C.H.A.O.S. Skia GPU v0.43 - Holographic AI Desktop Overlay
+ *  Yutani C.H.A.O.S. Skia GPU v0.50 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
  *  Module : Yutani.Chaos.Skia.GPU
  *  Type   : GPU-Accelerated Holographic AI Interface & Desktop Canvas
@@ -36,15 +36,18 @@ interface
 uses
   Winapi.Windows, System.SysUtils, System.Types, System.Classes, System.Math,
   System.Math.Vectors, System.UITypes, System.SyncObjs, System.IniFiles,
-  System.IOUtils, System.Generics.Collections, FMX.Types, FMX.Controls,
-  FMX.Graphics, FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia,
+  System.IOUtils, System.Generics.Collections, System.Threading, FMX.Types,
+  FMX.Controls, FMX.Graphics, FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia,
   uSkiaCustomThreadedBase, uSkiaAliveHighlighter, Yutani.MeshLoader,
   Yutani.PhotoTo3D, Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo;
 
 const
   CHAOS_WIDTH = 236;
   CHAOS_HEIGHT = 252;
-  PARTICLE_MAX = 500000;
+  { Raised to 2,000,000: the budget slider in the panel now reaches up to
+    the full 2 M limit (SSBO alloc follows PARTICLE_MAX, so the GPU-side
+    pool simply grows; the tier recommendation logic is untouched). }
+  PARTICLE_MAX = 2000000;
   DEFAULT_PARTICLE_BUDGET = 250000;
   SSBO_PARTICLE_SIZE = 52;
   DEPTH_MAP_STEP = 10;
@@ -130,8 +133,12 @@ type
   TEmotionMode = (emNeutral, emThinking, emHappy, emAlert);
 
   { Switchable material / colour mode for the hologram renderer. The five
-    styles map 1:1 onto the uHoloStyle values the shader branches on. }
-  THoloStyle = (hsHologram, hsAndroidCircuit, hsCyberMatrix, hsBlueprint, hsSolid);
+    styles map 1:1 onto the uHoloStyle values the shader branches on.
+    Two new members extend the tail (their Ord values 5 / 6 match the new
+    shader branches): hsDarkmode = bioluminescent dark surface with the
+    full HDR glow kept for eyes / inner core / speech, hsCartoon =
+    cel-shaded quantized lighting with an ink outline at grazing edges. }
+  THoloStyle = (hsHologram, hsAndroidCircuit, hsCyberMatrix, hsBlueprint, hsSolid, hsDarkmode, hsCartoon);
 
   { Selectable touch effect style. The Ord values map 1:1 onto the
     uTouchEffectStyle values the holo shader branches on:
@@ -530,6 +537,26 @@ type
     FStepFilter: Integer;
     FParticleSize: Single;
     FGlowIntensity: Single;
+    { Eye brightness multiplier (panel's Mesh tab slider): scales ONLY the
+      isEye particles' base intensity in the holo shader, so glowing eyes
+      can be tuned 0.1 .. 2.5 without touching the shell / core look. }
+    FEyeBrightness: Single;
+    { Speech forcefield mouth height in head-local units (-0.25 .. +0.35,
+      default 0.09): feeds uSpeechYOffset so the mouth forcefield centre
+      can be moved up (bust) or down (full head) per .glb model without
+      re-rendering anything. }
+    FSpeechYOffset: Single;
+    { v0.5.0 - lip-slit forcefield tuning pair beside SpeechYOffset:
+      MouthForce (0.0 .. 2.0, default 0.45) scales the vertical lip
+      impulse and (capped at 1.0) the spring softening - how HARD the
+      lips press apart while speaking. MouthWidth (0.08 .. 0.60, default
+      0.24) is the lip slit's horizontal extent: smaller = narrow mouth,
+      larger = wide lip slit; the shader divides 0.06 by it so the X
+      falloff tightens as the mouth narrows. Both feed the compute
+      shader as uMouthForce / uMouthWidth and round-trip through the
+      [Face] INI section. }
+    FMouthForce: Single;
+    FMouthWidth: Single;
     FRimLightStrength: Single;
     FHoloAlpha: Single;
     FJitterAmount: Single;
@@ -544,6 +571,15 @@ type
     FInnerCoreScale: Single;
     FInnerCoreOffsetY: Single;
     FInnerCoreBudget: Cardinal;
+    { Package D - 3D rotation of the two meshes, in DEGREES (-180 .. +180,
+      default 0): Sketchfab .glb exports frequently arrive pre-rotated by
+      90 / 180 degrees around one axis, so the panel exposes one euler
+      triplet per mesh. HeadRot* spins the whole outer cloud around the
+      head centre; CoreRot* spins the custom inner core around its own
+      placed centre. Setters rotate the live target positions through
+      UpdateRotatedTargets (no mesh reload, no re-forming animation). }
+    FHeadRotX, FHeadRotY, FHeadRotZ: Single;
+    FCoreRotX, FCoreRotY, FCoreRotZ: Single;
     { Slice markers of the custom inner core inside FParticleCPU, written
       by BuildMeshTargets (FInnerCoreCount = 0 while no core is emitted):
       UpdateInnerCoreTargets rewrites exactly this index range when scale
@@ -605,6 +641,15 @@ type
       uHeadSize (vec4 each, .w unused) define the head-local coordinate
       frame the mouth mask is evaluated in. }
     FLocH_MouthOpen, FLocH_EyeOpeness, FLocH_HeadCenter, FLocH_HeadSize: Integer;
+    { Location of uEyeBrightness (the eye-particles' brightness multiplier). }
+    FLocH_EyeBrightness: Integer;
+    { Locations of the speech forcefield mouth height and the holo-side
+      emotion id (mouth-corner modulation). }
+    FLocH_SpeechYOffset, FLocH_EmotionMode: Integer;
+    { v0.5.0 - locations of the lip-slit forcefield tuning pair
+      (uMouthForce / uMouthWidth), uploaded per holo frame like
+      uSpeechYOffset. }
+    FLocH_MouthForce, FLocH_MouthWidth: Integer;
     { Location of uCustomInnerMesh: 1 while a custom inner-core mesh is
       loaded, 0 for the procedural inner layer. }
     FLocH_CustomInnerMesh: Integer;
@@ -633,6 +678,11 @@ type
       the pipeline's own events marshal into it. }
     FAIClient: TYutaniAIClient;
     FVoicePipeline: TYutaniVoicePipeline;
+    { v0.5.0 - LLM master switch (default True): while False, AskAI drops
+      incoming chat requests BEFORE touching the client, so offline demos
+      never surface HTTP-429 quota errors. SpeakVoice / Direct Speak stay
+      fully functional - the guard only fences the LLM chat path. }
+    FAiEnabled: Boolean;
     { Two INDEPENDENT voice toggles (one master switch was too coarse):
       TTS = ma_engine + PiperTTS only, STT = capture device + Vosk only.
       Both off keep the pipeline away entirely - pure text chat. }
@@ -691,6 +741,15 @@ type
       event. Missing Vosk / piper files degrade gracefully (STT off, SAPI
       fallback) - Setup only raises on a genuinely broken microphone. }
     procedure SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
+    { Non-blocking wrapper around ActivatePendingVoice: SetupVoicePipeline
+      (the piper ONNX model load is the heavy part, multi-second on big
+      voices) runs on a background thread while the avatar keeps forming /
+      idling on the render thread; the completion notice is queued to the
+      main thread via TThread.Queue so the spawn animation never stutters.
+      Serialized through the unit-level VoiceInitLock (see implementation
+      var section) so concurrent activations cannot race the Setup call.
+      (Declaration lives in the PUBLIC section below - uControls drives
+      the async path directly from the AI & Voice / Direct Speak tabs.) }
     { Piper sidecar resolution: tokens.txt / espeak-ng-data / lexicon.txt
       beside the onnx, then beside its parent folder (nested voice layout). }
     procedure ResolvePiperSidecars(const AOnnxPath, AOnnxFolder: string; out ATokens, AEspeak, ALexicon: string);
@@ -710,6 +769,15 @@ type
     procedure SetStepFilter(const Value: Integer);
     procedure SetParticleSize(const Value: Single);
     procedure SetGlowIntensity(const Value: Single);
+    { EyeBrightness setter: clamps 0.1 .. 2.5 (the panel slider range). }
+    procedure SetEyeBrightness(const Value: Single);
+    { SpeechYOffset setter: clamps -0.25 .. +0.35 (the panel slider range). }
+    procedure SetSpeechYOffset(const Value: Single);
+    { v0.5.0 - mouth force / width setters: plain clamps, values are pure
+      shader uniforms (no rebuild, no retarget - the compute shader reads
+      them fresh every frame). }
+    procedure SetMouthForce(const Value: Single);
+    procedure SetMouthWidth(const Value: Single);
     procedure SetRimLightStrength(const Value: Single);
     procedure SetHoloAlpha(const Value: Single);
     procedure SetJitterAmount(const Value: Single);
@@ -729,6 +797,20 @@ type
       restarting the forming animation. No-op unless a custom core mesh
       with points is active. }
     procedure UpdateInnerCoreTargets;
+    { Package D - live retarget of BOTH rotation groups: rewrites the outer
+      cloud's and the custom core's TX/TY/TZ under the data lock (head:
+      rotate around FHeadCenter; core: rotate around its placed centre),
+      then flags the SSBO for the deferred upload. The shader's spring
+      physics eases every particle to its rotated goal, so the whole
+      avatar visibly swings into the new orientation - no mesh reload,
+      no forming scanline. }
+    procedure UpdateRotatedTargets;
+    procedure SetHeadRotX(const Value: Single);
+    procedure SetHeadRotY(const Value: Single);
+    procedure SetHeadRotZ(const Value: Single);
+    procedure SetCoreRotX(const Value: Single);
+    procedure SetCoreRotY(const Value: Single);
+    procedure SetCoreRotZ(const Value: Single);
     procedure SetInnerCoreBudget(const Value: Cardinal);
     procedure SetParticleBudget(const Value: Cardinal);
     procedure SetNeckPivotRatio(const Value: Single);
@@ -939,6 +1021,18 @@ type
     { GPU detection snapshot filled once after InitOffscreenGL (the panel's
       GPU & SYSTEM INFO section reads it live). }
     property GpuInfoText: string read FGpuInfoText;
+    { Package D - Second-Life-style "Prims Used" statistics line for the
+      Info / Debug tab: objects (outer mesh + custom core, if loaded),
+      vertex and triangle counts of the loaded meshes, and the live
+      particle count against the configured budget cap. Formatted as
+      'Objects: 2 | Verts: 48.2k | Tris: 91.4k | Particles: 350k / 2.0M'.
+      Verts / Tris read the loader results' raw counts (0 when no mesh /
+      photo-depth source is active), Particles the live GPU count. }
+    function PrimsUsedText: string;
+    { Raw GPU renderer string (first line of GpuInfoText) for the panel's
+      live GPU-stats preset: the spoken demo line names the ACTUAL detected
+      GPU instead of a placeholder. }
+    property GpuRendererName: string read FGpuCaps.Renderer;
     { GPU-recommended particle budget (GpuInfoText's companion value);
       0 while no detection ran or the benchmark failed. }
     property GpuRecommendedParticles: Integer read FGpuRecommendedParticles;
@@ -947,15 +1041,35 @@ type
     property VoiceSttEnabled: Boolean read FVoiceSttEnabled write SetVoiceSttEnabled;
     property VoicePipeline: TYutaniVoicePipeline read FVoicePipeline;
     property AIClient: TYutaniAIClient read FAIClient;
+    { v0.5.0 - LLM master switch: False makes AskAI ignore incoming chat
+      requests (offline demos without HTTP-429 quota noise); voice /
+      direct speak are unaffected. Mirrors the panel's "Enable AI (LLM
+      Chat)" checkbox, persisted in ai.ini [AI] Enabled. }
+    property AiEnabled: Boolean read FAiEnabled write FAiEnabled default True;
     { Explicit pipeline activation entry point for the panel: sets the
       pending flag and immediately tries SetupVoicePipeline with the given
       model paths (empty strings fall back to what the INI last stored),
       so toggling the master switch takes effect without an app restart.
       Public because uControls drives it from the AI & Voice tab. }
     procedure ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
+    { Non-blocking wrapper around ActivatePendingVoice: SetupVoicePipeline
+      (the piper ONNX model load is the heavy part, multi-second on big
+      voices) runs on a background thread while the avatar keeps forming /
+      idling on the render thread; the completion notice is queued to the
+      main thread via TThread.Queue so the spawn animation never stutters.
+      Serialized through the unit-level VoiceInitLock (see implementation
+      var section) so concurrent activations cannot race the Setup call.
+      Public (moved from private): uControls drives this async activation
+      directly, e.g. when the Direct Speak tab warms the voice up before
+      the first Speak press. }
+    procedure ActivatePendingVoiceAsync(const AVoskModelDir: string = ''; const APiperVoice: string = '');
     { Makes the avatar say something through the piper/SAPI voice; no-op
       while no pipeline exists. }
     procedure SpeakVoice(const AText: string);
+    { Package D - Stop: asks the voice pipeline to halt the current
+      speech and resets the speaking status + mouth. Public for the
+      Direct Speak tab's Stop button. }
+    procedure StopSpeaking;
     property State: TChaosState read FState;
     property MouthState: TMouthState read FMouthState write SetMouthState;
     property EyeState: TEyeState read FEyeState write SetEyeState;
@@ -1015,12 +1129,30 @@ type
       the entire desktop. Empty rect while the entity is idle. }
     function HighlighterDirtyRect: TRect;
     property ParticleBudget: Cardinal read FParticleBudget write SetParticleBudget;
+    { Live count of particles currently on the GPU (clamped by the budget):
+      read-only snapshot for the panel's GPU-stats preset - "three hundred
+      fifty thousand GPU particles" demos read the REAL number instead of a
+      hard-coded marketing figure. }
+    property ParticleCount: Cardinal read FParticleCount;
     { Switchable visual style and live tuning knobs. }
     property HoloStyle: THoloStyle read FHoloStyle write SetHoloStyle;
     property SourceType: TChaosSource read FSourceType;
     property StepFilter: Integer read FStepFilter write SetStepFilter;
     property ParticleSize: Single read FParticleSize write SetParticleSize;
     property GlowIntensity: Single read FGlowIntensity write SetGlowIntensity;
+    { Eye brightness (0.1 .. 2.5, default 1.0): multiplies the isEye
+      particles' intensity in the holo shader via uEyeBrightness. }
+    property EyeBrightness: Single read FEyeBrightness write SetEyeBrightness;
+    { Speech forcefield mouth height (head-local, -0.25 .. +0.35, default
+      0.09): the mouth forcefield centre's Y in the holo shader via
+      uSpeechYOffset - tune per .glb model (head vs. bust). }
+    property SpeechYOffset: Single read FSpeechYOffset write SetSpeechYOffset;
+    { v0.5.0 - lip-slit forcefield tuning: impulse strength (0.0 .. 2.0,
+      default 0.45) and lip-slit width (0.08 .. 0.60, default 0.24). Pure
+      uniforms - changes take effect on the next frame without any
+      rebuild; both persist in the [Face] INI section. }
+    property MouthForce: Single read FMouthForce write SetMouthForce;
+    property MouthWidth: Single read FMouthWidth write SetMouthWidth;
     property RimLightStrength: Single read FRimLightStrength write SetRimLightStrength;
     property HoloAlpha: Single read FHoloAlpha write SetHoloAlpha;
     property JitterAmount: Single read FJitterAmount write SetJitterAmount;
@@ -1048,6 +1180,19 @@ type
     property InnerCoreScale: Single read FInnerCoreScale write SetInnerCoreScale;
     property InnerCoreOffsetY: Single read FInnerCoreOffsetY write SetInnerCoreOffsetY;
     property InnerCoreBudget: Cardinal read FInnerCoreBudget write SetInnerCoreBudget;
+    { Package D - 3D rotation per mesh, degrees (-180 .. +180, default 0):
+      HeadRot* spins the whole outer cloud around the head centre,
+      CoreRot* the custom inner core around its placed centre. Sketchfab
+      .glb exports that arrive pre-rotated by 90 / 180 degrees get
+      straightened with these without re-exporting the model. Changes
+      retarget the live SSBO instantly (UpdateRotatedTargets) and
+      round-trip through the heads/*.ini presets ([Mesh] section). }
+    property HeadRotX: Single read FHeadRotX write SetHeadRotX;
+    property HeadRotY: Single read FHeadRotY write SetHeadRotY;
+    property HeadRotZ: Single read FHeadRotZ write SetHeadRotZ;
+    property CoreRotX: Single read FCoreRotX write SetCoreRotX;
+    property CoreRotY: Single read FCoreRotY write SetCoreRotY;
+    property CoreRotZ: Single read FCoreRotZ write SetCoreRotZ;
     { Avatar smoothly turns its gaze toward the mouse cursor. }
     property MouseFollow: Boolean read FMouseFollow write SetMouseFollow default False;
     { Neck pivot as a fraction of the mesh Y range (0 = top, 1 = bottom);
@@ -1119,6 +1264,20 @@ type
   end;
 
 implementation
+
+{ ---- Background voice-init serializer (unit-level, deliberately OUTSIDE
+  TSkChaos) ---------------------------------------------------------------
+  ActivatePendingVoiceAsync runs the piper ONNX load on a TTask thread while
+  the destructor may tear the avatar down at any moment. A class-member
+  lock object would be freed under the task's feet (dangling monitor);
+  these two globals live for the whole process instead, so Enter/Exit
+  pairs always complete on a valid object. VoiceInitShuttingDown is the
+  destructor's handshake flag: set under the lock, checked by the task
+  right after it acquires the lock. }
+
+var
+  VoiceInitLock: TObject = nil;
+  VoiceInitShuttingDown: Boolean = False;
 
 const
   { PARTICLE_SRC: per-particle update + single-pixel premultiplied splat.
@@ -1204,7 +1363,23 @@ const
     // while a custom inner-core mesh is loaded - its points already carry
     // the exact scale / offset placement, so only the procedural fallback
     // layer shrinks toward the head centre.
-    'uniform float uMouthOpen;'#10 + 'uniform float uEyeOpeness;'#10 + 'uniform vec4  uHeadCenter;'#10 + 'uniform vec4  uHeadSize;'#10 + 'uniform int   uCustomInnerMesh;'#10 + ''#10 +
+    'uniform float uMouthOpen;'#10 + 'uniform float uEyeOpeness;'#10 + 'uniform vec4  uHeadCenter;'#10 + 'uniform vec4  uHeadSize;'#10 + 'uniform int   uCustomInnerMesh;'#10 +
+    // uEyeBrightness scales the eye particles' intensity after the blink
+    // dim (0.1 .. 2.5, default 1.0), so the eyes can glow independent of
+    // the shell / core look.
+    'uniform float uEyeBrightness;'#10 +
+    // uSpeechYOffset moves the speech forcefield's mouth centre up / down
+    // in head-local Y (-0.25 .. +0.35, default 0.09) - per-model fit for
+    // full head vs. bust .glb meshes. uEmotionMode mirrors the particle
+    // shader's emotion id so the mouth corners can smile / tighten / skew.
+    'uniform float uSpeechYOffset;'#10 + 'uniform int   uEmotionMode;'#10 +
+    // v0.5.0 - lip-slit forcefield tuning pair: uMouthForce (0.0 .. 2.0,
+    // default 0.45) scales the vertical lip impulse (and, capped at 1.0,
+    // the return-spring softening); uMouthWidth (0.08 .. 0.60, default
+    // 0.24) is the lip slit's horizontal extent - the mDiff X term divides
+    // 0.06 by it, so a smaller value narrows the mouth (steeper X
+    // falloff), a larger one widens the lip slit.
+    'uniform float uMouthForce;'#10 + 'uniform float uMouthWidth;'#10 + ''#10 +
     // Appearance uniforms: uSoftness widens the glow-kernel falloff and
     // uRimPower sharpens the rim edge highlight for the outer shell;
     // uInnerAppearance packs the inner-core counterparts (x glow, y size,
@@ -1212,7 +1387,8 @@ const
     'uniform float uSoftness;'#10 + 'uniform float uRimPower;'#10 + 'uniform vec4  uInnerAppearance;'#10 + ''#10 +
     // project3D - rotate the head around the neck pivot (uPivotY) toward the
     // cursor with mild perspective; smoothstep fades rotation below the pivot.
-    'vec2 project3D(vec3 p) {'#10 + '  float pivotY = uPivotY;'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 + '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 + '  float z2 = py * sx + z1 * cx;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 +
+    'vec2 project3D(vec3 p) {'#10 + '  float pivotY = uPivotY;'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 +
+    '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 + '  float z2 = py * sx + z1 * cx;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 +
     // toScreenFloat - offset projected coords to pixel space.
     'vec2 toScreenFloat(vec2 p2) {'#10 + '  return vec2(p2.x + uResolution.x * 0.5, p2.y + uResolution.y * 0.5);'#10 + '}'#10 +
     // rand - cheap deterministic hash.
@@ -1237,160 +1413,235 @@ const
     // outside the front head so the speech glow after the block is inert
     // for other regions. Eye particles are never displaced geometrically -
     // the blink dims PARTICLE_FLAG_EYE particles further below instead.
-    '  vec3 rel = vec3(0.0);'#10 + '  float mouthSlit = 0.0;'#10 + '  if (region == 1u && tgt.z > uHeadCenter.z) {'#10 + '    rel = (tgt - uHeadCenter.xyz) / uHeadSize.xyz;'#10 + '    float upperLipMask = smoothstep(0.15, 0.19, rel.y) * (1.0 - smoothstep(0.20, 0.215, rel.y)) * (1.0 - smoothstep(0.18, 0.22, abs(rel.x)));'#10 + '    tgt.y -= uMouthOpen * 0.008 * uHeadSize.y * upperLipMask;'#10 + '    float lowerLipMask = smoothstep(0.202, 0.225, rel.y) * (1.0 - smoothstep(0.24, 0.40, abs(rel.x)));'#10 +
-    '    float chinMask = smoothstep(0.225, 0.34, rel.y) * (1.0 - smoothstep(0.32, 0.50, abs(rel.x)));'#10 + '    float jawWeight = max(lowerLipMask, chinMask * 0.75);'#10 + '    vec3 jawPivot = vec3(uHeadCenter.x, uHeadCenter.y + 0.05 * uHeadSize.y, uHeadCenter.z - 0.18 * uHeadSize.z);'#10 + '    float jawAngle = uMouthOpen * 0.11 * jawWeight;'#10 + '    vec3 dj = tgt - jawPivot;'#10 + '    float ca = cos(jawAngle);'#10 + '    float sa = sin(jawAngle);'#10 +
-    '    tgt.y = jawPivot.y + dj.y * ca + dj.z * sa;'#10 + '    tgt.z = jawPivot.z - dj.y * sa + dj.z * ca;'#10 + '    tgt.x -= (tgt.x - uHeadCenter.x) * uMouthOpen * 0.10 * lowerLipMask;'#10 + '    mouthSlit = smoothstep(0.16, 0.205, rel.y) * (1.0 - smoothstep(0.215, 0.26, rel.y)) * (1.0 - smoothstep(0.12, 0.21, abs(rel.x)));'#10 + '  }'#10 + ''#10 +
-    // Speech energy: while the mouth is open, a multi-frequency voice wave
-    // (two beating sines with spatial phase from rel.x) runs across the
-    // parting lips, giving a holographic voice-modulation glow in the
-    // aperture between upper and lower lip.
-    '  float speech = 0.0;'#10 + '  if (uMouthOpen > 0.02)'#10 + '    speech = mouthSlit * uMouthOpen * (0.5 + 0.5 * sin(uTime * 34.0 + rel.x * 26.0) * cos(uTime * 19.0 - rel.x * 14.0));'#10 + ''#10 +
-    // Procedural inner-core points hug the head centre (0.55 shrink); a
-    // custom core mesh keeps its own scale / offset placement.
+    '  vec3 rel = vec3(0.0);'#10 + '  float mouthSlit = 0.0;'#10 +
+    // Speech-forcefield state shared between the facial block above (which
+    // fills it, front head only) and the spring section below (which
+    // consumes it): mForce = radial influence (0 outside the lip slit /
+    // silent mouth), mDir = the scaled centre offset, mCenter = the
+    // world-space slit centre - both live in main()'s scope because the
+    // spring block's lipDir test reads mCenter.y after the facial block
+    // closed (upper lip pushes up, lower lip pushes down).
+    '  float mForce = 0.0;'#10 + '  vec2 mDir = vec2(0.0, 0.0);'#10 + '  vec2 mCenter = vec2(0.0, 0.0);'#10 + '  if (region == 1u && tgt.z > uHeadCenter.z) {'#10 + '    rel = (tgt - uHeadCenter.xyz) / uHeadSize.xyz;'#10 + '    float upperLipMask = smoothstep(0.15, 0.19, rel.y) * (1.0 - smoothstep(0.20, 0.215, rel.y)) * (1.0 - smoothstep(0.18, 0.22, abs(rel.x)));'#10 + '    tgt.y -= uMouthOpen * 0.008 * uHeadSize.y * upperLipMask;'#10 +
+    '    float lowerLipMask = smoothstep(0.202, 0.225, rel.y) * (1.0 - smoothstep(0.24, 0.40, abs(rel.x)));'#10 + '    float chinMask = smoothstep(0.225, 0.34, rel.y) * (1.0 - smoothstep(0.32, 0.50, abs(rel.x)));'#10 + '    float jawWeight = max(lowerLipMask, chinMask * 0.75);'#10 + '    vec3 jawPivot = vec3(uHeadCenter.x, uHeadCenter.y + 0.05 * uHeadSize.y, uHeadCenter.z - 0.18 * uHeadSize.z);'#10 +
+    // Jaw rotation at 20 % of the old amplitude: 0.11 stretched the chin
+    // unnaturally far down while speaking. The organic speech forcefield
+    // below now carries the visible mouth opening instead, so the rigid
+    // hinge only adds a subtle chin drop.
+    '    float jawAngle = uMouthOpen * 0.022 * jawWeight;'#10 + '    vec3 dj = tgt - jawPivot;'#10 + '    float ca = cos(jawAngle);'#10 + '    float sa = sin(jawAngle);'#10 + '    tgt.y = jawPivot.y + dj.y * ca + dj.z * sa;'#10 + '    tgt.z = jawPivot.z - dj.y * sa + dj.z * ca;'#10 + '    tgt.x -= (tgt.x - uHeadCenter.x) * uMouthOpen * 0.10 * lowerLipMask;'#10 + '    mouthSlit = smoothstep(0.16, 0.205, rel.y) * (1.0 - smoothstep(0.215, 0.26, rel.y)) * (1.0 - smoothstep(0.12, 0.21, abs(rel.x)));'#10 +
+// Package D - precise lip-slit forcefield (1:1 with the mouse hover
+// forcefield's feel, no jaw ballooning): an ultra-thin, flat field
+// that sits directly ON the lip slit. The radius (0.013 + 0.026 *
+// open, in head units) is strictly limited to the thin slit, so
+// cheeks and jaw get exactly zero displacement - unlike the package
+// C field, whose 0.045..0.2 radius visibly inflated the whole lower
+// face. The centre breathes with two slow sines (7.3 / 11.1 rad/s)
+// at a third of the old amplitude and rides uSpeechYOffset so the
+// per-model mouth height still fits. mForce feeds the spring block
+// below (softening + the pure-Y lip impulse) and the speech glow;
+// mCenter is written here in main()'s scope for the lipDir test.
+    '    if (uMouthOpen > 0.01) {'#10 + '      mCenter = vec2(uHeadCenter.x + sin(uTime * 7.3) * 0.015 * uHeadSize.x, uHeadCenter.y + (uSpeechYOffset + cos(uTime * 11.1) * 0.005) * uHeadSize.y);'#10 +
+// v0.5.0 - uMouthWidth drives the X falloff: 0.06 / width replaces
+// the fixed 0.24 squash (0.24 ≈ 0.06 / 0.25, the old default width),
+// so narrowing the mouth tightens the field horizontally and widening
+// opens the lip slit; the max(…, 0.05) guard keeps the division sane
+// at the slider's lower stop.
+    '      vec2 mDiff = vec2((tgt.x - mCenter.x) * (0.06 / max(uMouthWidth, 0.05)), tgt.y - mCenter.y);'#10 + '      float mDist = length(mDiff);'#10 + '      float mRadius = (0.013 + uMouthOpen * 0.026) * uHeadSize.y;'#10 + '      float mFalloff = smoothstep(mRadius, 0.0, mDist);'#10 + '      mForce = mFalloff;'#10 + '      mDir = mDiff;'#10 + '    }'#10 +
+// Emotion-dependent mouth corners: a narrow band just outside the
+// lips' x extent (|rel.x| > 0.10, within 0.05 of the speech
+// forcefield's own height) lets the face read an expression even
+// while silent. Neutral (0) lifts the corners into a soft smile,
+// Alert (3) tightens them into a taut line, Thinking (1) skews the
+// face asymmetrically. Happy (2) stays untouched here - its emotion
+// preset already widens the mouth via MouthOpen.
+    '    if (abs(rel.x) > 0.10 && abs(rel.y - uSpeechYOffset) < 0.05) {'#10 + '      if (uEmotionMode == 0) {'#10 + '        tgt.y -= 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 3) {'#10 + '        tgt.y += 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 1) {'#10 + '        tgt.y -= 0.010 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x)) * sign(rel.x);'#10 + '      }'#10 + '    }'#10 + '  }'#10 + ''#10 +
+// Speech energy: while the mouth is open, a multi-frequency voice wave
+// (two beating sines with spatial phase from rel.x) runs across the
+// parting lips, giving a holographic voice-modulation glow in the
+// aperture between upper and lower lip.
+    '  float speech = 0.0;'#10 + '  if (uMouthOpen > 0.02)'#10 + '    speech = mouthSlit * uMouthOpen * (0.5 + 0.5 * sin(uTime * 34.0 + rel.x * 26.0) * cos(uTime * 19.0 - rel.x * 14.0));'#10 +
+// Speech-forcefield energy: exactly the displaced lip-slit particles
+// (mForce) glow at the package D field's flat 1.15 level, so the
+// forcefield reads as sound pressure radiating from the lips, not
+// just motion. The max() keeps the slit-based shimmer above and adds
+// on top.
+    '  speech = max(speech, mForce * uMouthOpen * 1.15);'#10 + ''#10 +
+// Procedural inner-core points hug the head centre (0.55 shrink); a
+// custom core mesh keeps its own scale / offset placement.
     '  if (innerCore && uCustomInnerMesh == 0) tgt *= 0.55;'#10 + ''#10 + '  bool visible = true;'#10 + '  bool falling = false;'#10 +
-    // Single shared projection: p2 / center are computed exactly once per
-    // particle. Falling particles project after their gravity step; visible
-    // particles before the spring integration, so the same screen
-    // coordinates drive the mouse touch force below AND the pixel splat
-    // further down - the second project3D call is gone.
+// Single shared projection: p2 / center are computed exactly once per
+// particle. Falling particles project after their gravity step; visible
+// particles before the spring integration, so the same screen
+// coordinates drive the mouse touch force below AND the pixel splat
+// further down - the second project3D call is gone.
     '  vec2 p2 = vec2(0.0);'#10 + '  vec2 center = vec2(0.0);'#10 +
-    // Touch effect state shared by the style dispatch in the spring
-    // branch below and the colour / glow consumers in the splat section
-    // further down - hence declared here in main()'s scope, not inside
-    // the branch. touchInfluence is the butter-smooth
-    // smoothstep(radius, 0.0, dist) envelope around the cursor;
-    // touchDist / touchDir its raw distance and direction;
-    // touchGlow / touchRippleGlow the per-style brightness additions.
-    // All-zero (cursor outside, uMouseLocal parked at -9999, or falling
-    // particles) is exactly neutral: every consumer reads 0.
+// Touch effect state shared by the style dispatch in the spring
+// branch below and the colour / glow consumers in the splat section
+// further down - hence declared here in main()'s scope, not inside
+// the branch. touchInfluence is the butter-smooth
+// smoothstep(radius, 0.0, dist) envelope around the cursor;
+// touchDist / touchDir its raw distance and direction;
+// touchGlow / touchRippleGlow the per-style brightness additions.
+// All-zero (cursor outside, uMouseLocal parked at -9999, or falling
+// particles) is exactly neutral: every consumer reads 0.
     '  float touchInfluence = 0.0;'#10 + '  float touchDist = 0.0;'#10 + '  vec2  touchDir = vec2(0.0, 1.0);'#10 + '  float touchGlow = 0.0;'#10 + '  float touchRippleGlow = 0.0;'#10 +
-    // State machine: 0 = forming (reveal up to build scanline), 2 = fading (drop below despawn scanline).
+// State machine: 0 = forming (reveal up to build scanline), 2 = fading (drop below despawn scanline).
     '  if (uState == 0) { if (tgt.y > uBuildScanY) visible = false; } else if (uState == 2) { if (pos.y <= uDespawnScanY) { if (vel.y < 1.0) vel.y = 240.0 + 140.0 * rand(float(idx)); falling = true; } }'#10 +
-    // Falling: gravity carries the particle down and out of the viewport.
+// Falling: gravity carries the particle down and out of the viewport.
     '  if (falling) {'#10 + '    vel.y += 700.0 * dt;'#10 + '    pos += vel * dt;'#10 + '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
-    // Otherwise spring toward target; add hover drift and per-style jitter.
+// Otherwise spring toward target; add hover drift and per-style jitter.
     '  } else if (visible) {'#10 + '    vec3 d = tgt - pos;'#10 + '    float stiff = 220.0;'#10 + '    float damp = 18.0;'#10 +
-    // Touch effects: while the cursor is over the control, the shared
-    // influence falloff (smoothstep over the 58 px touch radius) drives
-    // the selected uTouchEffectStyle variant - Forcefield keeps the
-    // original strong, soft radial push plus carry-along, Z-dent and
-    // locally yielding spring; Glow / ColorFade stay purely visual (see
-    // the splat section); Ripple runs a soft harmonic sine wave. The
-    // shared projection above (p2 / center) doubles as the screen-space
-    // position; once the cursor moves on, everything eases organically
-    // back into the face.
+// Touch effects: while the cursor is over the control, the shared
+// influence falloff (smoothstep over the 58 px touch radius) drives
+// the selected uTouchEffectStyle variant - Forcefield keeps the
+// original strong, soft radial push plus carry-along, Z-dent and
+// locally yielding spring; Glow / ColorFade stay purely visual (see
+// the splat section); Ripple runs a soft harmonic sine wave. The
+// shared projection above (p2 / center) doubles as the screen-space
+// position; once the cursor moves on, everything eases organically
+// back into the face.
     '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
-    // Touch effects: the shared screen-space distance to the cursor and
-    // its butter-smooth influence falloff (smoothstep over the 58 px
-    // touch radius) drive every style variant below. touchInfluence /
-    // touchDist / touchDir stay at their neutral defaults (0 influence)
-    // whenever the cursor is outside the control, so the colour / glow
-    // consumers further down read exactly 0 and cost nothing.
+// Touch effects: the shared screen-space distance to the cursor and
+// its butter-smooth influence falloff (smoothstep over the 58 px
+// touch radius) drive every style variant below. touchInfluence /
+// touchDist / touchDir stay at their neutral defaults (0 influence)
+// whenever the cursor is outside the control, so the colour / glow
+// consumers further down read exactly 0 and cost nothing.
     '    if (uState <= 1) {'#10 + '      if (uMouseLocal.x > -9000.0) {'#10 + '        vec2 diff = center - uMouseLocal;'#10 + '        float dist = length(diff);'#10 + '        float radius = 58.0;'#10 + '        if (dist > 0.001) {'#10 + '          touchInfluence = smoothstep(radius, 0.0, dist);'#10 + '          if (touchInfluence > 0.0) {'#10 + '            touchDist = dist;'#10 + '            touchDir = diff / dist;'#10 +
-    // Style 0 (Forcefield): the original behaviour kept exactly as it
-    // was - particles within the radius are softly pushed away from the
-    // cursor, carried along by its velocity and dented in Z, with the
-    // return spring locally yielding so the cloud genuinely gives way.
-    // The max() clamp on the pow() base only guards the float rounding
-    // edge at dist == radius; inside this branch dist < radius already
-    // holds because the smoothstep envelope above is > 0.
+// Style 0 (Forcefield): the original behaviour kept exactly as it
+// was - particles within the radius are softly pushed away from the
+// cursor, carried along by its velocity and dented in Z, with the
+// return spring locally yielding so the cloud genuinely gives way.
+// The max() clamp on the pow() base only guards the float rounding
+// edge at dist == radius; inside this branch dist < radius already
+// holds because the smoothstep envelope above is > 0.
     '            if (uTouchEffectStyle == 0) {'#10 + '              float falloff = pow(max(1.0 - dist / radius, 0.0), 1.5);'#10 + '              stiff *= (1.0 - 0.88 * falloff);'#10 + '              damp *= (1.0 - 0.55 * falloff);'#10 + '              vel.xy += touchDir * falloff * 1800.0 * dt;'#10 + '              vel.xy += uMouseVel * falloff * 3.5 * dt;'#10 + '              vel.z += falloff * 320.0 * dt;'#10 +
-    // Style 3 (Ripple): a tuned harmonic sine wave around the cursor -
-    // wider rings (freq 0.26), faster phase (7.5 rad/s) - displaces the
-    // cloud clearly but stays a wave, never a push: the impulses are
-    // purely harmonic, and the spring itself yields softly inside the
-    // influence (stiff -65 %, damp -35 % at the centre) so the rings
-    // travel through the cloud instead of fighting the return spring.
-    // touchRippleGlow rides the same wave for the brightness shimmer
-    // in the splat section below.
+// Style 3 (Ripple): a tuned harmonic sine wave around the cursor -
+// wider rings (freq 0.26), faster phase (7.5 rad/s) - displaces the
+// cloud clearly but stays a wave, never a push: the impulses are
+// purely harmonic, and the spring itself yields softly inside the
+// influence (stiff -65 %, damp -35 % at the centre) so the rings
+// travel through the cloud instead of fighting the return spring.
+// touchRippleGlow rides the same wave for the brightness shimmer
+// in the splat section below.
     '            } else if (uTouchEffectStyle == 3) {'#10 + '              float wave = sin(dist * 0.26 - uTime * 7.5);'#10 + '              float ring = wave * touchInfluence;'#10 + '              stiff *= (1.0 - 0.65 * touchInfluence);'#10 + '              damp  *= (1.0 - 0.35 * touchInfluence);'#10 + '              vel.xy += touchDir * ring * 1150.0 * dt;'#10 + '              vel.z  += ring * 850.0 * dt;'#10 + '              touchRippleGlow = (0.5 + 0.5 * wave) * touchInfluence;'#10 + '            }'#10 + '          }'#10 +
-    // Styles 1 (Glow) and 2 (ColorFade) deliberately leave position and
-    // velocity untouched - no displacement at all; they act purely on
-    // brightness / colour in the splat section below via
-    // touchInfluence / touchGlow, which fade smoothly back to neutral
-    // as the cursor moves away.
-    '        }'#10 + '      }'#10 + '    }'#10 + '    touchGlow = (uTouchEffectStyle == 1) ? touchInfluence : 0.0;'#10 + '    vel += (d * stiff - vel * damp) * dt;'#10 + '    pos += vel * dt;'#10 + '    if (uState == 1) {'#10 + '      vec3 hover = vec3(sin(uTime * 1.3 + float(idx) * 0.37),'#10 + '                        cos(uTime * 1.1 + float(idx) * 0.53), 0.0) * 0.4;'#10 + '      pos += hover * dt;'#10 + '    }'#10 + '    pos += vec3(rand(float(idx) + uTime) - 0.5,'#10 +
-    '                rand(float(idx) * 1.7 + uTime) - 0.5,'#10 + '                rand(float(idx) * 2.3 + uTime) - 0.5) * uJitter;'#10 + '    if (uHoloStyle == 2) {'#10 + '      pos += vec3(rand(float(idx) * 0.5 + uTime * 0.7) - 0.5,'#10 + '                  rand(float(idx) * 0.9 + uTime * 0.5) - 0.5, 0.0) * 0.9;'#10 + '    }'#10 + '  }'#10 +
-    // Write back position and velocity.
+// Styles 1 (Glow) and 2 (ColorFade) deliberately leave position and
+// velocity untouched - no displacement at all; they act purely on
+// brightness / colour in the splat section below via
+// touchInfluence / touchGlow, which fade smoothly back to neutral
+// as the cursor moves away.
+    '        }'#10 + '      }'#10 + '    }'#10 + '    touchGlow = (uTouchEffectStyle == 1) ? touchInfluence : 0.0;'#10 +
+// Package D - lip-slit forcefield physics, 1:1 with the mouse hover
+// forcefield's pattern: inside the slit's tight radial falloff the
+// return spring yields (up to -90 % at the centre - the mouse
+// forcefield's own value) so the displaced lip particles genuinely
+// drift instead of snapping back, and the impulse pushes PURELY
+// vertical: particles above the slit centre travel up (upper lip),
+// particles below travel down (lower lip), each at the mouse field's
+// 3400 impulse class. No Z component at all (the old 480 Z lift
+// inflated the mouth into a balloon toward the viewer), no
+// normalize() on the offset (the sign test is exact), so there is no
+// black-hole centre to guard against either. The vel.y form presses
+// the lips apart exactly like the mouse hover parts the surface.
+    '    if (uState <= 1 && mForce > 0.0) {'#10 +
+// v0.5.0 - uMouthForce scales both the spring softening (capped at
+// 1.0 so an overdrive force can never INVERT the spring into a
+// repulsion) and the vertical lip impulse linearly.
+    '      stiff *= (1.0 - 0.90 * mForce * min(uMouthForce, 1.0));'#10 + '      float lipDir = (tgt.y >= mCenter.y) ? 1.0 : -1.0;'#10 + '      vel.y += lipDir * mForce * uMouthOpen * 3400.0 * uMouthForce * dt;'#10 + '    }'#10 + '    vel += (d * stiff - vel * damp) * dt;'#10 + '    pos += vel * dt;'#10 + '    if (uState == 1) {'#10 + '      vec3 hover = vec3(sin(uTime * 1.3 + float(idx) * 0.37),'#10 + '                        cos(uTime * 1.1 + float(idx) * 0.53), 0.0) * 0.4;'#10 +
+    '      pos += hover * dt;'#10 + '    }'#10 + '    pos += vec3(rand(float(idx) + uTime) - 0.5,'#10 + '                rand(float(idx) * 1.7 + uTime) - 0.5,'#10 + '                rand(float(idx) * 2.3 + uTime) - 0.5) * uJitter;'#10 + '    if (uHoloStyle == 2) {'#10 + '      pos += vec3(rand(float(idx) * 0.5 + uTime * 0.7) - 0.5,'#10 + '                  rand(float(idx) * 0.9 + uTime * 0.5) - 0.5, 0.0) * 0.9;'#10 + '    }'#10 + '  }'#10 +
+// Write back position and velocity.
     '  P[idx].px = pos.x; P[idx].py = pos.y; P[idx].pz = pos.z;'#10 + '  P[idx].vx = vel.x; P[idx].vy = vel.y; P[idx].vz = vel.z;'#10 + '  if (!visible) return;'#10 + ''#10 +
-    // Project to screen and cull particles outside the viewport.
+// Project to screen and cull particles outside the viewport.
     '  vec3 normal = decodeNormal(P[idx].pad0, P[idx].pad1);'#10 +
-    // Project to screen and cull particles outside the viewport. p2/center
-    // were already computed above (before the spring for visible
-    // particles, after the gravity step for falling ones) - no second
-    // project3D call. Eye particles no longer shift separately: they
-    // rotate rigidly with the head, so isEye now only drives the
-    // dim-blink below.
+// Project to screen and cull particles outside the viewport. p2/center
+// were already computed above (before the spring for visible
+// particles, after the gravity step for falling ones) - no second
+// project3D call. Eye particles no longer shift separately: they
+// rotate rigidly with the head, so isEye now only drives the
+// dim-blink below.
     '  ivec2 basePx = ivec2(round(center));'#10 + '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
-    // Rim light from the surface normal; facing fades the body, rim highlights edges.
-    // Rim edge factor: the exponent shapes the falloff (2.0 = squared), so
-    // it doubles as the "rim power" knob; inner-core particles take their
-    // exponent from uInnerAppearance.w.
+// Rim light from the surface normal; facing fades the body, rim highlights edges.
+// Rim edge factor: the exponent shapes the falloff (2.0 = squared), so
+// it doubles as the "rim power" knob; inner-core particles take their
+// exponent from uInnerAppearance.w.
     '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
-    // Core/glow radius scales with particle count so coverage stays even.
+// Core/glow radius scales with particle count so coverage stays even.
     '  float density = float(uParticleCount);'#10 + '  float coreRadius, glowRadius;'#10 + '  if (density < 5000.0) {'#10 + '    float t = clamp(density / 5000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(2.5, 1.6, t);'#10 + '    glowRadius = mix(9.0, 7.0, t);'#10 + '  } else if (density > 50000.0) {'#10 + '    float t = clamp((density - 50000.0) / 200000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(1.2, 0.6, t);'#10 + '    glowRadius = mix(4.0, 1.0, t);'#10 + '  } else {'#10 + '    coreRadius = 1.2;'#10 + '    glowRadius = 4.0;'#10 + '  }'#10 +
-    // Inner-core particles scale their kernels with uInnerAppearance.y so
-    // the brain keeps a denser look independent of the shell size knob.
+// Inner-core particles scale their kernels with uInnerAppearance.y so
+// the brain keeps a denser look independent of the shell size knob.
     '  float sizeScale = innerCore ? uInnerAppearance.y : uParticleSize;'#10 + '  coreRadius *= sizeScale;'#10 + '  glowRadius *= sizeScale;'#10 +
-    // Solid style: larger kernels let neighbouring particles merge into a
-    // continuous translucent surface.
+// Solid style: larger kernels let neighbouring particles merge into a
+// continuous translucent surface.
     '  if (uHoloStyle == 4) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
-    // Base colour shared by every style: a $FE alpha byte marks a per-part
-    // or inner-core tint written by the CPU; photo vertex colours carry
-    // $FF with a non-white RGB; anything else falls back to uFaceColor.
-    // Speaking mouth particles drift toward the accent colour in step with
-    // the speech pulse.
+// Base colour shared by every style: a $FE alpha byte marks a per-part
+// or inner-core tint written by the CPU; photo vertex colours carry
+// $FF with a non-white RGB; anything else falls back to uFaceColor.
+// Speaking mouth particles drift toward the accent colour in step with
+// the speech pulse.
     '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 + '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
-    // Touch effects on colour: Style 2 (ColorFade) blends the particle
-    // colour softly into the chosen TouchEffectColor inside the
-    // cursor's influence and fades it back out toward the base colour
-    // as the distance grows - mix() over the smoothstep influence has
-    // no hard edge by construction. Style 1 (Glow) tints the lifted
-    // brightness toward the accent colour as well, so the glow reads
-    // in the user's chosen colour instead of plain white.
+// Touch effects on colour: Style 2 (ColorFade) blends the particle
+// colour softly into the chosen TouchEffectColor inside the
+// cursor's influence and fades it back out toward the base colour
+// as the distance grows - mix() over the smoothstep influence has
+// no hard edge by construction. Style 1 (Glow) tints the lifted
+// brightness toward the accent colour as well, so the glow reads
+// in the user's chosen colour instead of plain white.
     '  if (touchInfluence > 0.0) {'#10 + '    if (uTouchEffectStyle == 2)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, touchInfluence);'#10 + '    else if (uTouchEffectStyle == 1)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, 0.35 * touchInfluence);'#10 + '  }'#10 + ''#10 +
-    // Flicker, inner-core pulse, style modulation, and final alpha; fade out smoothly while falling.
-    // Eye particles dim smoothly with uEyeOpeness so a blink reads as a
-    // holographic fade-out / fade-in instead of a geometric lid drop; the
-    // 0.28 floor keeps closed eyes as a soft glow rather than dark holes.
-    // The speech pulse adds the mouth-zone energy shimmer.
+// Flicker, inner-core pulse, style modulation, and final alpha; fade out smoothly while falling.
+// Eye particles dim smoothly with uEyeOpeness so a blink reads as a
+// holographic fade-out / fade-in instead of a geometric lid drop; the
+// 0.28 floor keeps closed eyes as a soft glow rather than dark holes.
+// The speech pulse adds the mouth-zone energy shimmer.
     '  float flick = 0.90 + 0.10 * sin(uTime * 14.0 + float(idx) * 1.31);'#10 +
-    // Solid style dampens the scanline flicker so the merged kernels read
-    // as one cohesive shaded form instead of a shimmering cloud.
-    '  if (uHoloStyle == 4) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  baseIntensity += 0.30 * speech;'#10 + ''#10 +
-    // ---- style-specific surface modulation on top of the shared base ----
-    // Hologram: subtle horizontal scanlines plus a soft rim-light edge.
+// Solid style dampens the scanline flicker so the merged kernels read
+// as one cohesive shaded form instead of a shimmering cloud.
+    '  if (uHoloStyle == 4) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye) baseIntensity *= uEyeBrightness; baseIntensity += 0.30 * speech;'#10 + ''#10 +
+// ---- style-specific surface modulation on top of the shared base ----
+// Hologram: subtle horizontal scanlines plus a soft rim-light edge.
     '  if (uHoloStyle == 0) {'#10 + '    col.rgb *= 0.82 + 0.18 * sin(tgt.y * 0.9 - uTime * 4.0);'#10 + '    baseIntensity += rim * 0.35;'#10 + '  } else if (uHoloStyle == 1 && !isEye) {'#10 +
-    // Android circuit: an angular Manhattan + 45-degree trace grid with
-    // via nodes etched over the skin / armor; travelling data pulses light
-    // the traces up in the accent colour.
+// Android circuit: an angular Manhattan + 45-degree trace grid with
+// via nodes etched over the skin / armor; travelling data pulses light
+// the traces up in the accent colour.
     '    vec2 gp = tgt.xy * 0.14 + vec2(tgt.z * 0.06, -tgt.z * 0.06);'#10 + '    float trace = min(abs(fract(gp.x) - 0.5), abs(fract(gp.y) - 0.5));'#10 + '    float diag = abs(fract(gp.x + gp.y) - 0.5);'#10 + '    float lineMask = 1.0 - smoothstep(0.03, 0.07, min(trace, diag));'#10 + '    float via = 1.0 - smoothstep(0.08, 0.14, length(fract(gp) - 0.5));'#10 + '    float pulseWave = smoothstep(0.65, 1.0, sin(uTime * 4.5 - (tgt.y * 0.12 + abs(tgt.x) * 0.10)));'#10 + '    float circuit = max(lineMask, via);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, circuit * 0.65);'#10 + '    baseIntensity += circuit * (0.35 + 0.85 * pulseWave);'#10 + '  } else if (uHoloStyle == 2) {'#10 +
-    // Cyber matrix: quantized vertical column streams, each with its own
-    // speed and phase; the bright leading heads tint toward the accent
-    // colour while the columns micro-jitter horizontally.
+// Cyber matrix: quantized vertical column streams, each with its own
+// speed and phase; the bright leading heads tint toward the accent
+// colour while the columns micro-jitter horizontally.
     '    float colId = floor(tgt.x * 0.35);'#10 + '    float stream = fract(tgt.y * 0.04 - uTime * (0.8 + 0.6 * fract(sin(colId * 91.7) * 43758.5)) + fract(sin(colId * 17.3) * 12345.6));'#10 + '    float head = smoothstep(0.75, 1.0, stream);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, head);'#10 + '    baseIntensity += head * 0.5;'#10 + '  } else if (uHoloStyle == 3) {'#10 +
-    // Blueprint: crisp topographic contour rings along Y and Z; the
-    // interior fill dims to 0.35 while contour lines and strong rim edges
-    // glow in the accent colour.
+// Blueprint: crisp topographic contour rings along Y and Z; the
+// interior fill dims to 0.35 while contour lines and strong rim edges
+// glow in the accent colour.
     '    float ringY = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.y * 0.18) - 0.5));'#10 + '    float ringZ = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.z * 0.18) - 0.5));'#10 + '    float grid = max(ringY, ringZ);'#10 + '    float contour = max(grid, rim * 0.9);'#10 + '    baseIntensity *= mix(0.35, 1.0, contour);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, contour * 0.85);'#10 + '  } else if (uHoloStyle == 4) {'#10 +
-    // Solid: directional studio shading from the mesh normal (key light
-    // from above, fill from the front) plus a crisp rim highlight, so the
-    // dense surface reads as a lit 3D form.
-    '    float topLight = clamp(0.55 - normal.y * 0.45, 0.25, 1.25);'#10 + '    float frontLight = clamp(normal.z * 0.65 + 0.45, 0.25, 1.2);'#10 + '    baseIntensity *= topLight * frontLight;'#10 + '    baseIntensity += rim * 0.45;'#10 + '  } else {'#10 +
-    // Unknown style id: plain rim edge boost only.
+// Solid: directional studio shading from the mesh normal (key light
+// from above, fill from the front) plus a crisp rim highlight, so the
+// dense surface reads as a lit 3D form.
+    '    float topLight = clamp(0.55 - normal.y * 0.45, 0.25, 1.25);'#10 + '    float frontLight = clamp(normal.z * 0.65 + 0.45, 0.25, 1.2);'#10 + '    baseIntensity *= topLight * frontLight;'#10 + '    baseIntensity += rim * 0.45;'#10 + '  } else if (uHoloStyle == 5) {'#10 +
+// Darkmode (bioluminescent): the ordinary shell dims to a dark, silky
+// shimmer (22 % intensity, 45 % colour) while eyes, the inner core and
+// the speech energy keep their FULL HDR glow (their branches above
+// never enter this dimming) - they read as glowing organs on a midnight
+// surface. The rim stays at 0.45 so the silhouette edge carries a faint
+// bioluminescent outline.
+    '    if (!isEye && !innerCore) {'#10 + '      baseIntensity *= 0.22;'#10 + '      col.rgb *= 0.45;'#10 + '    }'#10 + '    baseIntensity += rim * 0.45;'#10 + '  } else if (uHoloStyle == 6) {'#10 +
+// Cartoon (cel-shaded + ink outline): the continuous facing term is
+// quantized into three hard steps (floor(facing * 3 + 0.2) / 2.5 lands
+// on ~0.08 / 0.48 / 0.88) so the surface reads as flat cel bands;
+// grazing rim edges darken 88 % for the ink contour while the outline
+// particles themselves brighten 30 %, a classic toon rim line.
+    '    float cel = floor(facing * 3.0 + 0.2) / 2.5;'#10 + '    baseIntensity *= mix(0.35, 1.25, cel);'#10 + '    if (!isEye && rim > 0.65 * uRimLightStrength) {'#10 + '      col.rgb *= 0.12;'#10 + '      baseIntensity *= 1.3;'#10 + '    }'#10 + '  } else {'#10 +
+// Unknown style id: plain rim edge boost only.
     '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
-    // Touch effects on brightness: Style 1 (Glow) lifts the luminance
-    // softly inside the influence radius (1.0 + influence-scaled boost);
-    // Style 3 (Ripple) adds the subtle shimmer riding its sine wave.
-    // Both scale with the smoothstep influence so they fade out
-    // butter-smooth with no hard rim at the touch border.
+// Touch effects on brightness: Style 1 (Glow) lifts the luminance
+// softly inside the influence radius (1.0 + influence-scaled boost);
+// Style 3 (Ripple) adds the subtle shimmer riding its sine wave.
+// Both scale with the smoothstep influence so they fade out
+// butter-smooth with no hard rim at the touch border.
     '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 +
-    // Splat a core+glow kernel into uOutput with premultiplied-alpha compositing.
+// Splat a core+glow kernel into uOutput with premultiplied-alpha compositing.
     '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 +
-    // Glow-kernel softness: the denominator fraction widens the falloff;
-    // inner-core particles take theirs from uInnerAppearance.z.
+// Glow-kernel softness: the denominator fraction widens the falloff;
+// inner-core particles take theirs from uInnerAppearance.z.
     '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 +
     '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '      if (a <= 0.004) continue;'#10 + '      vec4 src = vec4(col.rgb * a, a);'#10 + '      vec4 dst = imageLoad(uOutput, px);'#10 + '      float outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '      vec3 outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
+
 
 
 //==============================================================================
@@ -1487,6 +1738,21 @@ begin
   FStepFilter := 1;
   FParticleSize := 1.0;
   FGlowIntensity := 1.0;
+  { Eye brightness default 1.0 = neutral (the shader's uEyeBrightness
+    multiplier at 1 leaves the blink-dimmed eye intensity unchanged). }
+  FEyeBrightness := 1.0;
+  { Speech forcefield default mouth height 0.09: sits just under the
+    0.21 lip split used by the jaw deformation, matching a full head
+    .glb; bust models raise it via the panel's Mouth Y slider. }
+  FSpeechYOffset := 0.09;
+  { v0.5.0 - lip-slit forcefield defaults: 0.45 impulse strength (the
+    3400-class push scaled down to a natural lip parting) and 0.24 slit
+    width (the 0.06 / width X-scale that matches a human mouth). }
+  FMouthForce := 0.45;
+  FMouthWidth := 0.24;
+  { v0.5.0 - LLM master switch defaults to ON; the panel's Enable AI
+    (LLM Chat) checkbox mirrors it into ai.ini [AI] Enabled. }
+  FAiEnabled := True;
   FRimLightStrength := 1.0;
   FHoloAlpha := 0.85;
   FJitterAmount := 0.4;
@@ -1515,6 +1781,16 @@ begin
   FInnerCoreBudget := 40000;
   FInnerCoreStartIdx := 0;
   FInnerCoreCount := 0;
+  { Package D - mesh rotation defaults: 0 degrees on every axis = the
+    loader's own orientation. Sketchfab .glb exports that arrive
+    pre-rotated get straightened via the Mesh tab sliders instead of a
+    re-export. }
+  FHeadRotX := 0.0;
+  FHeadRotY := 0.0;
+  FHeadRotZ := 0.0;
+  FCoreRotX := 0.0;
+  FCoreRotY := 0.0;
+  FCoreRotZ := 0.0;
 
   { Adaptive idle FPS: 50 FPS while the avatar speaks / animates / morphs,
     dropping to 25 FPS after three seconds of silence. Exposed on the base
@@ -1616,6 +1892,19 @@ begin
   { Tear the voice pipeline down before the base control dies: it owns audio
     threads whose callbacks must never touch a half-destroyed avatar. The AI
     client is a plain TComponent - freeing it here is enough. }
+  { A background piper init may still be INSIDE SetupVoicePipeline while the
+    app tears down. Set the unit-level shutdown flag under the SAME lock the
+    background init holds: either the task finished before we got the lock
+    (pipeline is safe to free below), or it waits and then sees the flag /
+    the freed avatar and bails out before touching anything. The lock
+    object is UNIT-level (implementation var), so no dangling-monitor risk -
+    it outlives every avatar instance. }
+  TMonitor.Enter(VoiceInitLock);
+  try
+    VoiceInitShuttingDown := True;
+  finally
+    TMonitor.Exit(VoiceInitLock);
+  end;
   FreeAndNil(FVoicePipeline);
   FreeAndNil(FAIClient);
   inherited;
@@ -1730,6 +2019,16 @@ procedure TSkChaos.AskAI(const AText: string);
 begin
   if Trim(AText) = '' then
     Exit;
+  { v0.5.0 - LLM master switch: while AiEnabled is False the request is
+    dropped BEFORE the client fires, so offline demos never surface
+    HTTP-429 quota errors. The log records the gate so a silent chat is
+    diagnosable. SpeakVoice / Direct Speak are NOT gated - pure TTS keeps
+    working with the LLM off. }
+  if not FAiEnabled then
+  begin
+    AppendDebugLog('AI request ignored (LLM disabled): "' + Copy(Trim(AText), 1, 80) + '"');
+    Exit;
+  end;
   { The AI is usable without any voice/audio stack: EnsureAIClient creates
     the client on demand with the last-saved endpoint configuration. }
   if FAIClient = nil then
@@ -1744,14 +2043,45 @@ end;
 
 procedure TSkChaos.SpeakVoice(const AText: string);
 begin
-  { Every direct TTS trigger (panel Test-TTS button, tray menu) lands in the
-    debug log - the pipeline's own TtsStart events only report playback, not
-    WHO asked for it. }
+  { Every direct TTS trigger (panel Test-TTS button, Direct Speak, tray menu)
+    lands in the debug log - the pipeline's own TtsStart events only report
+    playback, not WHO asked for it. }
   if Trim(AText) = '' then
     Exit;
   AppendDebugLog('SpeakVoice: "' + Copy(Trim(AText), 1, 80) + '"');
+  { No pipeline yet (voice toggles off / first speak right after startup):
+    build one on the background task instead of silently dropping the line.
+    The last-activated piper voice paths drive the setup - a fresh
+    ActivatePendingVoice would rebuild on those same strings anyway; the
+    TTS side flips on for this speak, STT stays as-is (a speak request is
+    no reason to open the microphone). The avatar keeps rendering while
+    the model loads; the first syllable simply arrives seconds later. }
+  if FVoicePipeline = nil then
+  begin
+    FVoiceTtsEnabled := True;
+    ActivatePendingVoiceAsync(FActiveVoskModelDir, FActivePiperVoice);
+    Exit;
+  end;
+  FVoicePipeline.Say(AText);
+end;
+
+procedure TSkChaos.StopSpeaking;
+begin
+  { Package D - Stop button on the Direct Speak tab. ASSUMPTION: the
+    pipeline exposes no dedicated Stop in this unit's view, so an empty
+    Say('') request is passed as the halt signal - pipelines treat an
+    empty text as "nothing new to say" and drop the pending sentence.
+    The guaranteed effects regardless of that: the mouth closes
+    (uMouthOpen = 0 stops the lip forcefield) and the status resets to
+    Idle. If the live pipeline keeps speaking through this, the remedy
+    is a Stop method in Yutani.Audio.Pipeline called here - its unit is
+    not part of this package's scope. }
+  AppendDebugLog('StopSpeaking');
   if FVoicePipeline <> nil then
-    FVoicePipeline.Say(AText);
+    FVoicePipeline.Say('');
+  FMouthOpen := 0.0;
+  FVoiceStatusText := 'Idle';
+  NotifyActivity;
 end;
 
 procedure TSkChaos.ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
@@ -1785,6 +2115,65 @@ begin
   FActivePiperVoice := APiperVoice;
   if FVoiceTtsEnabled or FVoiceSttEnabled then
     SetupVoicePipeline(AVoskModelDir, APiperVoice);
+end;
+
+procedure TSkChaos.ActivatePendingVoiceAsync(const AVoskModelDir: string; const APiperVoice: string);
+var
+  Chaos: TSkChaos;
+begin
+  { Background init for the heavy part of the voice startup: the piper ONNX
+    model load inside SetupVoicePipeline takes multiple seconds on large
+    voices, and running that on the main thread froze the forming / spawn
+    animation while the hologram appeared. TTask.Run keeps the main thread
+    free so TSkChaos keeps rendering; the unit-level lock serializes this
+    against a second activation request (user toggles a model pick while
+    the first still loads) and against the destructor's shutdown handshake
+    (see TSkChaos.Destroy). Everything the Setup touches (pipeline create,
+    debug log, status text) is either its own new object or already
+    thread-safe (AppendDebugLog locks), and the completion notice is
+    marshalled to the main thread through TThread.Queue. }
+  Chaos := Self;
+  TTask.Run(
+    procedure
+    begin
+      TMonitor.Enter(VoiceInitLock);
+      try
+        { Shutdown handshake: the destructor set the flag while holding the
+          SAME lock, so seeing it here means the avatar is going down (or
+          already gone) - bail out instead of building a pipeline that would
+          attach its callbacks to a half-destroyed control. }
+        if VoiceInitShuttingDown then
+          Exit;
+        try
+          Chaos.ActivatePendingVoice(AVoskModelDir, APiperVoice);
+          { Success notice on the MAIN thread (TThread.Queue, async - never
+            blocking): the panel's debug log and the status label pick it
+            up from there. Queued while the lock is still held so a quick
+            follow-up activation cannot interleave its own log lines between
+            the setup and this notice. }
+          if (Chaos.FVoicePipeline <> nil) then
+            TThread.Queue(nil,
+              procedure
+              begin
+                if not Application.Terminated then
+                  Chaos.AppendDebugLog('Piper TTS ready');
+              end);
+        except
+          { Never let a background failure bubble into the RTL task wrapper;
+            ActivatePendingVoice already catches Setup failures, this net
+            catches anything unexpected around it. }
+          on E: Exception do
+            TThread.Queue(nil,
+              procedure
+              begin
+                if not Application.Terminated then
+                  Chaos.AppendDebugLog('Piper TTS background init failed: ' + E.Message);
+              end);
+        end;
+      finally
+        TMonitor.Exit(VoiceInitLock);
+      end;
+    end);
 end;
 
 procedure TSkChaos.SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
@@ -2557,6 +2946,15 @@ begin
   { Facial animation: eyelid / jaw deformation and the head-local frame. }
   FLocH_MouthOpen := FnGetUniformLocation(FHoloProgram, 'uMouthOpen');
   FLocH_EyeOpeness := FnGetUniformLocation(FHoloProgram, 'uEyeOpeness');
+  { Eye brightness multiplier (panel slider, 0.1 .. 2.5). }
+  FLocH_EyeBrightness := FnGetUniformLocation(FHoloProgram, 'uEyeBrightness');
+  { Speech forcefield mouth height (panel slider) + holo-side emotion id
+    for the mouth-corner modulation. }
+  FLocH_SpeechYOffset := FnGetUniformLocation(FHoloProgram, 'uSpeechYOffset');
+  FLocH_EmotionMode := FnGetUniformLocation(FHoloProgram, 'uEmotionMode');
+  { v0.5.0 - lip-slit forcefield tuning pair. }
+  FLocH_MouthForce := FnGetUniformLocation(FHoloProgram, 'uMouthForce');
+  FLocH_MouthWidth := FnGetUniformLocation(FHoloProgram, 'uMouthWidth');
   FLocH_HeadCenter := FnGetUniformLocation(FHoloProgram, 'uHeadCenter');
   FLocH_HeadSize := FnGetUniformLocation(FHoloProgram, 'uHeadSize');
   FLocH_CustomInnerMesh := FnGetUniformLocation(FHoloProgram, 'uCustomInnerMesh');
@@ -3832,6 +4230,17 @@ begin
     0 (vec4 uniforms, unused fourth channel). }
   FnUniform1f(FLocH_MouthOpen, FMouthOpen);
   FnUniform1f(FLocH_EyeOpeness, FEyeOpeness * (1.0 - FBlinkPhase));
+  { Eye brightness rides next to the blink dim so both shape the eyes'
+    final intensity together. }
+  FnUniform1f(FLocH_EyeBrightness, FEyeBrightness);
+  { Speech forcefield mouth height + holo-side emotion id (0 neutral,
+    1 thinking, 2 happy, 3 alert) for the mouth-corner modulation. }
+  FnUniform1f(FLocH_SpeechYOffset, FSpeechYOffset);
+  FnUniform1i(FLocH_EmotionMode, Ord(FEmotionMode));
+  { v0.5.0 - lip-slit forcefield tuning pair: impulse strength and slit
+    width, read fresh every frame so slider drags apply instantly. }
+  FnUniform1f(FLocH_MouthForce, FMouthForce);
+  FnUniform1f(FLocH_MouthWidth, FMouthWidth);
   FnUniform4f(FLocH_HeadCenter, FHeadCenter.X, FHeadCenter.Y, FHeadCenter.Z, 0);
   FnUniform4f(FLocH_HeadSize, Max(1.0, FHeadSize.X), Max(1.0, FHeadSize.Y), Max(1.0, FHeadSize.Z), 0);
   { Custom inner-mesh flag: a loaded core mesh carries its own scale /
@@ -4277,6 +4686,85 @@ begin
     FGlowIntensity := EnsureRange(Value, 0.0, 4.0);
 end;
 
+procedure TSkChaos.SetEyeBrightness(const Value: Single);
+begin
+  { Same plain-clamp pattern as the neighbouring appearance setters: the
+    shader reads the value once per frame through uEyeBrightness. }
+  if FEyeBrightness <> Value then
+    FEyeBrightness := EnsureRange(Value, 0.1, 2.5);
+end;
+
+procedure TSkChaos.SetSpeechYOffset(const Value: Single);
+begin
+  { Mouth height of the speech forcefield in head-local Y units; the
+    holo shader reads it through uSpeechYOffset each frame. }
+  if FSpeechYOffset <> Value then
+    FSpeechYOffset := EnsureRange(Value, -0.25, 0.35);
+end;
+
+procedure TSkChaos.SetMouthForce(const Value: Single);
+begin
+  { v0.5.0 - lip impulse strength (0.0 .. 2.0, default 0.45): pure
+    uniform (uMouthForce), no rebuild - the compute shader scales the
+    vertical lip impulse (and, capped at 1.0, the spring softening)
+    with it every frame. }
+  if FMouthForce <> Value then
+    FMouthForce := EnsureRange(Value, 0.0, 2.0);
+end;
+
+procedure TSkChaos.SetMouthWidth(const Value: Single);
+begin
+  { v0.5.0 - lip-slit horizontal extent (0.08 .. 0.60, default 0.24):
+    uMouthWidth. The shader divides 0.06 by it for mDiff's X scaling, so
+    a smaller value narrows the mouth (steeper X falloff), a larger one
+    widens the lip slit. Pure uniform - no rebuild on change. }
+  if FMouthWidth <> Value then
+    FMouthWidth := EnsureRange(Value, 0.08, 0.60);
+end;
+
+function TSkChaos.PrimsUsedText: string;
+
+  function CountK(const AValue: Int64): string;
+  begin
+    { Second-Life-style k-format: 48.2k, 91.4k - one decimal, no trailing
+      zero, plain integer below 10k so small meshes stay exact. }
+    if AValue >= 10000 then
+      Result := FormatFloat('0.0"k"', AValue / 1000.0)
+    else
+      Result := IntToStr(AValue);
+  end;
+
+var
+  Objects: Integer;
+  Verts: Int64;
+  Tris: Int64;
+begin
+  { "Prims Used" line for the Info / Debug tab, in the Second-Life
+    viewer's spirit (Objects | Verts | Tris | Particles). Objects counts
+    the loaded meshes (outer mesh plus custom inner core when one is
+    loaded). Verts is the loader's point count per mesh - the loader
+    samples mesh surfaces into points, so this IS the vertex figure the
+    pipeline actually consumed. Tris follows the loader's own sampling
+    relation (roughly two surface samples per source triangle), which
+    keeps the figure honest for particle-sampled meshes instead of
+    pretending a full triangle list exists. Particles is the live GPU
+    count against the configured budget cap. }
+  Objects := 0;
+  Verts := 0;
+  if Length(FMeshResult.Points) > 0 then
+  begin
+    Inc(Objects);
+    Inc(Verts, Length(FMeshResult.Points));
+  end;
+  if Length(FInnerMeshResult.Points) > 0 then
+  begin
+    Inc(Objects);
+    Inc(Verts, Length(FInnerMeshResult.Points));
+  end;
+  Tris := Verts * 2;
+  Result := Format('Objects: %d | Verts: %s | Tris: %s | Particles: %s / %s', [Objects, CountK(Verts), CountK(Tris), CountK(FParticleCount), CountK(FParticleBudget)]);
+end;
+
 procedure TSkChaos.SetRimLightStrength(const Value: Single);
 begin
   if FRimLightStrength <> Value then
@@ -4479,6 +4967,137 @@ begin
   UploadSSBO;
 end;
 
+{------------------------------------------------------------------------------
+  Package D - 3D mesh rotation (live, no reload)
+------------------------------------------------------------------------------}
+
+procedure TSkChaos.UpdateRotatedTargets;
+var
+  I, J: Integer;
+  P: ^TParticleCPU;
+  RX, RY, RZ: Single;
+  CX, CY, CZ, SX, SY, SZ: Single;
+  OX, OY, OZ, TX, TY, TZ, WX, WY, WZ: Single;
+begin
+  { Live retarget of both rotation groups in one SSBO pass. The outer
+    cloud's targets rotate around the head centre, the custom inner
+    core's slice around its own placed centre, both in the fixed
+    X->Y->Z euler order. Crucially each rewrite derives from the
+    ORIGINAL source positions (outer: FMeshResult.Points, core: the
+    scale * point + centre formula), never from the already-rotated
+    TX/TY/TZ in the SSBO - otherwise a second slider drag would rotate
+    the rotated positions again and compound the error. The shader's
+    spring physics then eases every particle toward its rotated goal,
+    so the avatar visibly swings into the new orientation: no mesh
+    reload, no forming scanline. Runs under the data lock like every
+    other retarget; UploadSSBO flags the deferred upload for the render
+    thread. Guard: with no mesh source (photo / depth map) there is
+    nothing to rotate. }
+  if Length(FMeshResult.Points) = 0 then
+    Exit;
+  RX := DegToRad(FHeadRotX);
+  RY := DegToRad(FHeadRotY);
+  RZ := DegToRad(FHeadRotZ);
+  CX := Cos(RX);
+  SX := Sin(RX);
+  CY := Cos(RY);
+  SY := Sin(RY);
+  CZ := Cos(RZ);
+  SZ := Sin(RZ);
+  FDataLock.Enter;
+  try
+    { Outer cloud: exactly the range [0 .. FInnerCoreStartIdx - 1]
+      (BuildMeshTargets appends the core slice AFTER the outer cloud;
+      FInnerCoreStartIdx = BudgetUsed when no core exists, which covers
+      the whole array). The per-particle source is the ORIGINAL mesh
+      point at the same emission index - BuildMeshTargets filled both
+      from the same loop counter, so index I of the cloud maps to
+      FMeshResult.Points[I] whenever that array still holds the point
+      (budget clipping can stop the walk earlier - then the cloud is
+      shorter and the loop bound J already respects it). }
+    J := FInnerCoreStartIdx;
+    if J < 0 then
+      J := Integer(FParticleCount);
+    if J > Integer(FParticleCount) then
+      J := Integer(FParticleCount);
+    if J > Length(FMeshResult.Points) then
+      J := Length(FMeshResult.Points);
+    OX := FHeadCenter.X;
+    OY := FHeadCenter.Y;
+    OZ := FHeadCenter.Z;
+    for I := 0 to J - 1 do
+    begin
+      P := @FParticleCPU[I * SSBO_PARTICLE_SIZE];
+      { Rotate the original loaded point around the head centre. }
+      TX := FMeshResult.Points[I].Position.X - OX;
+      TY := FMeshResult.Points[I].Position.Y - OY;
+      TZ := FMeshResult.Points[I].Position.Z - OZ;
+      { X axis }
+      WX := TX;
+      WY := TY * CX - TZ * SX;
+      WZ := TY * SX + TZ * CX;
+      { Y axis }
+      TX := WX * CY + WZ * SY;
+      TY := WY;
+      TZ := -WX * SY + WZ * CY;
+      { Z axis }
+      WX := TX * CZ - TY * SZ;
+      WY := TX * SZ + TY * CZ;
+      P^.TX := WX + OX;
+      P^.TY := WY + OY;
+      P^.TZ := WZ + OZ;
+    end;
+    { Custom inner core slice: same euler order around the core's own
+      placed centre (head centre + the core offset Y), applied to the
+      core's own placement formula (scale * source point + centre +
+      offset), so scale / offset stay intact while the core spins
+      independently of the skull. }
+    if (FInnerCoreCount > 0) and (FInnerCoreStartIdx >= 0) and (FInnerCoreStartIdx + FInnerCoreCount <= Integer(FParticleCount)) then
+    begin
+      RX := DegToRad(FCoreRotX);
+      RY := DegToRad(FCoreRotY);
+      RZ := DegToRad(FCoreRotZ);
+      CX := Cos(RX);
+      SX := Sin(RX);
+      CY := Cos(RY);
+      SY := Sin(RY);
+      CZ := Cos(RZ);
+      SZ := Sin(RZ);
+      OX := FHeadCenter.X;
+      OY := FHeadCenter.Y + FInnerCoreOffsetY;
+      OZ := FHeadCenter.Z;
+      for I := 0 to FInnerCoreCount - 1 do
+      begin
+        if I > High(FInnerMeshResult.Points) then
+          Break;
+        J := FInnerCoreStartIdx + I;
+        P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
+        { Scaled source point relative to the core centre. }
+        TX := FInnerMeshResult.Points[I].Position.X * FInnerCoreScale;
+        TY := FInnerMeshResult.Points[I].Position.Y * FInnerCoreScale;
+        TZ := FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale;
+        { X axis }
+        WX := TX;
+        WY := TY * CX - TZ * SX;
+        WZ := TY * SX + TZ * CX;
+        { Y axis }
+        TX := WX * CY + WZ * SY;
+        TY := WY;
+        TZ := -WX * SY + WZ * CY;
+        { Z axis }
+        WX := TX * CZ - TY * SZ;
+        WY := TX * SZ + TY * CZ;
+        P^.TX := WX + OX;
+        P^.TY := WY + OY;
+        P^.TZ := WZ + OZ;
+      end;
+    end;
+  finally
+    FDataLock.Leave;
+  end;
+  UploadSSBO;
+end;
+
 procedure TSkChaos.SetInnerCoreScale(const Value: Single);
 begin
   if FInnerCoreScale <> Value then
@@ -4509,6 +5128,70 @@ begin
       UpdateInnerCoreTargets
     else
       RebuildTargetCloud;
+    NotifyActivity;
+  end;
+end;
+
+{ Package D - rotation setters: clamp -180..+180 degrees, then retarget
+  the live SSBO (UpdateRotatedTargets). No mesh reload, no forming
+  animation restart - the spring physics eases the visible swing. }
+
+procedure TSkChaos.SetHeadRotX(const Value: Single);
+begin
+  if FHeadRotX <> Value then
+  begin
+    FHeadRotX := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetHeadRotY(const Value: Single);
+begin
+  if FHeadRotY <> Value then
+  begin
+    FHeadRotY := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetHeadRotZ(const Value: Single);
+begin
+  if FHeadRotZ <> Value then
+  begin
+    FHeadRotZ := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetCoreRotX(const Value: Single);
+begin
+  if FCoreRotX <> Value then
+  begin
+    FCoreRotX := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetCoreRotY(const Value: Single);
+begin
+  if FCoreRotY <> Value then
+  begin
+    FCoreRotY := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetCoreRotZ(const Value: Single);
+begin
+  if FCoreRotZ <> Value then
+  begin
+    FCoreRotZ := EnsureRange(Value, -180.0, 180.0);
+    UpdateRotatedTargets;
     NotifyActivity;
   end;
 end;
@@ -5349,6 +6032,14 @@ begin
     Ini.WriteInteger('Mesh', 'InnerCoreBudget', Integer(FInnerCoreBudget));
     Ini.WriteInteger('Mesh', 'ParticleBudget', Integer(FParticleBudget));
     Ini.WriteString('Mesh', 'CustomEyePartName', FCustomEyePartName);
+    { Package D - per-mesh euler rotation in degrees; presets round-trip
+      the straightening a user applied to a pre-rotated Sketchfab model. }
+    Ini.WriteFloat('Mesh', 'HeadRotX', FHeadRotX);
+    Ini.WriteFloat('Mesh', 'HeadRotY', FHeadRotY);
+    Ini.WriteFloat('Mesh', 'HeadRotZ', FHeadRotZ);
+    Ini.WriteFloat('Mesh', 'CoreRotX', FCoreRotX);
+    Ini.WriteFloat('Mesh', 'CoreRotY', FCoreRotY);
+    Ini.WriteFloat('Mesh', 'CoreRotZ', FCoreRotZ);
 
     Ini.WriteInteger('Style', 'HoloStyle', Ord(FHoloStyle));
     WriteColor('Style', 'FaceColor', FFaceColor);
@@ -5357,6 +6048,17 @@ begin
     Ini.WriteFloat('Style', 'ParticleSize', FParticleSize);
     Ini.WriteFloat('Style', 'Softness', FSoftness);
     Ini.WriteFloat('Style', 'RimPower', FRimPower);
+    { RimLightStrength / HoloAlpha / JitterAmount join the round-trip: they
+      are live panel knobs (rim light, holo alpha, jitter amount trackbars)
+      that previously reset to their constructor defaults on every preset
+      reload, silently drifting the saved look away from what the user had
+      tuned. }
+    Ini.WriteFloat('Style', 'RimLightStrength', FRimLightStrength);
+    Ini.WriteFloat('Style', 'HoloAlpha', FHoloAlpha);
+    Ini.WriteFloat('Style', 'JitterAmount', FJitterAmount);
+    { Eye brightness round-trips with the other Style knobs so a tuned
+      glow level survives preset reloads. }
+    Ini.WriteFloat('Style', 'EyeBrightness', FEyeBrightness);
     Ini.WriteFloat('Style', 'InnerGlow', FInnerGlow);
     Ini.WriteFloat('Style', 'InnerParticleSize', FInnerParticleSize);
     Ini.WriteFloat('Style', 'InnerSoftness', FInnerSoftness);
@@ -5391,6 +6093,12 @@ begin
       this keeps the split toggles + lip-sync mode alive per preset). }
     Ini.WriteBool('AI', 'TtsEnabled', FVoiceTtsEnabled);
     Ini.WriteBool('AI', 'SttEnabled', FVoiceSttEnabled);
+    { Speech forcefield mouth height: head-local Y, tuned per model. }
+    Ini.WriteFloat('AI', 'SpeechYOffset', FSpeechYOffset);
+    { v0.5.0 - lip-slit forcefield tuning pair in its own [Face] section:
+      impulse strength + slit width, per-preset like SpeechYOffset. }
+    Ini.WriteFloat('Face', 'MouthForce', FMouthForce);
+    Ini.WriteFloat('Face', 'MouthWidth', FMouthWidth);
     { Legacy key kept for older builds: master on = both sides on. }
     Ini.WriteBool('AI', 'VoiceEnabled', FVoiceTtsEnabled or FVoiceSttEnabled);
     Ini.WriteBool('AI', 'MicLipSyncOnly', (FVoicePipeline <> nil) and FVoicePipeline.MicLipSyncOnly);
@@ -5479,6 +6187,18 @@ begin
       else
         InnerCore := Ini.ReadBool('Mesh', 'InnerCore', FInnerCore);
 
+      { Package D - per-mesh euler rotation (degrees): read AFTER the mesh
+        / core loads above so the loaded cloud exists to retarget; the
+        setters clamp to -180..+180 and retarget the live SSBO through
+        UpdateRotatedTargets (no reload, no forming restart). Missing keys
+        in old presets keep the live (default 0) value. }
+      HeadRotX := Ini.ReadFloat('Mesh', 'HeadRotX', FHeadRotX);
+      HeadRotY := Ini.ReadFloat('Mesh', 'HeadRotY', FHeadRotY);
+      HeadRotZ := Ini.ReadFloat('Mesh', 'HeadRotZ', FHeadRotZ);
+      CoreRotX := Ini.ReadFloat('Mesh', 'CoreRotX', FCoreRotX);
+      CoreRotY := Ini.ReadFloat('Mesh', 'CoreRotY', FCoreRotY);
+      CoreRotZ := Ini.ReadFloat('Mesh', 'CoreRotZ', FCoreRotZ);
+
       { Style: enum index, hex colours, then the tuning floats. }
       I := Ini.ReadInteger('Style', 'HoloStyle', Ord(FHoloStyle));
       if (I >= Ord(Low(THoloStyle))) and (I <= Ord(High(THoloStyle))) then
@@ -5489,6 +6209,14 @@ begin
       ParticleSize := Ini.ReadFloat('Style', 'ParticleSize', FParticleSize);
       Softness := Ini.ReadFloat('Style', 'Softness', FSoftness);
       RimPower := Ini.ReadFloat('Style', 'RimPower', FRimPower);
+      { Counterparts of the three keys added to SavePresetToFile; missing
+        keys in old presets keep the live (default) value. }
+      RimLightStrength := Ini.ReadFloat('Style', 'RimLightStrength', FRimLightStrength);
+      HoloAlpha := Ini.ReadFloat('Style', 'HoloAlpha', FHoloAlpha);
+      JitterAmount := Ini.ReadFloat('Style', 'JitterAmount', FJitterAmount);
+      { Eye brightness: missing key in old presets keeps the live (default
+        1.0) value, like the three knobs above. }
+      EyeBrightness := Ini.ReadFloat('Style', 'EyeBrightness', FEyeBrightness);
       InnerGlow := Ini.ReadFloat('Style', 'InnerGlow', FInnerGlow);
       InnerParticleSize := Ini.ReadFloat('Style', 'InnerParticleSize', FInnerParticleSize);
       InnerSoftness := Ini.ReadFloat('Style', 'InnerSoftness', FInnerSoftness);
@@ -5552,6 +6280,14 @@ begin
         section and re-activates the pipeline via ActivatePendingVoice. }
       FVoiceTtsEnabled := Ini.ReadBool('AI', 'TtsEnabled', Ini.ReadBool('AI', 'VoiceEnabled', False));
       FVoiceSttEnabled := Ini.ReadBool('AI', 'SttEnabled', Ini.ReadBool('AI', 'VoiceEnabled', False));
+      { Speech forcefield mouth height: a missing key in old presets keeps
+        the live (default 0.09) value, like the toggles above. }
+      SpeechYOffset := Ini.ReadFloat('AI', 'SpeechYOffset', FSpeechYOffset);
+      { v0.5.0 - lip-slit forcefield tuning pair ([Face] section): missing
+        keys in old presets keep the live defaults (0.45 / 0.24); the
+        setters clamp to the property ranges while loading. }
+      MouthForce := Ini.ReadFloat('Face', 'MouthForce', FMouthForce);
+      MouthWidth := Ini.ReadFloat('Face', 'MouthWidth', FMouthWidth);
 
       if Parent is TControl then
         ClampIntoParent(X, Y)
@@ -5599,6 +6335,20 @@ begin
     NotifyActivity;
   end;
 end;
+
+initialization
+  { Voice-init lock lives for the whole process (see the unit-level var
+    block): create it before any TSkChaos can possibly start a background
+    activation, keep it until finalization so no Enter/Exit pair can ever
+    hit a freed monitor. }
+  VoiceInitLock := TObject.Create;
+
+
+finalization
+  { Symmetric teardown; guarded so a double finalization cannot AV. The
+    flag stays False->True only via the destructor handshake and is simply
+    left as-is here (process is going down anyway). }
+  FreeAndNil(VoiceInitLock);
 
 end.
 

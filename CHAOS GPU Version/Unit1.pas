@@ -3,9 +3,10 @@ unit Unit1;
 interface
 
 uses
-  System.SysUtils, System.Types, System.UITypes, System.Classes, System.Variants,
-  Winapi.Windows, Winapi.Messages, FMX.Platform.Win, FMX.Types, FMX.Controls,
-  FMX.Forms, FMX.Graphics, FMX.Dialogs, Yutani.Chaos.Skia.GPU, uControls;
+  System.SysUtils, System.Types, System.UITypes, System.Classes, Winapi.Windows,
+  Winapi.Messages, Winapi.DwmApi, FMX.Platform.Win, FMX.Types, FMX.Controls,
+  FMX.Forms, FMX.Graphics, FMX.Skia, System.Skia, FMX.Utils, System.Math,
+  Yutani.Chaos.Skia.GPU, uControls;
 
 type
   TForm1 = class(TForm)
@@ -14,16 +15,21 @@ type
     procedure FormShow(Sender: TObject);
   private
     FChaos: TSkChaos;
-    { Win32 topmost stabilization: raw GWLP_WNDPROC subclass on the real HWND.
-      FMX's TFormStyle.StayOnTop sets the z-order only once; the DWM, explorer
-      restarts and monitor changes silently drop the topmost band again, so
-      this hook re-asserts HWND_TOPMOST on the relevant window messages:
-      WM_WINDOWPOSCHANGING rewrites hwndInsertAfter before the z-order is
-      applied, WM_DISPLAYCHANGE / WM_ACTIVATEAPP push topmost back directly. }
-    FWndProcHook: Pointer;       // original wndproc, restored on destroy
-    FHookedWnd: HWND;            // HWND the subclass was installed on
+    FWndProcHook: Pointer;
+    FHookedWnd: HWND;
+    FShuttingDown: Boolean;
+    FHighlightHost: TSkPaintBox;
+    FHighlightTick: TTimer;
+    FDwmEnabled: Boolean;
     procedure InstallTopmostHook;
     procedure RemoveTopmostHook;
+    procedure HighlightTick(Sender: TObject);
+    procedure OnHighlighterWake(Sender: TObject);
+    procedure OnHighlighterDraw(ASender: TObject; const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single);
+    procedure SetupDwmPreview;
+    procedure SendIconicThumbnail(Wnd: HWND; AMaxWidth, AMaxHeight: Integer);
+    procedure SendIconicLivePreview(Wnd: HWND);
+    function CaptureAvatarBitmap(AWidth, AHeight: Integer): HBITMAP;
   public
   end;
 
@@ -34,37 +40,32 @@ implementation
 {$R *.fmx}
 
 const
-  { Window property atoms for the topmost subclass. SetProp stores a
-    HANDLE-sized value on the HWND; the subclass reads the original proc
-    back from it on every message, so no global variables are needed and
-    several forms could install the hook independently. }
   YUTANI_ORIGPROC_PROP = 'YutaniOrigProc';
-
-{------------------------------------------------------------------------------
-  Win32 subclass procedure (stdcall, window thread). A plain stdcall function
-  has no Self pointer, so the owning form is resolved through the Form1 global
-  (the only top-level overlay host in this application) and guarded with nil
-  checks - the hook is uninstalled before the form is freed.
-
-  WM_WINDOWPOSCHANGING: while StayOnTop is active and the message actually
-  changes the z-order (no SWP_NOZORDER), the requested insert-after window is
-  redirected to HWND_TOPMOST before Windows applies it, so any reposition that
-  would drop the overlay back into the normal band (full-screen apps, window
-  managers, shell) is amended on the fly.
-
-  WM_DISPLAYCHANGE / WM_ACTIVATEAPP: resolution switches and app activations
-  commonly strip the topmost band; re-assert it immediately with a pure
-  z-order-only SetWindowPos (no move, no size, no focus steal).
-------------------------------------------------------------------------------}
-var
-  GShuttingDown: Boolean = False;
 
 function YutaniTopmostHookProc(Wnd: HWND; Msg: UINT; WParam: WParam; LParam: LParam): LRESULT; stdcall;
 var
   OrigProc: FARPROC;
   PPos: ^TWindowPos;
 begin
-  if GShuttingDown or (Msg = WM_DESTROY) or (Msg = WM_NCDESTROY) then
+  if (Form1 <> nil) and (not Form1.FShuttingDown) then
+  begin
+    case Msg of
+      WM_DWMSENDICONICTHUMBNAIL:
+        if Form1.FDwmEnabled then
+        begin
+          Form1.SendIconicThumbnail(Wnd, LoWord(WParam), HiWord(WParam));
+          Exit(0);
+        end;
+      WM_DWMSENDICONICLIVEPREVIEWBITMAP:
+        if Form1.FDwmEnabled then
+        begin
+          Form1.SendIconicLivePreview(Wnd);
+          Exit(0);
+        end;
+    end;
+  end;
+
+  if ((Form1 <> nil) and Form1.FShuttingDown) or (Msg = WM_DESTROY) or (Msg = WM_NCDESTROY) then
   begin
     OrigProc := Pointer(GetPropW(Wnd, YUTANI_ORIGPROC_PROP));
     if OrigProc <> nil then
@@ -83,7 +84,6 @@ begin
     case Msg of
       WM_WINDOWPOSCHANGING:
         begin
-          { Amend the requested z-order before Windows applies it. }
           PPos := Pointer(LParam);
           if (PPos^.flags and SWP_NOZORDER) = 0 then
             PPos^.hwndInsertAfter := HWND_TOPMOST;
@@ -103,9 +103,6 @@ var
   Wnd: HWND;
   PrevProc: Pointer;
 begin
-  { Idempotent: skip while a subclass is already installed. Self.Handle <> nil
-    (NEVER HandleAllocated - that would create the handle as a side effect):
-    only install once the platform window really exists. }
   if FWndProcHook <> nil then
     Exit;
   if not (Self.Handle <> nil) then
@@ -118,8 +115,6 @@ begin
   PrevProc := Pointer(SetWindowLongPtr(Wnd, GWLP_WNDPROC, NativeInt(@YutaniTopmostHookProc)));
   if PrevProc = nil then
   begin
-    { SetWindowLongPtr failed (protected / already being destroyed): clean
-      the property back up and leave the hook uninstalled. }
     RemovePropW(Wnd, YUTANI_ORIGPROC_PROP);
     FHookedWnd := 0;
     Exit;
@@ -131,9 +126,6 @@ procedure TForm1.RemoveTopmostHook;
 begin
   if FWndProcHook = nil then
     Exit;
-  { Restore the original procedure BEFORE the form tears the HWND down, but
-    only if our subclass is still the installed one (a later re-creation of
-    the HWND by FMX would have reset GWLP_WNDPROC on its own). }
   if (FHookedWnd <> 0) and IsWindow(FHookedWnd) then
   begin
     if Pointer(GetWindowLongPtr(FHookedWnd, GWLP_WNDPROC)) = @YutaniTopmostHookProc then
@@ -172,51 +164,206 @@ begin
   end;
 
   FChaos.Active := True;
-  { Publish the live avatar to the control panel + tray menu so they do not
-    have to fall back to the recursive FindChaos scan. }
   GChaos := FChaos;
-  { Default desktop-pet behaviour: look at the cursor, float above
-    other windows, and let clicks pass through to the desktop. Each
-    is a live option on the tray menu and the controls panel.
-    Click-through stays OFF when the startup preset restored
-    DragMode = True: the preset explicitly wants mouse input for
-    dragging, and forcing click-through here would fight it. }
   FChaos.MouseFollow := True;
   FChaos.StayOnTop := True;
   if not FChaos.DragMode then
     FChaos.ClickThrough := True;
-  { FMX finalizes the window handle when the form is shown (Transparency /
-    FormStyle recreate the HWND), which drops the raw WS_EX_TRANSPARENT flag
-    applied above. Re-apply it from OnShow so click-through is live from the
-    very first show, not only after the first manual toggle. }
+
+  FHighlightHost := TSkPaintBox.Create(Self);
+  FHighlightHost.Parent := Self;
+  FHighlightHost.SetBounds(0, 0, ClientWidth, ClientHeight);
+  FHighlightHost.HitTest := False;
+  FHighlightHost.Visible := False;
+  FHighlightHost.OnDraw := OnHighlighterDraw;
+  FHighlightHost.BringToFront;
+  FChaos.SetHighlighterBounds(ClientWidth, ClientHeight);
+
+  FHighlightTick := TTimer.Create(Self);
+  FHighlightTick.Interval := 16;
+  FHighlightTick.OnTimer := HighlightTick;
+  FHighlightTick.Enabled := True;
+  FChaos.OnHighlighterWake := OnHighlighterWake;
+
   Self.OnShow := FormShow;
+end;
+
+procedure TForm1.OnHighlighterDraw(ASender: TObject; const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single);
+var
+  Cur: TPoint;
+begin
+  if (FChaos = nil) or (not FChaos.HighlighterBusy) then
+    Exit;
+  if not GetCursorPos(Cur) then
+    Cur := Point(-16000, -16000);
+  FChaos.RenderHighlighterOverlay(ACanvas, 1 / 60, Cur.X, Cur.Y, True);
+end;
+
+procedure TForm1.HighlightTick(Sender: TObject);
+begin
+  if (FChaos = nil) or (FHighlightHost = nil) then
+    Exit;
+  if FChaos.HighlighterBusy then
+  begin
+    if not FHighlightHost.Visible then
+    begin
+      FHighlightHost.Visible := True;
+      FHighlightHost.BringToFront;
+    end;
+    FHighlightHost.Redraw;
+  end
+  else if FHighlightHost.Visible then
+    FHighlightHost.Visible := False;
+end;
+
+procedure TForm1.OnHighlighterWake(Sender: TObject);
+begin
+  if FHighlightHost = nil then
+    Exit;
+  if not FHighlightHost.Visible then
+  begin
+    FHighlightHost.Visible := True;
+    FHighlightHost.BringToFront;
+  end;
+  FHighlightHost.Redraw;
+  if FHighlightTick <> nil then
+    FHighlightTick.Enabled := True;
+end;
+
+procedure TForm1.SetupDwmPreview;
+var
+  Wnd: HWND;
+  Attr: Integer;
+begin
+  Wnd := WindowHandleToPlatform(Self.Handle).Wnd;
+  if Wnd = 0 then
+    Exit;
+  Attr := 1;
+  FDwmEnabled := Succeeded(DwmSetWindowAttribute(Wnd, DWMWA_FORCE_ICONIC_REPRESENTATION, @Attr, SizeOf(Attr)));
+  if FDwmEnabled then
+  begin
+    Attr := 1;
+    DwmSetWindowAttribute(Wnd, DWMWA_HAS_ICONIC_BITMAP, @Attr, SizeOf(Attr));
+  end;
+end;
+
+procedure TForm1.SendIconicThumbnail(Wnd: HWND; AMaxWidth, AMaxHeight: Integer);
+var
+  Bmp: HBITMAP;
+begin
+  if (FChaos = nil) or (AMaxWidth <= 0) or (AMaxHeight <= 0) then
+    Exit;
+  if AMaxWidth > AMaxHeight then
+    AMaxWidth := AMaxHeight;
+  Bmp := CaptureAvatarBitmap(AMaxWidth, AMaxHeight);
+  if Bmp = 0 then
+    Exit;
+  try
+    DwmSetIconicThumbnail(Wnd, Bmp, 0);
+  finally
+    DeleteObject(Bmp);
+  end;
+end;
+
+procedure TForm1.SendIconicLivePreview(Wnd: HWND);
+var
+  Bmp: HBITMAP;
+begin
+  if FChaos = nil then
+    Exit;
+  Bmp := CaptureAvatarBitmap(Round(FChaos.Width), Round(FChaos.Height));
+  if Bmp = 0 then
+    Exit;
+  try
+    DwmSetIconicLivePreviewBitmap(Wnd, Bmp, nil, 0);
+  finally
+    DeleteObject(Bmp);
+  end;
+end;
+
+function TForm1.CaptureAvatarBitmap(AWidth, AHeight: Integer): HBITMAP;
+const
+  BACKDROP: Cardinal = $FF1C1310;
+var
+  Img: FMX.Graphics.TBitmap;
+  M: FMX.Graphics.TBitmapData;
+  X, Y, OffX, OffY, SrcX, SrcY: Integer;
+  SrcRow, DstRow: PCardinal;
+  BI: TBitmapInfo;
+  DC: HDC;
+  BitsPtr: Pointer;
+begin
+  Result := 0;
+  if (FChaos = nil) or (AWidth <= 0) or (AHeight <= 0) then
+    Exit;
+  Img := FChaos.MakeScreenshot;
+  if Img = nil then
+    Exit;
+  try
+    if not Img.Map(TMapAccess.Read, M) then
+    begin
+      Result := 0;
+      Exit;
+    end;
+    try
+      FillChar(BI, SizeOf(BI), 0);
+      BI.bmiHeader.biSize := SizeOf(TBitmapInfoHeader);
+      BI.bmiHeader.biWidth := AWidth;
+      BI.bmiHeader.biHeight := -AHeight;
+      BI.bmiHeader.biPlanes := 1;
+      BI.bmiHeader.biBitCount := 32;
+      BI.bmiHeader.biCompression := BI_RGB;
+      DC := GetDC(0);
+      try
+        Result := CreateDIBSection(DC, BI, DIB_RGB_COLORS, BitsPtr, 0, 0);
+      finally
+        ReleaseDC(0, DC);
+      end;
+      if (Result = 0) or (BitsPtr = nil) then
+        Exit;
+
+      OffX := (AWidth - Img.Width) div 2;
+      OffY := (AHeight - Img.Height) div 2;
+      for Y := 0 to AHeight - 1 do
+      begin
+        DstRow := PCardinal(PByte(BitsPtr) + Y * AWidth * 4);
+        SrcY := Y - OffY;
+        if (SrcY >= 0) and (SrcY < Img.Height) then
+          SrcRow := PCardinal(PByte(M.Data) + SrcY * M.Pitch)
+        else
+          SrcRow := nil;
+        for X := 0 to AWidth - 1 do
+        begin
+          SrcX := X - OffX;
+          if (SrcRow <> nil) and (SrcX >= 0) and (SrcX < Img.Width) then
+            DstRow^ := PCardinal(PByte(SrcRow) + SrcX * 4)^
+          else
+            DstRow^ := BACKDROP;
+          Inc(DstRow);
+        end;
+      end;
+    finally
+      Img.Unmap(M);
+    end;
+  finally
+    Img.Free;
+  end;
 end;
 
 procedure TForm1.FormDestroy(Sender: TObject);
 begin
-  GShuttingDown := True;
+  FShuttingDown := True;
   GChaos := nil;
   RemoveTopmostHook;
-  { Restore the original wndproc before the form frees the HWND so the
-    subclass never fires on a half-torn-down window. }
-  RemoveTopmostHook;
-  { Final ai.ini save on the way down (QuitAfterDespawn -> Terminate ->
-    FormDestroy): a paste into an endpoint edit that fired no OnTyping /
-    OnChange event would otherwise be lost on quit. Guarded against a
-    destroyed / never-built panel. }
+  if FHighlightTick <> nil then
+  begin
+    FHighlightTick.Enabled := False;
+    FHighlightTick.Free;
+    FHighlightTick := nil;
+  end;
+  FHighlightHost := nil;
   if Form2 <> nil then
     Form2.SaveSettingsIfBuilt;
-  { Clear the global FIRST: uControls / tray still hold GChaos references,
-    and any access between here and their own teardown would chase a
-    dangling pointer. }
-  GChaos := nil;
-  { NO FreeAndNil here: FChaos was created with TSkChaos.Create(Self) and
-    Parent := Self, so FMX owns and frees it in the correct order while
-    tearing Form1 down. Freeing it here ourselves would leave a dangling
-    entry in the form's component/children lists - the later owner destroy
-    then walked into the TObject.InheritsFrom Access Violation at shutdown.
-    We only detach the global and switch the render loop off; the field is
-    nil-ed purely so late code can test it. }
   if FChaos <> nil then
     FChaos.Active := False;
   FChaos := nil;
@@ -224,17 +371,12 @@ end;
 
 procedure TForm1.FormShow(Sender: TObject);
 begin
-  { The window handle is now finalized by FMX; re-apply click-through so it
-    takes effect from the first show instead of only after a manual toggle. }
   if Assigned(FChaos) then
     FChaos.ApplyClickThrough;
-  { Install the topmost stabilization hook on the final handle; an HWND
-    re-creation (FormStyle / Transparency change) first hits RemoveTopmostHook
-    bookkeeping through the still-valid old install, and the guard makes this
-    call re-install cleanly on the new handle. }
   if FWndProcHook <> nil then
     RemoveTopmostHook;
   InstallTopmostHook;
+  SetupDwmPreview;
 end;
 
 end.

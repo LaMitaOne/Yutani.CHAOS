@@ -195,6 +195,12 @@ begin
   FSnake.Alpha := 0.0; // Starts invisible
   FSnake.SnakeColor := FSavedNormalColor; // Use the persistent color
   FSnake.Velocity := TPointF.Create(0, 0);
+  { HeadPos was never initialized: the record defaulted to (0, 0), so the
+    first activation started the entity at the top-left screen corner
+    instead of near its goal - the entity visibly warped in from there and
+    the dirty rect clipped most of the approach. Start centred inside the
+    default bounds; SetBounds / SendToPoint move it from here. }
+  FSnake.HeadPos := TPointF.Create(FBounds.CenterPoint.X, FBounds.CenterPoint.Y);
   FAllowMoodSwings := True;
 
   // Initialize Interaction Logic
@@ -953,10 +959,9 @@ var
   I: Integer;
   PathBuilder: ISkPathBuilder;
   Path: ISkPath;
-  Paint, CorePaint: ISkPaint;
+  Paint, CorePaint, GlowPaint: ISkPaint;
   P1, P2: TPointF;
   SwayX, SwayY: Single;
-  Filter: ISkImageFilter;
   HeadRadius: Single;
   Pulse: Single;
   AlphaRatio: Single;
@@ -964,34 +969,40 @@ var
 begin
   if (FSnake.Alpha < 0.01) then
     Exit;
+  if FSnake.PathHistory.Count < 2 then
+    Exit;
 
-  // Initialize Main Paint
+  // ========================================================================
+  // VISIBILITY FIX: the old chain put ONE image filter (drop shadow +
+  // blur) on the main paint. The blur swallowed the 5 px stroke into a
+  // ~10+ px translucent smear and the black drop shadow darkened it -
+  // the entity was technically rendered but practically invisible.
+  // New approach, same visual language:
+  //   1. GLOW pass - wide soft stroke at half alpha carries the halo.
+  //   2. CORE pass - the original sharp paint WITHOUT any image filter
+  //      draws the crisp, clearly visible body.
+  // The old Filter / ShadowBlur / GlowAmount block is intentionally kept
+  // out of the core paint; shadow + blur now live only on the glow pass
+  // where a smear is the point. (FSnake.GlowAmount / Shadow* values stay
+  // untouched so all existing callers keep their tuning.)
+  // ========================================================================
+
+  // --- 1. GLOW PASS (halo underneath everything) ---
+  GlowPaint := TSkPaint.Create;
+  GlowPaint.AntiAlias := True;
+  GlowPaint.Color := FSnake.SnakeColor;
+  GlowPaint.AlphaF := FSnake.Alpha * 0.55;
+  GlowPaint.Style := TSkPaintStyle.Stroke;
+  GlowPaint.StrokeCap := TSkStrokeCap.Round;
+  GlowPaint.StrokeWidth := Max(FSnake.Thickness * 2.2, FSnake.Thickness + FSnake.GlowAmount * 2.0);
+  if FSnake.ShadowBlur > 0 then
+    GlowPaint.ImageFilter := TSkImageFilter.MakeDropShadow(FSnake.ShadowOffset.X, FSnake.ShadowOffset.Y, FSnake.ShadowBlur, FSnake.ShadowBlur, FSnake.ShadowColor);
+
+  // Initialize Main Paint (the crisp core below)
   Paint := TSkPaint.Create;
   Paint.AntiAlias := True;
   Paint.Color := FSnake.SnakeColor;
   Paint.AlphaF := FSnake.Alpha;
-
-  // --- SETUP FX CHAIN ---
-  // 1. Shadow
-  if FSnake.ShadowBlur > 0 then
-    Filter := TSkImageFilter.MakeDropShadow(FSnake.ShadowOffset.X, FSnake.ShadowOffset.Y, FSnake.ShadowBlur, FSnake.ShadowBlur, FSnake.ShadowColor);
-
-  // 2. Glow (Compose with Shadow if exists)
-  if FSnake.GlowAmount > 0 then
-  begin
-    var LGlowFilter := TSkImageFilter.MakeBlur(FSnake.GlowAmount, FSnake.GlowAmount);
-    if Assigned(Filter) then
-      Filter := TSkImageFilter.MakeCompose(Filter, LGlowFilter)
-    else
-      Filter := LGlowFilter;
-  end;
-
-  // Apply filters
-  if Assigned(Filter) then
-    Paint.ImageFilter := Filter;
-
-  if FSnake.PathHistory.Count < 2 then
-    Exit;
 
   // ========================================================================
   // STYLE: SNAKE (Organic Trail)
@@ -1021,6 +1032,9 @@ begin
     end;
 
     Path := PathBuilder.Snapshot;
+    { Halo first (wide, soft), then the crisp core over it - the glow pass
+      reads the same path so the halo sits exactly under the body. }
+    Canvas.DrawPath(Path, GlowPaint);
     Canvas.DrawPath(Path, Paint);
 
     // Draw Lightning effect if attacking or Enraged
@@ -1051,7 +1065,8 @@ begin
 
     Path := PathBuilder.Snapshot;
 
-    // 1. Draw Outer Glow (Color)
+    // 1. Draw Outer Glow (Color) - halo underneath
+    Canvas.DrawPath(Path, GlowPaint);
     Canvas.DrawPath(Path, Paint);
 
     // 2. Draw White Core (Inner bright line)
@@ -1073,6 +1088,7 @@ begin
   else if FStyle = asFirefly then
   begin
     Paint.Style := TSkPaintStyle.Fill;
+    GlowPaint.Style := TSkPaintStyle.Fill;
 
     // 1. Draw Trail (Fading particles)
     for I := 0 to FSnake.PathHistory.Count - 1 do
@@ -1082,13 +1098,16 @@ begin
 
       // Set Alpha based on ratio
       Paint.AlphaF := FSnake.Alpha * AlphaRatio;
+      GlowPaint.AlphaF := Paint.AlphaF * 0.55;
 
       // Size decreases towards tail
       HeadRadius := (FSnake.Thickness * 0.8) * AlphaRatio;
       if HeadRadius < 1.0 then
         HeadRadius := 1.0;
 
-      // Draw Circle
+      // Draw Circle (halo first, core on top)
+      RectF := TRectF.Create(FSnake.PathHistory[I].X - HeadRadius * 2.2, FSnake.PathHistory[I].Y - HeadRadius * 2.2, FSnake.PathHistory[I].X + HeadRadius * 2.2, FSnake.PathHistory[I].Y + HeadRadius * 2.2);
+      Canvas.DrawOval(RectF, GlowPaint);
       RectF := TRectF.Create(FSnake.PathHistory[I].X - HeadRadius, FSnake.PathHistory[I].Y - HeadRadius, FSnake.PathHistory[I].X + HeadRadius, FSnake.PathHistory[I].Y + HeadRadius);
       Canvas.DrawOval(RectF, Paint);
     end;
@@ -1098,6 +1117,9 @@ begin
     HeadRadius := (FSnake.Thickness * 1.5) * Pulse;
 
     Paint.AlphaF := FSnake.Alpha;
+    GlowPaint.AlphaF := FSnake.Alpha * 0.55;
+    RectF := TRectF.Create(FSnake.HeadPos.X - HeadRadius * 2.2, FSnake.HeadPos.Y - HeadRadius * 2.2, FSnake.HeadPos.X + HeadRadius * 2.2, FSnake.HeadPos.Y + HeadRadius * 2.2);
+    Canvas.DrawOval(RectF, GlowPaint);
     RectF := TRectF.Create(FSnake.HeadPos.X - HeadRadius, FSnake.HeadPos.Y - HeadRadius, FSnake.HeadPos.X + HeadRadius, FSnake.HeadPos.Y + HeadRadius);
     Canvas.DrawOval(RectF, Paint);
   end;
