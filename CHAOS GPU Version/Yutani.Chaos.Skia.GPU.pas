@@ -1,6 +1,6 @@
 ﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
- *  Yutani C.H.A.O.S. Skia GPU v0.50 - Holographic AI Desktop Overlay
+ *  Yutani C.H.A.O.S. Skia GPU v0.51 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
  *  Module : Yutani.Chaos.Skia.GPU
  *  Type   : GPU-Accelerated Holographic AI Interface & Desktop Canvas
@@ -34,12 +34,13 @@
 interface
 
 uses
-  Winapi.Windows, System.SysUtils, System.Types, System.Classes, System.Math,
-  System.Math.Vectors, System.UITypes, System.SyncObjs, System.IniFiles,
-  System.IOUtils, System.Generics.Collections, System.Threading, FMX.Types,
-  FMX.Controls, FMX.Graphics, FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia,
-  uSkiaCustomThreadedBase, uSkiaAliveHighlighter, Yutani.MeshLoader,
-  Yutani.PhotoTo3D, Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo;
+  Winapi.Windows, Winapi.ShellAPI, System.SysUtils, System.Types, System.Classes,
+  System.Math, System.Math.Vectors, System.UITypes, System.SyncObjs,
+  System.IniFiles, System.IOUtils, System.Generics.Collections,
+  System.Threading, System.StrUtils, FMX.Types, FMX.Controls, FMX.Graphics,
+  FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia, uSkiaCustomThreadedBase,
+  uSkiaAliveHighlighter, Yutani.MeshLoader, Yutani.PhotoTo3D,
+  Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo;
 
 const
   CHAOS_WIDTH = 236;
@@ -97,6 +98,15 @@ const
     (SWP_NOSIZE / SWP_NOZORDER / SWP_NOACTIVATE) come from
     Winapi.Windows, which the unit already uses. }
   MONITORINFOF_PRIMARY = $00000001;
+
+  {   - known-folder GUIDs for the [open_app:<name>] start-menu
+    search (Winapi.ShellAPI does not export the Knownfolders.h constants):
+    FOLDERID_Programs = %APPDATA%\Microsoft\Windows\Start Menu\Programs,
+    FOLDERID_CommonPrograms = %ALLUSERSPROFILE%\Microsoft\Windows\Start
+    Menu\Programs. GUIDs verified against Microsoft Learn
+    (learn.microsoft.com/windows/win32/shell/knownfolderid). }
+  FOLDERID_Programs: TGUID = '{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}';
+  FOLDERID_CommonPrograms: TGUID = '{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}';
 
   { Visual style identifiers sent to the holo shader as uHoloStyle; the
     values must stay in sync with Ord(THoloStyle). }
@@ -482,6 +492,11 @@ type
       the full-desktop overlay host can switch itself visible immediately
       instead of waiting for its sleeping render loop to notice. }
     FOnHighlighterWake: TNotifyEvent;
+    {   - [open_controls] hook: fires on the main thread when the AI
+      asks for the settings panel. The GPU unit cannot reference uControls
+      (uses cycle), so the host form wires this to its own create-and-show
+      routine for Form2. }
+    FOnOpenControls: TNotifyEvent;
     FEmotionMode: TEmotionMode;
     FAccentColor, FEyeColor, FMouthColor, FFaceColor: TAlphaColor;
     { Alive highlighter entity (organic light-snake overlay) drawn on top of
@@ -546,7 +561,7 @@ type
       can be moved up (bust) or down (full head) per .glb model without
       re-rendering anything. }
     FSpeechYOffset: Single;
-    { v0.5.0 - lip-slit forcefield tuning pair beside SpeechYOffset:
+    {   - lip-slit forcefield tuning pair beside SpeechYOffset:
       MouthForce (0.0 .. 2.0, default 0.45) scales the vertical lip
       impulse and (capped at 1.0) the spring softening - how HARD the
       lips press apart while speaking. MouthWidth (0.08 .. 0.60, default
@@ -646,7 +661,11 @@ type
     { Locations of the speech forcefield mouth height and the holo-side
       emotion id (mouth-corner modulation). }
     FLocH_SpeechYOffset, FLocH_EmotionMode: Integer;
-    { v0.5.0 - locations of the lip-slit forcefield tuning pair
+    {   - locations of the subtile mood accents: uMoodAccentTint (vec3)
+      and uMoodTintStrength (float), uploaded per holo frame from the eased
+      CPU-side strength. }
+    FLocH_MoodAccentTint, FLocH_MoodTintStrength: Integer;
+    {   - locations of the lip-slit forcefield tuning pair
       (uMouthForce / uMouthWidth), uploaded per holo frame like
       uSpeechYOffset. }
     FLocH_MouthForce, FLocH_MouthWidth: Integer;
@@ -678,7 +697,7 @@ type
       the pipeline's own events marshal into it. }
     FAIClient: TYutaniAIClient;
     FVoicePipeline: TYutaniVoicePipeline;
-    { v0.5.0 - LLM master switch (default True): while False, AskAI drops
+    {   - LLM master switch (default True): while False, AskAI drops
       incoming chat requests BEFORE touching the client, so offline demos
       never surface HTTP-429 quota errors. SpeakVoice / Direct Speak stay
       fully functional - the guard only fences the LLM chat path. }
@@ -693,9 +712,54 @@ type
       wires its events. Kept public so the panel can call it explicitly. }
     FPendingVoiceActivation: Boolean;
     { Head-gesture spring targets: soft damped impulses on the head rotation
-      driven by the AI action tags (nod / shake / tilt / think / alert). }
+      driven by the AI action tags (nod / shake / tilt / think / alert).
+      v0.6.1 - the three explicit emotes fire at 4x the old amplitude, and
+      [shake] additionally arms a dedicated damped-sinus oscillator below
+      so the head swings left-right-left-right for ~2.75 full cycles
+      instead of the single spring dip. }
     FGestureVelX, FGestureVelY: Single;
     FGestureOffsetX, FGestureOffsetY: Single;
+    { v0.6.1 - [shake] oscillator: amplitude, elapsed time and total
+      duration. Zero amplitude = inactive; UpdateGestureSprings integrates
+      it and damps it towards the end so the head lands softly. }
+    FShakeOscAmp: Single;
+    FShakeOscTime: Double;
+    FShakeOscDur: Double;
+    { ----   - AI autonomy: confirmation engine + look overrides --------
+      Generic confirmation engine: a critical / system-near action id plus
+      its argument parked until the user repeats one of the explicit
+      multi-word phrases ('ja bestätigen', 'yes confirm', ...) or the
+      [confirm_yes] control tag arrives. FPendingExpireTick (GetTickCount64
+      ms) drops the request after ATimeoutSec seconds so a forgotten
+      question never lingers. All three fields live on the main thread
+      (HandleSpeechFinal / HandleAIActionTag are marshalled there). }
+    FPendingActionId: string;
+    FPendingActionArg: string;
+    FPendingExpireTick: UInt64;
+    { True after a CONFIRMED [close] while the farewell TTS is still
+      talking: HandleVoiceTtsEnd flips it back and runs QuitAfterDespawn,
+      so Application.Terminate never cuts the speech off mid-sentence. }
+    FCloseAfterSpeak: Boolean;
+    { KI-gesteuerte Blickrichtung: [look_left] / [look_right] / [look_up] /
+      [look_down] oversteer the gaze for ~3 seconds, [look_user] returns to
+      the mouse / user tracking immediately. FLookOverrideActive is the 0..1
+      crossfade the render thread eases (attack AND release ~2.5/s, so the
+      override blends in softly and fades back to tracking the same way);
+      FLookOverrideTimer counts the remaining hold seconds; FLookOverrideX/Y
+      carry the commanded direction (±1 / 0, scaled like FLookTarget). }
+    FLookOverrideActive: Single;
+    FLookOverrideTimer: Single;
+    FLookOverrideX, FLookOverrideY: Single;
+    { Subtile Stimmungs-Akzente: while a mood is active the holo shader tints
+      ONLY the eyes, the mouth-slit speech wave and the rim light toward a
+      mood colour (uMoodAccentTint) for ~4 seconds; FMoodTintStrength eases
+      up on emotion changes and back to 0 after the hold, so the preset
+      colours (uFaceColor etc.) stay untouched and calm. Render-thread side
+      field, driven from UpdateMoodAccentTint inside RenderEffect. }
+    FMoodAccentTint: TAlphaColor;
+    FMoodTintStrength: Single;
+    FMoodTintTimer: Single;
+    FMoodTintTargetStrength: Single;
     { Human-readable voice status for the panel's live label:
       Idle / Listening / Thinking / Speaking / Fallback: <reason>. }
     FVoiceStatusText: string;
@@ -759,6 +823,38 @@ type
     procedure UpdateLipSync(ADeltaTime: Double);
     procedure UpdateGestureSprings(ADeltaTime: Double);
     procedure ApplyHeadGesture(const ATag: string);
+    { ----   - AI autonomy: confirmation engine, look override, mood ---- }
+    { Parks a critical action for confirmation, stamps the expiry tick and
+      asks the question through the voice pipeline (main thread). }
+    procedure RequestConfirmation(const AActionId, AActionArg, AQuestionText: string; ATimeoutSec: Integer = 15);
+    { Checks a spoken / tagged user utterance against the explicit
+      multi-word confirmation phrases. Returns True and consumes the pending
+      action when the phrase matched. A bare 'ja' / 'yes' NEVER matches. }
+    function ConfirmPendingAction(const AUtterance: string): Boolean;
+    { Drops the pending action immediately (nein / abbrechen / cancel /
+      [confirm_no] or a new request superseding the old one). }
+    procedure CancelPendingAction(const AReason: string);
+    { Runs the confirmed action by id (main thread, TThread.Queue context):
+      'close' terminates after the TTS tail, 'open_app' launches the
+      confirmed .lnk through ShellExecute. }
+    procedure ExecuteConfirmedAction(const AActionId, AActionArg: string);
+    { True while a confirmation request is parked and not yet expired. }
+    function HasPendingConfirmation: Boolean;
+    { [look_*] command entry: sets the override direction, (re)starts the
+      3-second hold; 'look_user' cancels the override so tracking fades
+      back in. Main-thread callable (HandleAIActionTag). }
+    procedure CommandLookDirection(const ADirection: string);
+    { Searches the per-user and the common start-menu Programs folders
+      (FOLDERID_Programs / FOLDERID_CommonPrograms, recursive) for the
+      first .lnk whose file name contains ASearchTerm (case-insensitive).
+      Returns '' when nothing matched. }
+    function FindStartMenuShortcut(const ASearchTerm: string): string;
+    { [open_app:<name>] pipeline: resolve the shortcut, then either park the
+      confirmation request (path found) or answer that nothing matched. }
+    procedure HandleOpenAppCommand(const ASearchTerm: string);
+    { Per-frame mood-accent fade (render thread): eases FMoodTintStrength
+      toward FMoodTintTargetStrength and decays the hold timer back to 0. }
+    procedure UpdateMoodAccentTint(ADeltaTime: Double);
     { Split toggle setters: enabling either side activates the pending
       pipeline setup (the pipeline internally skips the capture device /
       engine per side), disabling stops feeding that side. }
@@ -773,7 +869,7 @@ type
     procedure SetEyeBrightness(const Value: Single);
     { SpeechYOffset setter: clamps -0.25 .. +0.35 (the panel slider range). }
     procedure SetSpeechYOffset(const Value: Single);
-    { v0.5.0 - mouth force / width setters: plain clamps, values are pure
+    {   - mouth force / width setters: plain clamps, values are pure
       shader uniforms (no rebuild, no retarget - the compute shader reads
       them fresh every frame). }
     procedure SetMouthForce(const Value: Single);
@@ -856,10 +952,10 @@ type
     procedure GenerateFaceTargets;
     procedure UploadSSBO;
     procedure ApplyUniforms(ATime, ADeltaTime: Double);
-    procedure DispatchClear;             // NEW
+    procedure DispatchClear;
     procedure DispatchFrame(ADeltaTime, ATime: Double);
     procedure ReadbackToPixelBuffer;
-    procedure ReinitParticlesForForming;           // NEW
+    procedure ReinitParticlesForForming;
     procedure SetMouthState(const Value: TMouthState);
     procedure SetEyeState(const Value: TEyeState);
     procedure SetEmotionMode(const Value: TEmotionMode);
@@ -1041,7 +1137,7 @@ type
     property VoiceSttEnabled: Boolean read FVoiceSttEnabled write SetVoiceSttEnabled;
     property VoicePipeline: TYutaniVoicePipeline read FVoicePipeline;
     property AIClient: TYutaniAIClient read FAIClient;
-    { v0.5.0 - LLM master switch: False makes AskAI ignore incoming chat
+    {   - LLM master switch: False makes AskAI ignore incoming chat
       requests (offline demos without HTTP-429 quota noise); voice /
       direct speak are unaffected. Mirrors the panel's "Enable AI (LLM
       Chat)" checkbox, persisted in ai.ini [AI] Enabled. }
@@ -1070,6 +1166,19 @@ type
       speech and resets the speaking status + mouth. Public for the
       Direct Speak tab's Stop button. }
     procedure StopSpeaking;
+    { ----   - AI autonomy & desktop actions (public) ------------------
+      RequestConfirmation parks a critical action and asks the multi-word
+      confirmation question; ConfirmPendingAction validates the answer
+      phrase, CancelPendingAction aborts. Public so the tray menu / panel
+      could route their own destructive commands through the same engine. }
+    property PendingActionId: string read FPendingActionId;
+    { Full dispatcher for the AI control tags: gesture tags route into
+      ApplyHeadGesture, [look_*] into the gaze override, lifecycle tags
+      ([despawn]/[spawn]/[sleep]/[wake]/[close]/[open_controls]) and
+      [open_app:<name>] into their handlers, [confirm_yes]/[confirm_no]
+      into the confirmation engine. Called from HandleAIActionTag (main
+      thread, TThread.Queue context) and tolerant to unknown tags. }
+    procedure HandleAICommandTag(const ATag: string);
     property State: TChaosState read FState;
     property MouthState: TMouthState read FMouthState write SetMouthState;
     property EyeState: TEyeState read FEyeState write SetEyeState;
@@ -1147,7 +1256,7 @@ type
       0.09): the mouth forcefield centre's Y in the holo shader via
       uSpeechYOffset - tune per .glb model (head vs. bust). }
     property SpeechYOffset: Single read FSpeechYOffset write SetSpeechYOffset;
-    { v0.5.0 - lip-slit forcefield tuning: impulse strength (0.0 .. 2.0,
+    {   - lip-slit forcefield tuning: impulse strength (0.0 .. 2.0,
       default 0.45) and lip-slit width (0.08 .. 0.60, default 0.24). Pure
       uniforms - changes take effect on the next frame without any
       rebuild; both persist in the [Face] INI section. }
@@ -1256,6 +1365,10 @@ type
       whenever the highlighter is activated (highlight send or follow
       toggle), letting the host un-hide its sleeping control at once. }
     property OnHighlighterWake: TNotifyEvent read FOnHighlighterWake write FOnHighlighterWake;
+    {   - UI hook for [open_controls]: fires on the main thread when
+      the AI asks for the settings panel; the host form (Unit1) wires
+      this to create / show / foreground Form2. }
+    property OnOpenControls: TNotifyEvent read FOnOpenControls write FOnOpenControls;
     { Auto-dim on mouseover: eases the avatar's alpha multiplier toward
       AUTO_DIM_ALPHA while the cursor is over the control's screen rect and
       back to full when it leaves. Works through GetCursorPos, so it also
@@ -1278,6 +1391,19 @@ implementation
 var
   VoiceInitLock: TObject = nil;
   VoiceInitShuttingDown: Boolean = False;
+
+{ ----   - SHGetKnownFolderPath import ------------------------------------
+  Shell32 exports it since Vista, but the older Winapi.ShellAPI translation
+  units do not declare it (the newer ones gate the declaration behind
+  Winapi.ShlObj, which this unit deliberately does not pull in). Declaring
+  the external here (stdcall, Shell32.dll, unicode entry point) is safe on
+  every supported Windows and avoids the unit dependency. CoTaskMemFree
+  (Winapi.Ole2 / Winapi.ActiveX) is likewise declared locally to free the
+  PWSTR the shell allocates - SHGetKnownFolderPath's contract demands it
+  on BOTH the success and the failure path. }
+
+function SHGetKnownFolderPath(const rfid: TGUID; dwFlags: DWORD; hToken: THandle; out ppszPath: PWideChar): HResult; stdcall; external 'Shell32.dll' name 'SHGetKnownFolderPath';
+procedure CoTaskMemFree(pv: Pointer); stdcall; external 'Ole32.dll' name 'CoTaskMemFree';
 
 const
   { PARTICLE_SRC: per-particle update + single-pixel premultiplied splat.
@@ -1373,7 +1499,13 @@ const
     // full head vs. bust .glb meshes. uEmotionMode mirrors the particle
     // shader's emotion id so the mouth corners can smile / tighten / skew.
     'uniform float uSpeechYOffset;'#10 + 'uniform int   uEmotionMode;'#10 +
-    // v0.5.0 - lip-slit forcefield tuning pair: uMouthForce (0.0 .. 2.0,
+    //   - subtile mood accents: while a mood is active the CPU eases
+    // uMoodTintStrength up to ~0.55 for about four seconds and back to 0.
+    // The tint touches ONLY the eyes (isEye), the mouth-slit speech wave
+    // and the rim light - uFaceColor and every style branch stay exactly
+    // as they were, so the preset colours remain calm.
+    'uniform vec3  uMoodAccentTint;'#10 + 'uniform float uMoodTintStrength;'#10 + ''#10 +
+    //   - lip-slit forcefield tuning pair: uMouthForce (0.0 .. 2.0,
     // default 0.45) scales the vertical lip impulse (and, capped at 1.0,
     // the return-spring softening); uMouthWidth (0.08 .. 0.60, default
     // 0.24) is the lip slit's horizontal extent - the mDiff X term divides
@@ -1440,7 +1572,7 @@ const
 // below (softening + the pure-Y lip impulse) and the speech glow;
 // mCenter is written here in main()'s scope for the lipDir test.
     '    if (uMouthOpen > 0.01) {'#10 + '      mCenter = vec2(uHeadCenter.x + sin(uTime * 7.3) * 0.015 * uHeadSize.x, uHeadCenter.y + (uSpeechYOffset + cos(uTime * 11.1) * 0.005) * uHeadSize.y);'#10 +
-// v0.5.0 - uMouthWidth drives the X falloff: 0.06 / width replaces
+//   - uMouthWidth drives the X falloff: 0.06 / width replaces
 // the fixed 0.24 squash (0.24 ≈ 0.06 / 0.25, the old default width),
 // so narrowing the mouth tightens the field horizontally and widening
 // opens the lip slit; the max(…, 0.05) guard keeps the division sane
@@ -1543,7 +1675,7 @@ const
 // black-hole centre to guard against either. The vel.y form presses
 // the lips apart exactly like the mouse hover parts the surface.
     '    if (uState <= 1 && mForce > 0.0) {'#10 +
-// v0.5.0 - uMouthForce scales both the spring softening (capped at
+//   - uMouthForce scales both the spring softening (capped at
 // 1.0 so an overdrive force can never INVERT the spring into a
 // repulsion) and the vertical lip impulse linearly.
     '      stiff *= (1.0 - 0.90 * mForce * min(uMouthForce, 1.0));'#10 + '      float lipDir = (tgt.y >= mCenter.y) ? 1.0 : -1.0;'#10 + '      vel.y += lipDir * mForce * uMouthOpen * 3400.0 * uMouthForce * dt;'#10 + '    }'#10 + '    vel += (d * stiff - vel * damp) * dt;'#10 + '    pos += vel * dt;'#10 + '    if (uState == 1) {'#10 + '      vec3 hover = vec3(sin(uTime * 1.3 + float(idx) * 0.37),'#10 + '                        cos(uTime * 1.1 + float(idx) * 0.53), 0.0) * 0.4;'#10 +
@@ -1577,7 +1709,13 @@ const
 // $FF with a non-white RGB; anything else falls back to uFaceColor.
 // Speaking mouth particles drift toward the accent colour in step with
 // the speech pulse.
-    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 + '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
+    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 +// '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
+//   - subtile mood accents: ONLY the eye particles, the mouth-slit
+// speech wave and (further below) the rim light drift toward the mood
+// colour. The tint amount is capped at uMoodTintStrength (0 when no mood
+// accent is active), so with the strength eased to 0 this whole block is
+// an exact no-op and the preset colours survive untouched.
+    '  float moodTint = 0.0;'#10 + '  if (uMoodTintStrength > 0.001) {'#10 + '    if (isEye)'#10 + '      moodTint = uMoodTintStrength;'#10 + '    else if (speech > 0.001)'#10 + '      moodTint = uMoodTintStrength * clamp(speech, 0.0, 1.0);'#10 + '  }'#10 + '  if (moodTint > 0.0)'#10 + '    col.rgb = mix(col.rgb, uMoodAccentTint, moodTint);'#10 + ''#10 +
 // Touch effects on colour: Style 2 (ColorFade) blends the particle
 // colour softly into the chosen TouchEffectColor inside the
 // cursor's influence and fades it back out toward the base colour
@@ -1628,7 +1766,13 @@ const
 // particles themselves brighten 30 %, a classic toon rim line.
     '    float cel = floor(facing * 3.0 + 0.2) / 2.5;'#10 + '    baseIntensity *= mix(0.35, 1.25, cel);'#10 + '    if (!isEye && rim > 0.65 * uRimLightStrength) {'#10 + '      col.rgb *= 0.12;'#10 + '      baseIntensity *= 1.3;'#10 + '    }'#10 + '  } else {'#10 +
 // Unknown style id: plain rim edge boost only.
-    '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
+    '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 +
+//   - mood accent on the rim light: silhouette-edge particles drift
+// toward the mood colour in proportion to their rim weight (clamped: rim
+// already carries uRimLightStrength and may exceed 1). Eyes and speech
+// particles are excluded here - they already took their tint above, so
+// nothing double-blends.
+    '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
 // Touch effects on brightness: Style 1 (Glow) lifts the luminance
 // softly inside the influence radius (1.0 + influence-scaled boost);
 // Style 3 (Ripple) adds the subtle shimmer riding its sine wave.
@@ -1655,7 +1799,7 @@ begin
   Width := CHAOS_WIDTH;
   Height := CHAOS_HEIGHT;
   FState := csIdle;
-  FScaleFactor := 0.75;   // match CPU original
+  FScaleFactor := 0.75;
   FMouthOpen := 0.15;
   FEyeOpeness := 1.0;
   { Auto-blink defaults to on; FBlinkPhase = 0 = eyes open. The first
@@ -1745,12 +1889,12 @@ begin
     0.21 lip split used by the jaw deformation, matching a full head
     .glb; bust models raise it via the panel's Mouth Y slider. }
   FSpeechYOffset := 0.09;
-  { v0.5.0 - lip-slit forcefield defaults: 0.45 impulse strength (the
+  {   - lip-slit forcefield defaults: 0.45 impulse strength (the
     3400-class push scaled down to a natural lip parting) and 0.24 slit
     width (the 0.06 / width X-scale that matches a human mouth). }
   FMouthForce := 0.45;
   FMouthWidth := 0.24;
-  { v0.5.0 - LLM master switch defaults to ON; the panel's Enable AI
+  {   - LLM master switch defaults to ON; the panel's Enable AI
     (LLM Chat) checkbox mirrors it into ai.ini [AI] Enabled. }
   FAiEnabled := True;
   FRimLightStrength := 1.0;
@@ -1835,6 +1979,24 @@ begin
   FGestureVelY := 0;
   FGestureOffsetX := 0;
   FGestureOffsetY := 0;
+  FShakeOscAmp := 0;
+  FShakeOscTime := 0;
+  FShakeOscDur := 0;
+  {   - confirmation engine + look override + mood accents start inert:
+    no pending action, gaze fully on the normal tracking, tint strength 0
+    keeps the preset colours untouched. }
+  FPendingActionId := '';
+  FPendingActionArg := '';
+  FPendingExpireTick := 0;
+  FCloseAfterSpeak := False;
+  FLookOverrideActive := 0;
+  FLookOverrideTimer := 0;
+  FLookOverrideX := 0;
+  FLookOverrideY := 0;
+  FMoodAccentTint := $FF00BFFF;
+  FMoodTintStrength := 0;
+  FMoodTintTimer := 0;
+  FMoodTintTargetStrength := 0;
   FMouthAutoTarget := 0;
   { Eye / hover state: eyes start centred, the hover alpha multiplier starts
     fully visible, both auto-dim and highlighter mouse-follow opt in from
@@ -2019,7 +2181,7 @@ procedure TSkChaos.AskAI(const AText: string);
 begin
   if Trim(AText) = '' then
     Exit;
-  { v0.5.0 - LLM master switch: while AiEnabled is False the request is
+  {   - LLM master switch: while AiEnabled is False the request is
     dropped BEFORE the client fires, so offline demos never surface
     HTTP-429 quota errors. The log records the gate so a silent chat is
     diagnosable. SpeakVoice / Direct Speak are NOT gated - pure TTS keeps
@@ -2414,6 +2576,8 @@ begin
 end;
 
 procedure TSkChaos.HandleSpeechFinal(Sender: TObject; const AText: string; AIsFinal: Boolean);
+var
+  Low: string;
 begin
   { Fired from the recognizer's worker thread (marshalled through the audio
     stack); the pipeline already gates MicLipSyncOnly, so recognized text
@@ -2427,6 +2591,41 @@ begin
   if not FVoiceSttEnabled then
     Exit;
   AppendDebugLog('Vosk recognized: "' + Copy(Trim(AText), 1, 120) + '"');
+  {   - confirmation intercept: while a critical action is parked,
+    the utterance is checked against the explicit multi-word confirmation
+    phrases FIRST (a match consumes the action and never reaches the LLM -
+    the answer is spoken locally, no round-trip, no quota). An explicit
+    rejection ('nein' / 'abbrechen' / 'cancel' / 'no' / 'stop') drops the
+    request; anything else falls through to the AI, which may still answer
+    with [confirm_yes]/[confirm_no] after its own clear-check. A lone
+    'ja' / 'yes' deliberately does NOT confirm - see ConfirmPendingAction. }
+  if HasPendingConfirmation then
+  begin
+    if ConfirmPendingAction(AText) then
+    begin
+      SpeakVoice('Bestaetigt. Ausfuehren.');
+      Exit;
+    end;
+    Low := LowerCase(Trim(AText));
+    Low := StringReplace(Low, '!', ' ', [rfReplaceAll]);
+    Low := StringReplace(Low, '.', ' ', [rfReplaceAll]);
+    Low := StringReplace(Low, ',', ' ', [rfReplaceAll]);
+    Low := StringReplace(Low, '?', ' ', [rfReplaceAll]);
+    Low := StringReplace(Low, ';', ' ', [rfReplaceAll]);
+    Low := StringReplace(Low, ':', ' ', [rfReplaceAll]);
+    while Pos('  ', Low) > 0 do
+      Delete(Low, Pos('  ', Low), 1);
+    Low := Trim(Low);
+    if (Low = 'nein') or (Low = 'no') or (Low = 'nein danke') or (Low = 'no thanks') or
+       (Pos('abbrechen', Low) > 0) or (Pos('abbrech', Low) > 0) or (Pos('cancel', Low) > 0) or
+       (Pos('vergiss es', Low) > 0) or (Pos('lass es', Low) > 0) or (Pos('stop', Low) = 1) or
+       (Pos('[confirm_no]', Low) > 0) or (Pos('confirm_no', Low) > 0) then
+    begin
+      CancelPendingAction('user rejection');
+      SpeakVoice('Abgebrochen. Ich bleibe also.');
+      Exit;
+    end;
+  end;
   FVoiceStatusText := 'Thinking';
   AskAI(AText);
 end;
@@ -2443,7 +2642,12 @@ end;
 procedure TSkChaos.HandleAIActionTag(Sender: TObject; const ATag: string);
 begin
   AppendDebugLog('AI action tag: ' + ATag);
-  ApplyHeadGesture(ATag);
+  {   - the unified dispatcher: gesture tags keep their exact legacy
+    path (ApplyHeadGesture), the new control tags ([look_*], lifecycle,
+    [open_app:<name>], [confirm_yes]/[confirm_no]) route into their
+    handlers. Runs on the main thread - the AI client queues every event
+    there before firing. }
+  HandleAICommandTag(ATag);
 end;
 
 procedure TSkChaos.HandleAIResponse(Sender: TObject; const ASpokenText: string);
@@ -2548,6 +2752,21 @@ procedure TSkChaos.HandleVoiceTtsEnd(Sender: TObject; const AMsg: string);
 begin
   AppendDebugLog('TTS finished');
   FVoiceStatusText := 'Idle';
+  {   - confirmed [close]: the farewell finished, now the clean exit
+    runs (preset save -> despawn scanline -> Application.Terminate from
+    the csFinished transition). The queue keeps QuitAfterDespawn on the
+    main thread even if a pipeline worker ever fires this event there
+    directly. }
+  if FCloseAfterSpeak then
+  begin
+    FCloseAfterSpeak := False;
+    AppendDebugLog('Close-after-speak: quitting now');
+    TThread.Queue(nil,
+      procedure
+      begin
+        QuitAfterDespawn;
+      end);
+  end;
   NotifyActivity;
 end;
 
@@ -2575,20 +2794,31 @@ begin
     (FGestureOffset* chase 0, the velocities carry the impulse). Amplitudes
     stay small so the look-at tracking keeps dominating. }
   LowTag := LowerCase(ATag);
+  { v0.6.1 - nod / shake / tilt fire at 4x the old impulse (1.1 -> 4.4,
+    1.35 -> 5.4, 0.7 -> 2.8): the critically-damped spring turns the extra
+    velocity into a proportionally deeper excursion while the settling
+    time stays under a second. }
   if LowTag = 'nod' then
   begin
-    FGestureVelY := FGestureVelY - 1.1;
-    EmotionMode := emNeutral;
+    FGestureVelY := FGestureVelY - 4.4;
+    //EmotionMode := emNeutral;
   end
   else if LowTag = 'shake' then
   begin
-    FGestureVelX := FGestureVelX - 1.35;
-    EmotionMode := emNeutral;
+    FGestureVelX := FGestureVelX - 5.4;
+    { v0.6.1 - the spring alone dies within one dip, so [shake] arms a
+      dedicated damped sinus on top: 1.1 s duration = 2.75 full cycles at
+      2.5 Hz (left-right-left-right with a soft landing) - the requested
+      2.5-3 complete swings. UpdateGestureSprings integrates it. }
+    FShakeOscAmp := 0.5;
+    FShakeOscTime := 0;
+    FShakeOscDur := 1.1;
+   // EmotionMode := emNeutral;
   end
   else if LowTag = 'tilt' then
   begin
-    FGestureVelX := FGestureVelX + 0.7;
-    EmotionMode := emNeutral;
+    FGestureVelX := FGestureVelX + 2.8;
+   // EmotionMode := emNeutral;
   end
   else if LowTag = 'think' then
   begin
@@ -2604,6 +2834,395 @@ begin
   NotifyActivity;
 end;
 
+{==============================================================================
+    - AI autonomy: confirmation engine, look overrides, desktop actions
+==============================================================================}
+
+procedure TSkChaos.RequestConfirmation(const AActionId, AActionArg, AQuestionText: string; ATimeoutSec: Integer);
+var
+  Question: string;
+begin
+  { Parks a critical action and asks the multi-word confirmation question.
+    A new request supersedes any parked one (the old question is void the
+    moment a different action is asked for). FPendingExpireTick uses
+    GetTickCount64 (ms, monotonic, immune to wall-clock changes); 0 is
+    reserved as "nothing pending", hence the +1 guard. Main-thread only
+    (HandleAIActionTag / HandleSpeechFinal run marshalled there). }
+  if (FPendingActionId <> '') and (not SameText(FPendingActionId, AActionId)) then
+    AppendDebugLog('Confirmation superseded: "' + FPendingActionId + '" replaced by "' + AActionId + '"');
+  FPendingActionId := AActionId;
+  FPendingActionArg := AActionArg;
+  FPendingExpireTick := UInt64(GetTickCount64) + UInt64(Max(ATimeoutSec, 1)) * 1000 + 1;
+  AppendDebugLog('Confirmation requested: "' + AActionId + '" (expires in ' + IntToStr(Max(ATimeoutSec, 1)) + 's)');
+  { The question always carries the confirmation-phrase hint so the user
+    knows exactly what to say; the appended phrase matches the words
+    ConfirmPendingAction accepts ('ja bestaetigen' class). }
+  Question := Trim(AQuestionText);
+  if Question = '' then
+    Question := 'Soll ich das wirklich tun?';
+  Question := Question + ' Sag "ja bestaetigen", wenn ich das wirklich tun soll.';
+  SpeakVoice(Question);
+  FVoiceStatusText := 'Confirm? ' + AActionId;
+  NotifyActivity;
+end;
+
+function TSkChaos.ConfirmPendingAction(const AUtterance: string): Boolean;
+var
+  Low: string;
+begin
+  { Multi-word confirmation ONLY. A bare 'ja' / 'yes' is deliberately
+    ignored: Vosk mishears coughs, throat-clearing and background noise
+    as short affirmatives far too often, so the engine demands an
+    unambiguous two-word phrase (or the [confirm_yes] tag the LLM appends
+    after its own clear-check). Returns True and consumes the parked
+    action only when a phrase matched AND the request has not expired. }
+  Result := False;
+  if (FPendingActionId = '') or (FPendingExpireTick = 0) then
+    Exit;
+  if UInt64(GetTickCount64) > FPendingExpireTick then
+  begin
+    AppendDebugLog('Confirmation expired: "' + FPendingActionId + '"');
+    CancelPendingAction('timeout');
+    Exit;
+  end;
+  Low := LowerCase(Trim(AUtterance));
+  if Low = '' then
+    Exit;
+  { Punctuation noise from the recognizer ('ja bestaetigen!') must not
+    break the phrase test, so the separators fold to spaces first. }
+  Low := StringReplace(Low, '!', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, '.', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ',', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, '?', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ';', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ':', ' ', [rfReplaceAll]);
+  while Pos('  ', Low) > 0 do
+    Delete(Low, Pos('  ', Low), 1);
+  Low := Trim(Low);
+  if (Pos('ja bestätigen', Low) > 0) or (Pos('ja bestaetigen', Low) > 0) or
+     (Pos('ja ausführen', Low) > 0) or (Pos('ja ausfuehren', Low) > 0) or
+     (Pos('ja bitte', Low) > 0) or (Pos('ja sicher', Low) > 0) or
+     (Pos('yes confirm', Low) > 0) or (Pos('yes execute', Low) > 0) or
+     (Pos('confirm action', Low) > 0) or (Pos('[confirm_yes]', Low) > 0) or
+     (Pos('confirm_yes', Low) > 0) then
+  begin
+    AppendDebugLog('Confirmation accepted: "' + FPendingActionId + '"');
+    { Consume FIRST (ExecuteConfirmedAction may re-park a new request),
+      then run the action on this (main) thread. }
+    Result := True;
+    ExecuteConfirmedAction(FPendingActionId, FPendingActionArg);
+    FPendingActionId := '';
+    FPendingActionArg := '';
+    FPendingExpireTick := 0;
+  end;
+end;
+
+procedure TSkChaos.CancelPendingAction(const AReason: string);
+begin
+  { Drops the parked action immediately - 'nein' / 'abbrechen' / 'cancel',
+    the [confirm_no] tag, the 15-second timeout or a superseding request.
+    A no-op when nothing is pending (the common case). }
+  if FPendingActionId = '' then
+    Exit;
+  AppendDebugLog('Confirmation cancelled (' + AReason + '): "' + FPendingActionId + '"');
+  FPendingActionId := '';
+  FPendingActionArg := '';
+  FPendingExpireTick := 0;
+end;
+
+function TSkChaos.HasPendingConfirmation: Boolean;
+begin
+  { True while a request is parked AND still inside its window; an expired
+    request is dropped on the spot so the flag never lingers stale. }
+  Result := (FPendingActionId <> '') and (FPendingExpireTick > 0) and (UInt64(GetTickCount64) <= FPendingExpireTick);
+  if (not Result) and (FPendingActionId <> '') and (FPendingExpireTick > 0) then
+    CancelPendingAction('timeout');
+end;
+
+procedure TSkChaos.ExecuteConfirmedAction(const AActionId, AActionArg: string);
+var
+  LowId: string;
+begin
+  { Runs the confirmed action by id. Everything here runs on the main
+    thread from ConfirmPendingAction (TThread.Queue context), so FMX /
+    Application calls are safe. Unknown ids simply log - the engine stays
+    generic, future actions plug in as new branches. }
+  LowId := LowerCase(Trim(AActionId));
+  if LowId = 'close' then
+  begin
+    { Sarcastic farewell first, THEN the clean quit: FCloseAfterSpeak parks
+      the termination until HandleVoiceTtsEnd reports the speech finished,
+      so the user hears the full line while the hologram still lives. The
+      fallback below (no TTS pipeline / TTS off) quits right away - there
+      is no speech left to wait for. QuitAfterDespawn itself saves the
+      preset, runs the despawn scanline and terminates from the csFinished
+      transition, exactly like the tray menu's exit. }
+    SpeakVoice('Na gut. Dann bin ich mal weg. Beeilung beim Neustarten.');
+    FVoiceStatusText := 'Closing';
+    if (FVoicePipeline <> nil) and FVoiceTtsEnabled then
+      FCloseAfterSpeak := True
+    else
+      TThread.Queue(nil,
+        procedure
+        begin
+          QuitAfterDespawn;
+        end);
+  end
+  else if LowId = 'open_app' then
+  begin
+    if Trim(AActionArg) <> '' then
+    begin
+      AppendDebugLog('Confirmed app launch: ' + AActionArg);
+      SpeakVoice('Starte ' + ChangeFileExt(ExtractFileName(AActionArg), '') + '.');
+      ShellExecute(0, 'open', PChar(AActionArg), nil, nil, SW_SHOWNORMAL);
+    end
+    else
+      AppendDebugLog('Confirmed app launch without a shortcut path - ignored');
+  end
+  else
+    AppendDebugLog('Confirmed action has no handler: "' + AActionId + '"');
+end;
+
+procedure TSkChaos.CommandLookDirection(const ADirection: string);
+var
+  LowDir: string;
+begin
+  { [look_*] entry (main thread): arms the override direction and the
+    3-second hold; 'look_user' cancels immediately so the crossfade eases
+    back into the mouse / user tracking. The render thread only ever
+    reads FLookOverrideX/Y/Timer/Active - writes here are plain Single /
+    assignment-atomic, and a torn frame would merely soften one blend. }
+  LowDir := LowerCase(Trim(ADirection));
+  if LowDir = 'look_user' then
+  begin
+    FLookOverrideTimer := 0;
+    FLookOverrideX := 0;
+    FLookOverrideY := 0;
+    AppendDebugLog('Look override released - returning to user focus');
+  end
+  else
+  begin
+    FLookOverrideTimer := 3.0;
+    if LowDir = 'look_left' then
+    begin
+      FLookOverrideX := -1;
+      FLookOverrideY := 0;
+    end
+    else if LowDir = 'look_right' then
+    begin
+      FLookOverrideX := 1;
+      FLookOverrideY := 0;
+    end
+    else if LowDir = 'look_up' then
+    begin
+      FLookOverrideX := 0;
+      FLookOverrideY := -1;
+    end
+    else if LowDir = 'look_down' then
+    begin
+      FLookOverrideX := 0;
+      FLookOverrideY := 1;
+    end
+    else
+      Exit;
+    AppendDebugLog('Look override: ' + LowDir + ' (3s)');
+  end;
+  NotifyActivity;
+end;
+
+function TSkChaos.FindStartMenuShortcut(const ASearchTerm: string): string;
+var
+  LowTerm: string;
+  UserPrograms, CommonPrograms: PWideChar;
+  function SearchFolder(const AFolder: string): string;
+  var
+    Files: TStringDynArray;
+    F: string;
+  begin
+    { ttAllDirectories recursion over one Programs root; an inaccessible
+      subfolder raises inside GetFiles and must not kill the search. The
+      containment test is case-insensitive on the FILE NAME (with .lnk
+      extension, so 'Notepad++.lnk' still matches 'notepad'). }
+    Result := '';
+    if (AFolder = '') or (not DirectoryExists(AFolder)) then
+      Exit;
+    try
+      Files := TDirectory.GetFiles(AFolder, '*.lnk', TSearchOption.soAllDirectories);
+    except
+      Exit;
+    end;
+    for F in Files do
+      if Pos(LowTerm, LowerCase(ExtractFileName(F))) > 0 then
+        Exit(F);
+  end;
+begin
+  { Both known-folder roots are resolved live (never hard-coded paths -
+    roaming profiles and localized installs move them); the per-user root
+    is searched first because a user-installed app is the more specific
+    match when the same display name exists twice. CoTaskMemFree returns
+    the SHGetKnownFolderPath allocations even on the early-exit paths. }
+  Result := '';
+  LowTerm := LowerCase(Trim(ASearchTerm));
+  if LowTerm = '' then
+    Exit;
+  UserPrograms := nil;
+  CommonPrograms := nil;
+  try
+    if Succeeded(SHGetKnownFolderPath(FOLDERID_Programs, 0, 0, UserPrograms)) then
+    begin
+      Result := SearchFolder(UserPrograms);
+      if Result <> '' then
+        Exit;
+    end;
+    if Succeeded(SHGetKnownFolderPath(FOLDERID_CommonPrograms, 0, 0, CommonPrograms)) then
+      Result := SearchFolder(CommonPrograms);
+  finally
+    CoTaskMemFree(UserPrograms);
+    CoTaskMemFree(CommonPrograms);
+  end;
+end;
+
+procedure TSkChaos.HandleOpenAppCommand(const ASearchTerm: string);
+var
+  LnkPath: string;
+begin
+  { [open_app:<suchbegriff>]: resolve the shortcut over both start-menu
+    roots, then park the confirmation ('open_app' carries the .lnk path as
+    its argument). No match gets a spoken dead end instead of a silent
+    drop - the user asked for a program, they deserve the feedback. }
+  if Trim(ASearchTerm) = '' then
+  begin
+    SpeakVoice('Welches Programm meinst du? Nenn mir einen Suchbegriff.');
+    Exit;
+  end;
+  LnkPath := FindStartMenuShortcut(ASearchTerm);
+  if LnkPath = '' then
+  begin
+    AppendDebugLog('open_app: no shortcut matched "' + ASearchTerm + '"');
+    SpeakVoice('Ich finde keine Verknuepfung zu "' + ASearchTerm + '" im Startmenue. Pruefe den Namen.');
+    FVoiceStatusText := 'Idle';
+    Exit;
+  end;
+  RequestConfirmation('open_app', LnkPath,
+    'Ich habe "' + ChangeFileExt(ExtractFileName(LnkPath), '') + '" gefunden. Soll ich es starten?',
+    15);
+end;
+
+procedure TSkChaos.HandleAICommandTag(const ATag: string);
+var
+  LowTag, Arg: string;
+  ColonPos: Integer;
+begin
+  { Central dispatcher for every control tag the AI client parser fires.
+    Gesture tags route into ApplyHeadGesture (unchanged behaviour), the
+    [look_*] family into the gaze override, the lifecycle tags into
+    Spawn / Despawn / the confirmation engine, [open_app:<name>] into the
+    start-menu search. Runs on the main thread (TThread.Queue context of
+    HandleAIActionTag), so FMX / Application calls are safe. Unknown tags
+    log and vanish - the spoken text is already free of them. }
+  LowTag := LowerCase(Trim(ATag));
+  if LowTag = '' then
+    Exit;
+  { Split a parameterized tag once: 'open_app:notepad' -> 'open_app' +
+    'notepad'. Only the first colon counts (paths cannot appear here -
+    the AI only ever passes a search term). }
+  ColonPos := Pos(':', LowTag);
+  Arg := '';
+  if ColonPos > 0 then
+  begin
+    Arg := Trim(Copy(LowTag, ColonPos + 1, MaxInt));
+    LowTag := Copy(LowTag, 1, ColonPos - 1);
+  end;
+  { Gesture tags (the mandatory opening family) keep their exact legacy
+    semantics - ApplyHeadGesture ignores anything it does not know. }
+  if (LowTag = 'neutral') or (LowTag = 'nod') or (LowTag = 'shake') or
+     (LowTag = 'tilt') or (LowTag = 'think') or (LowTag = 'alert') then
+  begin
+    ApplyHeadGesture(LowTag);
+    Exit;
+  end;
+  if (LowTag = 'look_left') or (LowTag = 'look_right') or (LowTag = 'look_up') or
+     (LowTag = 'look_down') or (LowTag = 'look_user') then
+  begin
+    CommandLookDirection(LowTag);
+    Exit;
+  end;
+  if (LowTag = 'despawn') or (LowTag = 'sleep') then
+  begin
+    { Optically dissolve via the scanline despawn; the voice pipeline
+      stays alive, so Vosk keeps listening for the wake word and [spawn] /
+      [wake] (or the tray menu) brings the hologram back. Despawn itself
+      only flips FState to csFading - everything render-thread-side is
+      driven by the existing state machine, and the csFinished branch
+      parks the render loop in its 0 %-load sleep while the microphone
+      keeps running. }
+    AppendDebugLog('AI command: despawn (voice stays active)');
+    SpeakVoice('Ich verschwinde mal. Ich hoere aber weiter zu.');
+    Despawn;
+    Exit;
+  end;
+  if (LowTag = 'spawn') or (LowTag = 'wake') then
+  begin
+    AppendDebugLog('AI command: spawn');
+    Spawn;
+    Exit;
+  end;
+  if LowTag = 'open_controls' then
+  begin
+    { Settings panel: the GPU unit must NOT reference uControls directly
+      (uControls already uses this unit - a uses cycle would break both).
+      Instead the FOnOpenControls hook fires; Unit1 / uControls wire it to
+      whatever creates-and-shows Form2. Unassigned hook logs and speaks a
+      fallback so the command never dies silently. }
+    AppendDebugLog('AI command: open_controls');
+    if Assigned(FOnOpenControls) then
+      FOnOpenControls(Self)
+    else
+    begin
+      AppendDebugLog('open_controls: no OnOpenControls handler wired');
+      SpeakVoice('Das Einstellungsfenster ist gerade nicht erreichbar.');
+    end;
+    Exit;
+  end;
+  if LowTag = 'close' then
+  begin
+    { NEVER terminate straight away: the sarcastic question parks the
+      'close' action first; only a multi-word confirmation (or the
+      [confirm_yes] tag after a clear user yes) runs QuitAfterDespawn,
+      which saves the preset, speaks the farewell and terminates cleanly
+      after the despawn scanline / the TTS tail. }
+    AppendDebugLog('AI command: close - requesting confirmation');
+    RequestConfirmation('close', '',
+      'Bist du sicher, dass du mich wirklich beenden willst? Ohne mich wird das Desktop hier schnell langweilig.',
+      15);
+    Exit;
+  end;
+  if LowTag = 'open_app' then
+  begin
+    AppendDebugLog('AI command: open_app "' + Arg + '"');
+    HandleOpenAppCommand(Arg);
+    Exit;
+  end;
+  if LowTag = 'confirm_yes' then
+  begin
+    { The LLM already asked its own clear-check and heard a distinct yes -
+      that counts as the explicit confirmation for the parked action. }
+    if not ConfirmPendingAction('[confirm_yes]') then
+      AppendDebugLog('confirm_yes ignored: no pending action');
+    Exit;
+  end;
+  if LowTag = 'confirm_no' then
+  begin
+    if FPendingActionId <> '' then
+    begin
+      CancelPendingAction('confirm_no');
+      SpeakVoice('Abgebrochen. Weise Entscheidung.');
+    end;
+    Exit;
+  end;
+  AppendDebugLog('Unknown AI command tag: "' + ATag + '"');
+end;
+
 procedure TSkChaos.UpdateGestureSprings(ADeltaTime: Double);
 begin
   { Critically-damped springs: velocity integrates the impulse, offset
@@ -2612,8 +3231,29 @@ begin
   FGestureVelY := FGestureVelY - FGestureOffsetY * 26.0 * ADeltaTime - FGestureVelY * 7.5 * ADeltaTime;
   FGestureOffsetX := FGestureOffsetX + FGestureVelX * ADeltaTime;
   FGestureOffsetY := FGestureOffsetY + FGestureVelY * ADeltaTime;
-  FGestureOffsetX := EnsureRange(FGestureOffsetX, -0.6, 0.6);
-  FGestureOffsetY := EnsureRange(FGestureOffsetY, -0.6, 0.6);
+  { v0.6.1 - [shake] oscillator: a 2.5 Hz damped sinus riding on the X
+    offset. sin(2*pi*f*t) flips sign every half period; the envelope
+    cos(pi*t/(2*dur))^2 eases the first and last quarter of the run so
+    the swing starts from rest and lands softly at exactly 2.75 cycles
+    (1.1 s * 2.5 Hz). Runs additive to the spring impulse above. }
+  if FShakeOscAmp > 0.001 then
+  begin
+    FShakeOscTime := FShakeOscTime + ADeltaTime;
+    if FShakeOscTime >= FShakeOscDur then
+    begin
+      FShakeOscAmp := 0;
+      FShakeOscTime := 0;
+    end
+    else
+      FGestureOffsetX := FGestureOffsetX + FShakeOscAmp *
+        Sin(2 * Pi * 2.5 * FShakeOscTime) *
+        Sqr(Cos(Pi * FShakeOscTime / (2 * FShakeOscDur)));
+  end;
+  { v0.6.1 - clamp widened 0.6 -> 1.2: the 4x impulses would otherwise
+    saturate at the old rail and flatten the motion. The ±2.5 / ±2.0 look
+    clamp downstream still bounds the visible gaze. }
+  FGestureOffsetX := EnsureRange(FGestureOffsetX, -1.2, 1.2);
+  FGestureOffsetY := EnsureRange(FGestureOffsetY, -1.2, 1.2);
 end;
 
 procedure TSkChaos.UpdateLipSync(ADeltaTime: Double);
@@ -2647,7 +3287,11 @@ begin
       FMouthOpen := FMouthAutoTarget;
   end;
   if Target >= 0 then
+  begin
     FMouthOpen := EnsureRange(FMouthAutoTarget, 0.0, 1.0);
+    if FMouthOpen > 0.02 then
+      NotifyActivity;
+  end;
 end;
 
 procedure TSkChaos.LoadDepthMap(const AFileName: string);
@@ -2752,6 +3396,9 @@ begin
     there for the component's lifetime, so the per-frame wglMakeCurrent call
     is unnecessary - track it and only rebind if the thread changed. }
   FContextBound := True;
+  //renderer on thread 1 and higher
+  SetThreadAffinityMask(GetCurrentThread, $03);
+  SetThreadPriority(GetCurrentThread, THREAD_PRIORITY_ABOVE_NORMAL);
   InitShaders;
   InitGLResources;
   FGLReady := True;
@@ -2952,7 +3599,11 @@ begin
     for the mouth-corner modulation. }
   FLocH_SpeechYOffset := FnGetUniformLocation(FHoloProgram, 'uSpeechYOffset');
   FLocH_EmotionMode := FnGetUniformLocation(FHoloProgram, 'uEmotionMode');
-  { v0.5.0 - lip-slit forcefield tuning pair. }
+  {   - subtile mood accents: tint colour + eased strength for the
+    eyes / mouth-slit speech wave / rim light. }
+  FLocH_MoodAccentTint := FnGetUniformLocation(FHoloProgram, 'uMoodAccentTint');
+  FLocH_MoodTintStrength := FnGetUniformLocation(FHoloProgram, 'uMoodTintStrength');
+  {   - lip-slit forcefield tuning pair. }
   FLocH_MouthForce := FnGetUniformLocation(FHoloProgram, 'uMouthForce');
   FLocH_MouthWidth := FnGetUniformLocation(FHoloProgram, 'uMouthWidth');
   FLocH_HeadCenter := FnGetUniformLocation(FHoloProgram, 'uHeadCenter');
@@ -3643,6 +4294,33 @@ begin
   FSaccadeSmoothX := FSaccadeSmoothX + (FSaccadeOffsetX - FSaccadeSmoothX) * EnsureRange(10.0 * DeltaTime, 0, 1);
   FSaccadeSmoothY := FSaccadeSmoothY + (FSaccadeOffsetY - FSaccadeSmoothY) * EnsureRange(10.0 * DeltaTime, 0, 1);
 
+  {   - KI-gesteuerte Blickrichtungen: while a [look_*] override is
+    engaged the commanded direction oversteers the gaze target for its
+    remaining hold (~3 s); [look_user] zeroed the command and timer, so
+    the crossfade FLookOverrideActive eases back to 0 and the normal
+    mouse / idle tracking resumes without a snap. The blend rides ON TOP
+    of FLookTarget below via the eased weight - attack AND release both
+    run at 2.5/s, so entering and leaving the override both read as a
+    soft head/gaze glide. The override is deliberately stronger than the
+    usual tracking range (2.2 / 1.5 vs. 1.2 / 0.9) so an offended look
+    away or an eye-roll up is clearly readable. }
+  if FLookOverrideTimer > 0 then
+    FLookOverrideTimer := FLookOverrideTimer - DeltaTime;
+  if (FLookOverrideTimer > 0) and ((FLookOverrideX <> 0) or (FLookOverrideY <> 0)) then
+    FLookOverrideActive := FLookOverrideActive + (1.0 - FLookOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1)
+  else
+    FLookOverrideActive := FLookOverrideActive + (0.0 - FLookOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1);
+  if FLookOverrideActive < 0.001 then
+  begin
+    FLookOverrideActive := 0;
+    FLookOverrideX := 0;
+    FLookOverrideY := 0;
+  end;
+
+  {   - mood accent fade: advance the ~4-second tint window (render
+    thread side; SetEmotionMode only arms it). }
+  UpdateMoodAccentTint(DeltaTime);
+
   { Look model: the whole head - eyes rigidly included - rotates toward the
     look target on the 4.5/s neck-pivot filter (uLookX/uLookY), carrying the
     idle drift and the smoothed saccade offsets. There is no separate eye
@@ -3651,6 +4329,19 @@ begin
     purely the dim-blink flag. }
   FLookX := FLookX + ((FLookTargetX + IdleHeadX + FSaccadeSmoothX * (0.35 + 0.65 * FIdleBlend)) - FLookX) * EnsureRange(4.5 * DeltaTime, 0, 1);
   FLookY := FLookY + ((FLookTargetY + IdleHeadY + FSaccadeSmoothY * (0.35 + 0.65 * FIdleBlend)) - FLookY) * EnsureRange(4.5 * DeltaTime, 0, 1);
+
+  {   - look override blend: the AI-commanded direction (scaled 2.2 /
+    1.5, stronger than the tracking range so the gesture reads) replaces
+    the tracking result proportionally to the eased FLookOverrideActive
+    weight. At weight 0 the line is an exact no-op (the original look
+    model survives untouched); at weight 1 the gaze fully follows the
+    [look_*] command. The final mix stays inside the ±2.5 / ±2.0 clamp
+    the gesture springs already apply below. }
+  if FLookOverrideActive > 0.001 then
+  begin
+    FLookX := FLookX + (FLookOverrideX * 2.2 - FLookX) * FLookOverrideActive;
+    FLookY := FLookY + (FLookOverrideY * 1.5 - FLookY) * FLookOverrideActive;
+  end;
 
   { AI head gestures: the gesture springs (impulsed by the AI action tags)
     ride on top of the look model as an additive offset - they never fight
@@ -3905,6 +4596,46 @@ begin
   else
     FAccentColor := $FF00BFFF;
   end;
+  {   - subtile mood accents: every emotion switch (re)arms the
+    ~4-second accent window. The tint colour follows the mood (alert =
+    warm red/orange, thinking = cool violet/amber, happy = bright
+    emerald/cyan, neutral = a soft cyan shimmer); FMoodTintTimer holds
+    the window open while UpdateMoodAccentTint eases the strength up and
+    back down. The face colour itself stays untouched - only the eyes,
+    the mouth-slit speech wave and the rim light pick the tint up in the
+    holo shader. Main thread (property setter) or render thread
+    (HandleAIActionTag runs queued on main) - both only ever write these
+    four fields monotonically per emotion change, and the render thread's
+    read of the strength is a torn-read-tolerant Single fade. }
+  case Value of
+    emAlert:
+      FMoodAccentTint := $FFFF6A33;
+    emThinking:
+      FMoodAccentTint := $FFB070E8;
+    emHappy:
+      FMoodAccentTint := $FF3CE8B0;
+  else
+    FMoodAccentTint := $FF7FD8FF;
+  end;
+  FMoodTintTimer := 4.0;
+  FMoodTintTargetStrength := 0.55;
+end;
+
+procedure TSkChaos.UpdateMoodAccentTint(ADeltaTime: Double);
+begin
+  {   - per-frame ease of the mood accent (render thread): while the
+    ~4-second window runs the strength chases 0.55 at 3.0/s (fade-in under
+    ~0.2 s, reads as a gentle pulse-in), once the window expires it chases
+    0 at 1.2/s (fade-out over ~0.5 s, the preset colours return softly).
+    The clamp keeps the exponent a valid chase weight for any delta. }
+  if FMoodTintTimer > 0 then
+    FMoodTintTimer := FMoodTintTimer - ADeltaTime;
+  if FMoodTintTimer > 0 then
+    FMoodTintStrength := FMoodTintStrength + (FMoodTintTargetStrength - FMoodTintStrength) * EnsureRange(3.0 * ADeltaTime, 0, 1)
+  else
+    FMoodTintStrength := FMoodTintStrength + (0.0 - FMoodTintStrength) * EnsureRange(1.2 * ADeltaTime, 0, 1);
+  if FMoodTintStrength < 0.001 then
+    FMoodTintStrength := 0;
 end;
 
 {==============================================================================
@@ -4237,7 +4968,13 @@ begin
     1 thinking, 2 happy, 3 alert) for the mouth-corner modulation. }
   FnUniform1f(FLocH_SpeechYOffset, FSpeechYOffset);
   FnUniform1i(FLocH_EmotionMode, Ord(FEmotionMode));
-  { v0.5.0 - lip-slit forcefield tuning pair: impulse strength and slit
+  {   - subtile mood accents: the eased tint strength rides next to
+    the emotion id; the tint colour's alpha byte is unused (the amount is
+    the strength), so only RGB goes up as the vec3 the shader expects. }
+  ColorToVec4(FMoodAccentTint, R, G, B, A);
+  FnUniform3f(FLocH_MoodAccentTint, R, G, B);
+  FnUniform1f(FLocH_MoodTintStrength, FMoodTintStrength);
+  {   - lip-slit forcefield tuning pair: impulse strength and slit
     width, read fresh every frame so slider drags apply instantly. }
   FnUniform1f(FLocH_MouthForce, FMouthForce);
   FnUniform1f(FLocH_MouthWidth, FMouthWidth);
@@ -4704,7 +5441,7 @@ end;
 
 procedure TSkChaos.SetMouthForce(const Value: Single);
 begin
-  { v0.5.0 - lip impulse strength (0.0 .. 2.0, default 0.45): pure
+  {   - lip impulse strength (0.0 .. 2.0, default 0.45): pure
     uniform (uMouthForce), no rebuild - the compute shader scales the
     vertical lip impulse (and, capped at 1.0, the spring softening)
     with it every frame. }
@@ -4714,7 +5451,7 @@ end;
 
 procedure TSkChaos.SetMouthWidth(const Value: Single);
 begin
-  { v0.5.0 - lip-slit horizontal extent (0.08 .. 0.60, default 0.24):
+  {   - lip-slit horizontal extent (0.08 .. 0.60, default 0.24):
     uMouthWidth. The shader divides 0.06 by it for mDiff's X scaling, so
     a smaller value narrows the mouth (steeper X falloff), a larger one
     widens the lip slit. Pure uniform - no rebuild on change. }
@@ -6095,7 +6832,7 @@ begin
     Ini.WriteBool('AI', 'SttEnabled', FVoiceSttEnabled);
     { Speech forcefield mouth height: head-local Y, tuned per model. }
     Ini.WriteFloat('AI', 'SpeechYOffset', FSpeechYOffset);
-    { v0.5.0 - lip-slit forcefield tuning pair in its own [Face] section:
+    {   - lip-slit forcefield tuning pair in its own [Face] section:
       impulse strength + slit width, per-preset like SpeechYOffset. }
     Ini.WriteFloat('Face', 'MouthForce', FMouthForce);
     Ini.WriteFloat('Face', 'MouthWidth', FMouthWidth);
@@ -6283,7 +7020,7 @@ begin
       { Speech forcefield mouth height: a missing key in old presets keeps
         the live (default 0.09) value, like the toggles above. }
       SpeechYOffset := Ini.ReadFloat('AI', 'SpeechYOffset', FSpeechYOffset);
-      { v0.5.0 - lip-slit forcefield tuning pair ([Face] section): missing
+      {   - lip-slit forcefield tuning pair ([Face] section): missing
         keys in old presets keep the live defaults (0.45 / 0.24); the
         setters clamp to the property ranges while loading. }
       MouthForce := Ini.ReadFloat('Face', 'MouthForce', FMouthForce);

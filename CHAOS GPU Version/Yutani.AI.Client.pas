@@ -4,7 +4,8 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.JSON, System.Net.HttpClient,
-  System.NetConsts, System.Generics.Collections, System.Net.URLClient;
+  System.NetConsts, System.Generics.Collections, System.Net.URLClient,
+  System.StrUtils, System.IniFiles, System.IOUtils, System.Diagnostics;
 
 type
   /// <summary>Event fired when an action tag like 'nod' or 'shake' was detected.</summary>
@@ -18,6 +19,27 @@ type
   /// <summary>Simple notification event.</summary>
 
   TYutaniNotifyEvent = procedure(Sender: TObject) of object;
+  /// <summary>
+  ///   fired after an automatic failover switch (HTTP 429 / quota
+  ///   exhausted): carries the NEW active preset index and its name so the
+  ///   UI can update its preset combo box without polling. Fired through
+  ///   TThread.Queue on the main thread, like every other event.
+  /// </summary>
+  TYutaniPresetChangedEvent = procedure(Sender: TObject; APresetIndex: Integer; const APresetName: string) of object;
+
+  /// <summary>
+  ///   one stored AI provider preset: name, endpoint, API key,
+  ///   model id and the Enabled flag (False = excluded from failover and
+  ///   hidden from quick switching, but kept in ai.ini). Plain record, no
+  ///   methods - the list is owned by TYutaniAIClient and copied by value.
+  /// </summary>
+  TYutaniAiPreset = record
+    Name: string;
+    BaseURL: string;
+    ApiKey: string;
+    Model: string;
+    Enabled: Boolean;
+  end;
   /// <summary>
   ///   Slim, framework-independent async client for any OpenAI-compatible
   ///   chat/completions REST endpoint (Ollama, LM Studio, Groq, OpenRouter, OpenAI).
@@ -35,8 +57,27 @@ type
     FOnActionTag: TYutaniActionTagEvent;
     FOnResponse: TYutaniResponseEvent;
     FOnError: TYutaniErrorEvent;
+    { ---- provider presets + automatic 429 failover ----------------
+      FPresets holds every stored provider preset from ai.ini ([Preset_0],
+      [Preset_1], ...). FActivePresetIndex points at the preset the endpoint
+      fields mirror (-1 = custom, presets present but none selected). FAutoFailover
+      enables the HTTP-429 switch. FExhaustedUntil[Tick64] parks a preset for
+      FAILOVER_COOLDOWN_SEC seconds after a quota error; only the worker
+      thread and the guarded public methods touch it, FLock serializes all
+      access. FIniPath is resolved lazily once (beside the EXE, same file the
+      panel uses) - kept as a field so LoadPresets / SavePresets / the panel
+      all agree on ONE path even if ParamStr(0) were to change. }
+    FPresets: TList<TYutaniAiPreset>;
+    FActivePresetIndex: Integer;
+    FAutoFailover: Boolean;
+    FExhaustedUntil: TList<UInt64>;
+    FIniPath: string;
+    FOnPresetChanged: TYutaniPresetChangedEvent;
     FLock: TObject;
-    function BuildRequestBody(const AUserText: string): string;
+    { ARecordHistory=False rebuilds the JSON body WITHOUT re-appending the
+      user message - the failover retry needs a fresh body for the switched
+      model but the question is already in the history from pass 0. }
+    function BuildRequestBody(const AUserText: string; ARecordHistory: Boolean = True): string;
     procedure AddToHistory(const ARole, AContent: string);
     procedure TrimHistory;
     procedure ParseResponse(const AJSONText: string);
@@ -44,6 +85,27 @@ type
     procedure FireActionTag(const ATag: string);
     procedure FireResponse(const ASpokenText: string);
     procedure FireError(const AErrorMsg: string);
+    { Preset engine internals - all guarded by FLock. }
+    procedure EnsureIniPath;
+    { Applies preset AIndex to the live endpoint fields (BaseURL / ApiKey /
+      Model). No-Op for an invalid index. Caller holds the lock. }
+    procedure ApplyPresetLocked(AIndex: Integer);
+    { Builds the default template list (Groq / Gemini / NIM / Mistral /
+      OpenRouter / Ollama, all with an EMPTY ApiKey - the user pastes the
+      real key once, SavePreset persists it). }
+    procedure AddDefaultPresetsLocked;
+    { First-load migration: existing [AI] endpoint values become Preset_0 so
+      nothing is lost; runs only when no [Preset_x] sections exist yet. }
+    procedure MigrateLegacyAiSectionLocked(Ini: TMemIniFile);
+    { True when a preset looks usable for failover: enabled, not inside its
+      cooldown AND (ApiKey <> '' OR the endpoint points at localhost - local
+      Ollama never needs a key). }
+    function PresetUsableForFailoverLocked(AIndex: Integer): Boolean;
+    { Core of the failover: marks the active preset exhausted, picks the
+      next usable preset (ONE pass through the ring, starting after the
+      active index), applies it and returns its index; -1 when nothing is
+      usable right now. Caller holds the lock. }
+    function SwitchToNextUsablePresetLocked: Integer;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -54,11 +116,48 @@ type
     /// <summary>Clears the conversation history.</summary>
     procedure ClearHistory;
 
+    { ----  provider preset API --------------------------------------
+      LoadPresets reads ai.ini ([Preset_0], [Preset_1], ... plus the global
+      ActivePresetIndex / AutoFailover under [AI]); when no presets exist
+      yet, the legacy [AI] endpoint is migrated as Preset_0 and / or the
+      six built-in provider templates (Groq, Gemini, NIM, Mistral,
+      OpenRouter, local Ollama - ApiKey empty) are appended. SavePresets
+      writes the whole list back. }
+    procedure LoadPresets(const AIniPath: string);
+    procedure SavePresets(const AIniPath: string);
+    { Applies preset AIndex to the endpoint fields (BaseURL / ApiKey /
+      Model) and remembers it as active. Returns False for a bad index. }
+    function ActivatePreset(AIndex: Integer): Boolean;
+    { Overwrites the stored preset AIndex with the LIVE endpoint fields
+      (BaseURL / ApiKey / Model) - the panel's Save Preset button. }
+    function SavePresetFromCurrent(AIndex: Integer): Boolean;
+    { Appends a new (enabled) preset copied from the live endpoint fields
+      and returns its index - the panel's New button. }
+    function AddPresetFromCurrent: Integer;
+    { Deletes preset AIndex; the active index shifts down when it pointed
+      past the deleted slot. Returns False for a bad index. }
+    function DeletePreset(AIndex: Integer): Boolean;
+    { Manual failover entry (UI / tests): same switch logic as the automatic
+      429 path, returns the new active index or -1. }
+    function SwitchToNextPreset: Integer;
+    { Copy of preset AIndex; Name := '' when the index is invalid. }
+    function GetPreset(AIndex: Integer): TYutaniAiPreset;
+    { Number of stored presets. }
+    function PresetCount: Integer;
+    { Removes the temporary exhaustion mark from one (AIndex >= 0) or all
+      presets - the user picked one manually, so the cooldown is void. }
+    procedure ClearPresetExhaustion(AIndex: Integer = -1);
+
     property BaseURL: string read FBaseURL write FBaseURL;
     property ApiKey: string read FApiKey write FApiKey;
     property Model: string read FModel write FModel;
     property SystemPrompt: string read FSystemPrompt write FSystemPrompt;
     property MaxHistoryMessages: Integer read FMaxHistoryMessages write FMaxHistoryMessages;
+
+    { ----  - preset state (thread-safe reads for the panel) ---------- }
+    property ActivePresetIndex: Integer read FActivePresetIndex;
+    property AutoFailover: Boolean read FAutoFailover write FAutoFailover;
+    property OnPresetChanged: TYutaniPresetChangedEvent read FOnPresetChanged write FOnPresetChanged;
 
     property OnThinking: TYutaniNotifyEvent read FOnThinking write FOnThinking;
     property OnActionTag: TYutaniActionTagEvent read FOnActionTag write FOnActionTag;
@@ -71,8 +170,57 @@ implementation
 const
   DEFAULT_BASE_URL = 'http://localhost:11434/v1/chat/completions';
   DEFAULT_MODEL = 'llama3.2';
-  DEFAULT_SYSTEM_PROMPT = 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis).';
+  {  - extended system prompt: the six gesture tags stay the mandatory
+    opening tag, but the model may now also append optional control tags:
+    [look_left], [look_right], [look_up], [look_down], [look_user] steer the
+    gaze; [despawn]/[spawn], [open_controls], [close] and
+    [open_app:<name>] drive the lifecycle / desktop commands. [confirm_yes]
+    and [confirm_no] answer pending confirmation questions. All control
+    tags are stripped from the spoken text by the avatar-side parser, so
+    the TTS never reads bracket noise aloud. }
+  DEFAULT_SYSTEM_PROMPT = 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'You may append optional action tags after the spoken answer: ' + '[look_left], [look_right], [look_up], [look_down], [look_user] to direct your gaze; ' + '[despawn] to dissolve the hologram (stays listening for the wake word), ' + '[spawn] to reappear, [open_controls] to show the settings panel, ' + '[close] to shut the application down (only after the user clearly confirmed it), ' + '[open_app:name] to launch a start-menu program (only after the user clearly confirmed it). ' + 'When the user clearly confirms a pending question, append [confirm_yes]; ' + 'when they decline, append [confirm_no].';
+  { Mandatory opening gesture tags (parsed first, fired as the gesture event). }
   ALLOWED_TAGS: array[0..5] of string = ('neutral', 'nod', 'shake', 'tilt', 'think', 'alert');
+  {  - optional control tags the parser strips from the text and fires
+    as action events (same OnActionTag channel the gesture tags use). }
+  CONTROL_TAGS: array[0..11] of string = ('look_left', 'look_right', 'look_up', 'look_down', 'look_user', 'despawn', 'spawn', 'open_controls', 'close', 'confirm_yes', 'confirm_no', 'open_app');
+  { ----  - provider presets + automatic 429 failover ----------------
+    FAILOVER_COOLDOWN_SEC: how long a preset stays parked after a quota /
+    rate-limit rejection before it becomes a failover candidate again
+    (5 minutes as requested - enough for free-tier windows to roll over,
+    short enough not to strand the only working provider). INI names:
+    presets live under [Preset_0], [Preset_1], ... with Name / BaseURL /
+    ApiKey / Model / Enabled; [AI] additionally carries ActivePresetIndex
+    and AutoFailover. FAILOVER_MAX_PASSES = 1: a single Ask is retried at
+    most once per preset of the whole ring, so a fully exhausted setup
+    errors out instead of looping forever. }
+  FAILOVER_COOLDOWN_SEC = 300;
+  FAILOVER_MAX_PASSES = 1;
+  PRESET_SECTION_PREFIX = 'Preset_';
+  AI_SECTION = 'AI';
+
+  { Monotonic-ish milliseconds for the cooldown stamps: TStopwatch.GetTimestamp
+    ticks are high-resolution and platform-neutral; folding them through the
+    stopwatch frequency gives a millisecond counter that never runs backwards
+    (unlike Now, which follows wall-clock adjustments). }
+  COOLDOWN_MILLIS_OVERFLOW_GUARD = UInt64(9223372036854775807) div 2;
+
+function YutaniNowMillis: UInt64;
+var
+  Freq, Ticks: UInt64;
+begin
+  { TStopwatch.GetTimestamp returns raw high-resolution ticks; dividing by
+    the frequency yields milliseconds. The guard clamps the rare case of a
+    zero / bogus frequency (VMs) so the division can never blow up. }
+  if TStopwatch.Frequency <= 0 then
+    Freq := 1000
+  else
+    Freq := UInt64(TStopwatch.Frequency);
+  Ticks := UInt64(TStopwatch.GetTimestamp);
+  Result := (Ticks div Freq) * 1000 + ((Ticks mod Freq) * 1000) div Freq;
+  if Result > COOLDOWN_MILLIS_OVERFLOW_GUARD then
+    Result := Result - COOLDOWN_MILLIS_OVERFLOW_GUARD;
+end;
 { ---------------------------------------------------------------------------- }
 { Background worker                                                             }
 { ---------------------------------------------------------------------------- }
@@ -103,17 +251,14 @@ var
   Response: IHTTPResponse;
   Headers: TNetHeaders;
   PostData: TStringStream;
-begin
-  FClient.FireThinking;
-  RequestBody := FClient.BuildRequestBody(FUserText);
+  FailoverPasses: Integer;
+  NewPresetIndex: Integer;
+  ResponseText: string;
 
-  HttpClient := THTTPClient.Create;
-  PostData := TStringStream.Create(RequestBody, TEncoding.UTF8);
-  try
-    HttpClient.ConnectionTimeout := 15000;
-    HttpClient.ResponseTimeout := 120000;
-    HttpClient.ContentType := 'application/json';
-
+  { Rebuilds the auth headers for the CURRENT endpoint state (ApiKey may
+    have changed through a failover switch between passes). }
+  procedure BuildHeaders;
+  begin
     SetLength(Headers, 0);
     if FClient.ApiKey <> '' then
     begin
@@ -129,17 +274,83 @@ begin
       Headers[0].Name := 'Content-Type';
       Headers[0].Value := 'application/json';
     end;
+  end;
 
-    try
-      Response := HttpClient.Post(FClient.BaseURL, PostData, nil, Headers);
-      if (Response.StatusCode >= 200) and (Response.StatusCode < 300) then
-        FClient.ParseResponse(Response.ContentAsString(TEncoding.UTF8))
-      else
-        FClient.FireError(Format('HTTP %d: %s (%s)', [Response.StatusCode, Response.StatusText, Copy(Response.ContentAsString(TEncoding.UTF8), 1, 140)]));
+  { True when the rejection looks like a quota / rate limit: the classic
+    HTTP 429 plus the wording the OpenAI-compatible providers use in their
+    error bodies (the status alone is not enough - some gateways answer
+    402/403/503 with a quota message when the free tier is spent). }
+  function LooksLikeQuotaLimit(AStatusCode: Integer; const ABody: string): Boolean;
+  var
+    LowBody: string;
+  begin
+    Result := AStatusCode = 429;
+    if Result then
+      Exit;
+    LowBody := LowerCase(Copy(ABody, 1, 512));
+    Result := (Pos('quota', LowBody) > 0) or (Pos('rate limit', LowBody) > 0) or
+      (Pos('rate_limit', LowBody) > 0) or (Pos('too many requests', LowBody) > 0) or
+      (Pos('resource_exhausted', LowBody) > 0) or (Pos('exceeded your current quota', LowBody) > 0);
+  end;
 
-    except
-      on E: Exception do
-        FClient.FireError(E.Message);
+begin
+  FClient.FireThinking;
+  RequestBody := FClient.BuildRequestBody(FUserText);
+
+  HttpClient := THTTPClient.Create;
+  PostData := TStringStream.Create(RequestBody, TEncoding.UTF8);
+  try
+    HttpClient.ConnectionTimeout := 15000;
+    HttpClient.ResponseTimeout := 120000;
+    HttpClient.ContentType := 'application/json';
+    {  - failover loop: pass 0 is the plain request; when the response
+      is a quota rejection (HTTP 429 or matching error text) AND AutoFailover
+      is on, the active preset is parked for FAILOVER_COOLDOWN_SEC seconds,
+      the next usable preset (valid key or local Ollama endpoint, enabled,
+      not cooling down) is applied and the SAME request is resent once per
+      preset at most (FAILOVER_MAX_PASSES = one full ring). The body is
+      rebuilt per pass: model AND auth headers follow the switched preset,
+      so the retry is a complete, valid request. }
+    FailoverPasses := 0;
+    while True do
+    begin
+      BuildHeaders;
+      PostData.Position := 0;
+      try
+        Response := HttpClient.Post(FClient.BaseURL, PostData, nil, Headers);
+        if (Response.StatusCode >= 200) and (Response.StatusCode < 300) then
+        begin
+          FClient.ParseResponse(Response.ContentAsString(TEncoding.UTF8));
+          Break;
+        end;
+        ResponseText := Response.ContentAsString(TEncoding.UTF8);
+        { Quota rejection + AutoFailover + passes left + a usable successor?
+          Then switch and retry; otherwise surface the error as before. }
+        if LooksLikeQuotaLimit(Response.StatusCode, ResponseText) and
+           FClient.AutoFailover and (FailoverPasses < FAILOVER_MAX_PASSES) then
+        begin
+          NewPresetIndex := FClient.SwitchToNextPreset;
+          if NewPresetIndex >= 0 then
+          begin
+            Inc(FailoverPasses);
+            { Rebuild the request body (WITHOUT re-appending the question -
+              it is already in the history) so the model field follows the
+              switched preset; a fresh stream carries the new JSON. }
+            RequestBody := FClient.BuildRequestBody(FUserText, False);
+            PostData.Free;
+            PostData := TStringStream.Create(RequestBody, TEncoding.UTF8);
+            Continue;
+          end;
+        end;
+        FClient.FireError(Format('HTTP %d: %s (%s)', [Response.StatusCode, Response.StatusText, Copy(ResponseText, 1, 140)]));
+        Break;
+      except
+        on E: Exception do
+        begin
+          FClient.FireError(E.Message);
+          Break;
+        end;
+      end;
     end;
   finally
     PostData.Free;
@@ -160,11 +371,23 @@ begin
   FModel := DEFAULT_MODEL;
   FSystemPrompt := DEFAULT_SYSTEM_PROMPT;
   FMaxHistoryMessages := 10;
+  {  - presets start empty: LoadPresets (called by the panel right
+    after construction) fills the list from ai.ini - migration + default
+    templates included. AutoFailover defaults to True (the whole point of
+    the feature; the ini can override). }
+  FPresets := TList<TYutaniAiPreset>.Create;
+  FExhaustedUntil := TList<UInt64>.Create;
+  FActivePresetIndex := -1;
+  FAutoFailover := True;
+  FIniPath := '';
+  FOnPresetChanged := nil;
 end;
 
 destructor TYutaniAIClient.Destroy;
 begin
   FHistory.Free;
+  FPresets.Free;
+  FExhaustedUntil.Free;
   FLock.Free;
   inherited Destroy;
 end;
@@ -212,7 +435,7 @@ begin
   end;
 end;
 
-function TYutaniAIClient.BuildRequestBody(const AUserText: string): string;
+function TYutaniAIClient.BuildRequestBody(const AUserText: string; ARecordHistory: Boolean): string;
 var
   Root, Msg: TJSONObject;
   Messages: TJSONArray;
@@ -220,8 +443,14 @@ var
 begin
   TMonitor.Enter(FLock);
   try
-    AddToHistory('user', AUserText);
-    TrimHistory;
+    { ARecordHistory=False: the failover retry pass - the user message is
+      already in the history from the first pass, only the model field
+      needs refreshing for the switched preset. }
+    if ARecordHistory then
+    begin
+      AddToHistory('user', AUserText);
+      TrimHistory;
+    end;
 
     Messages := TJSONArray.Create;
 
@@ -252,9 +481,11 @@ var
   Root, Choice, Message: TJSONObject;
   Choices: TJSONArray;
   Content, Tag, Spoken: string;
-  P, I: Integer;
+  P, I, ScanPos: Integer;
   LowerContent: string;
   Matched: Boolean;
+  TagBody, TagLower, TagArg: string;
+  IsControlTag: Boolean;
 begin
   try
     Root := TJSONObject.ParseJSONValue(AJSONText) as TJSONObject;
@@ -314,6 +545,70 @@ begin
       end;
     end;
 
+    {  - optional control tags ([look_left] ... [open_app:<name>],
+      [confirm_yes] / [confirm_no], lifecycle commands) may appear anywhere
+      in the reply. Every one of them is stripped from the spoken text (the
+      TTS must never read bracket noise) and fired through the SAME
+      OnActionTag event the gesture tags use, so the avatar-side dispatcher
+      (HandleAIActionTag) receives them in order. [open_app:<arg>] carries
+      its argument after the colon; the fired tag is 'open_app:<arg>' with
+      the argument lower-cased and trimmed. }
+    ScanPos := 1;
+    while ScanPos <= Length(Spoken) do
+    begin
+      if Spoken[ScanPos] <> '[' then
+      begin
+        Inc(ScanPos);
+        Continue;
+      end;
+      P := PosEx(']', Spoken, ScanPos + 1);
+      if P <= ScanPos + 1 then
+      begin
+        Inc(ScanPos);
+        Continue;
+      end;
+      TagBody := Copy(Spoken, ScanPos + 1, P - ScanPos - 1);
+      TagLower := LowerCase(TagBody);
+      IsControlTag := False;
+      TagArg := '';
+      if Pos(':', TagLower) > 0 then
+      begin
+        { Parameterized form [open_app:<arg>]: compare the name part only,
+          keep the argument verbatim for the fired event. }
+        for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
+          if Copy(TagLower, 1, Length(CONTROL_TAGS[I]) + 1) = CONTROL_TAGS[I] + ':' then
+          begin
+            IsControlTag := True;
+            TagArg := Trim(Copy(TagBody, Length(CONTROL_TAGS[I]) + 2, MaxInt));
+            Break;
+          end;
+      end
+      else
+      begin
+        for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
+          if TagLower = CONTROL_TAGS[I] then
+          begin
+            IsControlTag := True;
+            Break;
+          end;
+      end;
+      if IsControlTag then
+      begin
+        if TagArg <> '' then
+          FireActionTag(CONTROL_TAGS[I] + ':' + TagArg)
+        else
+          FireActionTag(CONTROL_TAGS[I]);
+        Delete(Spoken, ScanPos, P - ScanPos + 1);
+        { Deleting shifts the rest left: the scan restarts at the same
+          position so back-to-back tags ("] [look_left] [nod]") are caught. }
+      end
+      else
+        Inc(ScanPos);
+    end;
+    Spoken := Spoken.Trim;
+    while Pos('  ', Spoken) > 0 do
+      Delete(Spoken, Pos('  ', Spoken), 1);
+
     TMonitor.Enter(FLock);
     try
       AddToHistory('assistant', Content);
@@ -328,6 +623,470 @@ begin
     FireResponse(Spoken);
   finally
     Root.Free;
+  end;
+end;
+{ ---------------------------------------------------------------------------- }
+{  - provider presets + automatic 429 failover                           }
+{ ---------------------------------------------------------------------------- }
+
+procedure TYutaniAIClient.EnsureIniPath;
+begin
+  { ai.ini lives directly beside the EXE - the SAME file the panel's
+    GetAiIniPath resolves, so the client and the UI never disagree. The
+    parameter-less overload in this unit uses the identical rule. }
+  if FIniPath = '' then
+    FIniPath := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'ai.ini';
+end;
+
+procedure TYutaniAIClient.ApplyPresetLocked(AIndex: Integer);
+var
+  Preset: TYutaniAiPreset;
+begin
+  { Endpoint fields := preset values. An invalid index is a no-op (the
+    caller decides whether that means "keep custom"). }
+  if (AIndex < 0) or (AIndex >= FPresets.Count) then
+    Exit;
+  Preset := FPresets[AIndex];
+  FBaseURL := Preset.BaseURL;
+  FApiKey := Preset.ApiKey;
+  FModel := Preset.Model;
+  FActivePresetIndex := AIndex;
+end;
+
+procedure TYutaniAIClient.AddDefaultPresetsLocked;
+var
+  P: TYutaniAiPreset;
+begin
+  { The six built-in provider templates, all with an EMPTY ApiKey: the user
+    pastes the real key once in the panel and Save Preset persists it. The
+    local Ollama entry doubles as the last-resort failover target - no key
+    needed, always reachable when a server runs on this machine. }
+  P.Name := 'Groq (Llama 3.3 70B)';
+  P.BaseURL := 'https://api.groq.com/openai/v1/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'llama-3.3-70b-versatile';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  P.Name := 'Google Gemini Flash';
+  P.BaseURL := 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'gemini-2.5-flash';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  P.Name := 'NVIDIA NIM (Llama 3.3 70B)';
+  P.BaseURL := 'https://integrate.api.nvidia.com/v1/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'meta/llama-3.3-70b-instruct';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  P.Name := 'Mistral Free';
+  P.BaseURL := 'https://api.mistral.ai/v1/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'mistral-small-latest';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  P.Name := 'OpenRouter Free';
+  P.BaseURL := 'https://openrouter.ai/api/v1/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'meta-llama/llama-3.3-70b-instruct:free';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  P.Name := 'Local Ollama';
+  P.BaseURL := 'http://localhost:11434/v1/chat/completions';
+  P.ApiKey := '';
+  P.Model := 'llama3.2';
+  P.Enabled := True;
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+end;
+
+procedure TYutaniAIClient.MigrateLegacyAiSectionLocked(Ini: TMemIniFile);
+var
+  Legacy: TYutaniAiPreset;
+  LegacyUrl, LegacyKey, LegacyModel: string;
+begin
+  { One-time migration: an older ai.ini has the endpoint under [AI] only.
+    Its values become Preset_0 (name 'Migrated Endpoint') BEFORE the default
+    templates are appended, so the user's working config stays the active
+    preset instead of being buried under the new entries. Default values
+    matching the untouched Ollama defaults skip the migration - they would
+    just duplicate the Local Ollama template. }
+  LegacyUrl := Trim(Ini.ReadString(AI_SECTION, 'BaseUrl', ''));
+  LegacyKey := Ini.ReadString(AI_SECTION, 'ApiKey', '');
+  LegacyModel := Trim(Ini.ReadString(AI_SECTION, 'Model', ''));
+  if (LegacyUrl = '') or
+     ((LegacyUrl = DEFAULT_BASE_URL) and (LegacyModel = DEFAULT_MODEL) and (LegacyKey = '')) then
+    Exit;
+  Legacy.Name := 'Migrated Endpoint';
+  Legacy.BaseURL := LegacyUrl;
+  Legacy.ApiKey := LegacyKey;
+  Legacy.Model := LegacyModel;
+  Legacy.Enabled := True;
+  FPresets.Add(Legacy);
+  FExhaustedUntil.Add(0);
+end;
+
+function TYutaniAIClient.PresetUsableForFailoverLocked(AIndex: Integer): Boolean;
+var
+  Preset: TYutaniAiPreset;
+begin
+  { Failover candidate check: enabled, outside its 5-minute cooldown and
+    usable without further setup - either a key is stored or the endpoint
+    is a local server (Ollama / LM Studio never need a key). Disabled or
+    keyless cloud presets are skipped: they would just 401/429 again. }
+  Result := False;
+  if (AIndex < 0) or (AIndex >= FPresets.Count) then
+    Exit;
+  Preset := FPresets[AIndex];
+  if not Preset.Enabled then
+    Exit;
+  if (AIndex < FExhaustedUntil.Count) and (YutaniNowMillis < FExhaustedUntil[AIndex]) then
+    Exit;
+  Result := (Preset.ApiKey <> '') or
+    (Pos('localhost', LowerCase(Preset.BaseURL)) > 0) or
+    (Pos('127.0.0.1', LowerCase(Preset.BaseURL)) > 0);
+end;
+
+function TYutaniAIClient.SwitchToNextUsablePresetLocked: Integer;
+var
+  I, Start, Count: Integer;
+begin
+  { ONE pass through the ring, starting right after the active preset (or
+    at 0 when nothing is active): the first usable candidate wins. -1 when
+    every enabled preset is cooling down or keyless - the caller surfaces
+    the original quota error then, no spin. }
+  Result := -1;
+  Count := FPresets.Count;
+  if Count = 0 then
+    Exit;
+  if FActivePresetIndex >= 0 then
+    Start := FActivePresetIndex
+  else
+    Start := -1;
+  for I := 1 to Count do
+    if PresetUsableForFailoverLocked((Start + I) mod Count) then
+      Exit((Start + I) mod Count);
+end;
+
+procedure TYutaniAIClient.LoadPresets(const AIniPath: string);
+var
+  Ini: TMemIniFile;
+  Sections: TStringList;
+  I, PresetIdx, Parsed: Integer;
+  P: TYutaniAiPreset;
+  SectionName: string;
+begin
+  { Reads [Preset_0], [Preset_1], ... plus [AI] ActivePresetIndex /
+    AutoFailover. On the FIRST run (no preset sections) the legacy [AI]
+    endpoint migrates as Preset_0 and the six default templates are
+    appended, so the file always holds a switchable ring. }
+  EnsureIniPath;
+  if Trim(AIniPath) <> '' then
+    FIniPath := AIniPath;
+  TMonitor.Enter(FLock);
+  try
+    FPresets.Clear;
+    FExhaustedUntil.Clear;
+    Ini := TMemIniFile.Create(FIniPath);
+    try
+      Sections := TStringList.Create;
+      try
+        Ini.ReadSections(Sections);
+        for I := 0 to Sections.Count - 1 do
+        begin
+          SectionName := Sections[I];
+          if Pos(PRESET_SECTION_PREFIX, SectionName) <> 1 then
+            Continue;
+          { Section index parse: only well-formed Preset_<n> sections count,
+            malformed ones are skipped instead of corrupting the ring. }
+          if not TryStrToInt(Copy(SectionName, Length(PRESET_SECTION_PREFIX) + 1, MaxInt), Parsed) then
+            Continue;
+          P.Name := Ini.ReadString(SectionName, 'Name', 'Preset ' + IntToStr(Parsed));
+          P.BaseURL := Ini.ReadString(SectionName, 'BaseURL', DEFAULT_BASE_URL);
+          P.ApiKey := Ini.ReadString(SectionName, 'ApiKey', '');
+          P.Model := Ini.ReadString(SectionName, 'Model', DEFAULT_MODEL);
+          P.Enabled := Ini.ReadBool(SectionName, 'Enabled', True);
+          { Append in section-index order so the ring matches the ini. }
+          PresetIdx := FPresets.Add(P);
+          while FExhaustedUntil.Count <= PresetIdx do
+            FExhaustedUntil.Add(0);
+        end;
+      finally
+        Sections.Free;
+      end;
+      { Globals ride under [AI] next to the legacy keys. }
+      FAutoFailover := Ini.ReadBool(AI_SECTION, 'AutoFailover', True);
+      if FPresets.Count = 0 then
+      begin
+        MigrateLegacyAiSectionLocked(Ini);
+        AddDefaultPresetsLocked;
+        { The migrated endpoint (when one was added) becomes the active
+          preset; otherwise the LAST default (Local Ollama, the sensible
+          no-key fallback) starts selected - the panel can switch freely. }
+        if FActivePresetIndex < 0 then
+          FActivePresetIndex := FPresets.Count - 1;
+        ApplyPresetLocked(FActivePresetIndex);
+      end
+      else
+      begin
+        PresetIdx := Ini.ReadInteger(AI_SECTION, 'ActivePresetIndex', -1);
+        if (PresetIdx >= 0) and (PresetIdx < FPresets.Count) then
+          ApplyPresetLocked(PresetIdx)
+        else
+          FActivePresetIndex := -1;
+      end;
+    finally
+      Ini.Free;
+    end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+procedure TYutaniAIClient.SavePresets(const AIniPath: string);
+var
+  Ini: TMemIniFile;
+  I: Integer;
+  SectionName: string;
+begin
+  { Writes the full ring: every preset as [Preset_<i>] (indices are
+    rewritten compactly, so deleted gaps close) plus [AI] ActivePresetIndex
+    and AutoFailover. The legacy [AI] BaseUrl / Model / ApiKey keys are
+    refreshed with the ACTIVE endpoint too, so an older build reading the
+    file still sees a working configuration. }
+  EnsureIniPath;
+  if Trim(AIniPath) <> '' then
+    FIniPath := AIniPath;
+  TMonitor.Enter(FLock);
+  try
+    Ini := TMemIniFile.Create(FIniPath);
+    try
+      { Drop stale Preset_x sections beyond the current count first. }
+      Ini.EraseSection(PRESET_SECTION_PREFIX);
+      for I := 0 to FPresets.Count - 1 do
+      begin
+        SectionName := PRESET_SECTION_PREFIX + IntToStr(I);
+        Ini.WriteString(SectionName, 'Name', FPresets[I].Name);
+        Ini.WriteString(SectionName, 'BaseURL', FPresets[I].BaseURL);
+        Ini.WriteString(SectionName, 'ApiKey', FPresets[I].ApiKey);
+        Ini.WriteString(SectionName, 'Model', FPresets[I].Model);
+        Ini.WriteBool(SectionName, 'Enabled', FPresets[I].Enabled);
+      end;
+      Ini.WriteInteger(AI_SECTION, 'ActivePresetIndex', FActivePresetIndex);
+      Ini.WriteBool(AI_SECTION, 'AutoFailover', FAutoFailover);
+      { Legacy mirror of the active endpoint for older readers. }
+      Ini.WriteString(AI_SECTION, 'BaseUrl', FBaseURL);
+      Ini.WriteString(AI_SECTION, 'Model', FModel);
+      Ini.WriteString(AI_SECTION, 'ApiKey', FApiKey);
+      Ini.UpdateFile;
+    finally
+      Ini.Free;
+    end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.ActivatePreset(AIndex: Integer): Boolean;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := (AIndex >= 0) and (AIndex < FPresets.Count);
+    if Result then
+    begin
+      ApplyPresetLocked(AIndex);
+      { A manual pick clears the cooldown: the user explicitly chose this
+        provider, so the temporary 429 mark must not block it. }
+      if AIndex < FExhaustedUntil.Count then
+        FExhaustedUntil[AIndex] := 0;
+    end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.SavePresetFromCurrent(AIndex: Integer): Boolean;
+var
+  P: TYutaniAiPreset;
+begin
+  { Save Preset button: the LIVE endpoint edits become the stored preset.
+    The preset's NAME survives (only URL / key / model are overwritten) -
+    renaming happens through New + Delete. }
+  TMonitor.Enter(FLock);
+  try
+    Result := (AIndex >= 0) and (AIndex < FPresets.Count);
+    if not Result then
+      Exit;
+    P := FPresets[AIndex];
+    P.BaseURL := FBaseURL;
+    P.ApiKey := FApiKey;
+    P.Model := FModel;
+    P.Enabled := True;
+    FPresets[AIndex] := P;
+    FActivePresetIndex := AIndex;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.AddPresetFromCurrent: Integer;
+var
+  P: TYutaniAiPreset;
+begin
+  { New button: a fresh preset from the live edits, named by the first free
+    'Preset <n>'. The panel renames / edits the values from there. }
+  TMonitor.Enter(FLock);
+  try
+    P.Name := 'Preset ' + IntToStr(FPresets.Count);
+    P.BaseURL := FBaseURL;
+    P.ApiKey := FApiKey;
+    P.Model := FModel;
+    P.Enabled := True;
+    Result := FPresets.Add(P);
+    while FExhaustedUntil.Count <= Result do
+      FExhaustedUntil.Add(0);
+    FActivePresetIndex := Result;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.DeletePreset(AIndex: Integer): Boolean;
+begin
+  { Delete button: removes the slot and keeps the active index pointing at
+    the same preset when it sat before the deleted one (indices shift down
+    by one). Deleting the ACTIVE preset switches to the next usable one so
+    the endpoint fields never dangle at a removed provider. }
+  TMonitor.Enter(FLock);
+  try
+    Result := (AIndex >= 0) and (AIndex < FPresets.Count);
+    if not Result then
+      Exit;
+    FPresets.Delete(AIndex);
+    if AIndex < FExhaustedUntil.Count then
+      FExhaustedUntil.Delete(AIndex);
+    if FActivePresetIndex = AIndex then
+    begin
+      { Reset BEFORE the successor search: SwitchToNextUsablePresetLocked
+        starts its ring walk at FActivePresetIndex, and the deleted slot's
+        stale index would start the walk past the wrong neighbours (and
+        park a cooldown on a preset that still exists). With -1 the walk
+        starts at 0 and picks the first usable preset from the top. }
+      FActivePresetIndex := -1;
+      if SwitchToNextUsablePresetLocked >= 0 then
+        ApplyPresetLocked(FActivePresetIndex);
+    end
+    else if FActivePresetIndex > AIndex then
+      FActivePresetIndex := FActivePresetIndex - 1;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.SwitchToNextPreset: Integer;
+var
+  NewIndex: Integer;
+  PresetName: string;
+begin
+  { Failover core (worker thread on 429, manual switch from the UI): parks
+    the ACTIVE preset for the 5-minute cooldown, picks the next usable
+    successor, applies it and queues OnPresetChanged so the panel can sync
+    its combo box. Returns the new index, -1 when nothing is usable. }
+  TMonitor.Enter(FLock);
+  try
+    Result := -1;
+    if FPresets.Count = 0 then
+      Exit;
+    { Park the active preset first - it must not be its own successor. }
+    if (FActivePresetIndex >= 0) and (FActivePresetIndex < FExhaustedUntil.Count) then
+      FExhaustedUntil[FActivePresetIndex] := YutaniNowMillis + UInt64(FAILOVER_COOLDOWN_SEC) * 1000;
+    NewIndex := SwitchToNextUsablePresetLocked;
+    if NewIndex < 0 then
+      Exit;
+    ApplyPresetLocked(NewIndex);
+    Result := NewIndex;
+    PresetName := FPresets[NewIndex].Name;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+  { Persist the switch RIGHT HERE (outside the lock - SavePresets takes it
+    itself): the ini's ActivePresetIndex AND the legacy [AI] endpoint
+    mirror follow the new preset, so a panel that opens LATER (or an app
+    restart) loads the switched endpoint instead of rolling the failover
+    back to the exhausted provider. Safe on the worker thread: plain
+    TMemIniFile file I/O under the client lock. }
+  if FIniPath <> '' then
+    SavePresets('');
+  { UI notice AFTER releasing the lock (queued to the main thread): the
+    panel reads the new index / name and rebuilds its combo selection. }
+  if NewIndex >= 0 then
+    TThread.Queue(nil,
+      procedure
+      begin
+        if Assigned(FOnPresetChanged) then
+          FOnPresetChanged(Self, NewIndex, PresetName);
+      end);
+end;
+
+function TYutaniAIClient.GetPreset(AIndex: Integer): TYutaniAiPreset;
+begin
+  { Copy out one preset; Name '' flags an invalid index to the caller. }
+  TMonitor.Enter(FLock);
+  try
+    if (AIndex < 0) or (AIndex >= FPresets.Count) then
+    begin
+      Result.Name := '';
+      Result.BaseURL := '';
+      Result.ApiKey := '';
+      Result.Model := '';
+      Result.Enabled := False;
+    end
+    else
+      Result := FPresets[AIndex];
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+function TYutaniAIClient.PresetCount: Integer;
+begin
+  TMonitor.Enter(FLock);
+  try
+    Result := FPresets.Count;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+procedure TYutaniAIClient.ClearPresetExhaustion(AIndex: Integer);
+var
+  I: Integer;
+begin
+  { Manual override: one preset (AIndex >= 0) or the whole ring (-1) loses
+    its cooldown mark - used after the user picked a preset by hand or
+    fixed a key, so the provider is immediately failover-eligible again. }
+  TMonitor.Enter(FLock);
+  try
+    if AIndex >= 0 then
+    begin
+      if AIndex < FExhaustedUntil.Count then
+        FExhaustedUntil[AIndex] := 0;
+    end
+    else
+      for I := 0 to FExhaustedUntil.Count - 1 do
+        FExhaustedUntil[I] := 0;
+  finally
+    TMonitor.Exit(FLock);
   end;
 end;
 { Thread-safe event firing ---------------------------------------------------- }

@@ -20,7 +20,7 @@ unit uAppTray;
 interface
 
 uses
-  System.SysUtils, System.Classes, Winapi.Windows, Winapi.Messages,
+  System.SysUtils, Winapi.Windows, Winapi.Messages,
   Winapi.ShellAPI, FMX.Forms;
 
 type
@@ -44,7 +44,7 @@ var
 implementation
 
 uses
-  uControls, Yutani.Chaos.Skia.GPU;
+  uControls, Yutani.Chaos.Skia.GPU, uSidebar;
 
 const
   TRAYWND_CLASS = 'YutaniChaosTrayWnd';
@@ -54,6 +54,10 @@ const
   IDM_MODE_BLUEPRINT = 1004;
   IDM_MODE_SOLID = 1005;
   IDM_CONTROLS = 1010;
+  {   - Director Sidebar: toggles the dockable darkmode direction
+    panel (uSidebar). 1020 keeps clear of the 10xx block and the 2000+
+    monitor range. }
+  IDM_SIDEBAR = 1020;
   IDM_EXIT = 1011;
   IDM_SPAWN = 1012;
   IDM_DESPAWN = 1013;
@@ -192,6 +196,7 @@ begin
   AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsSolid)), IDM_MODE_SOLID, PChar('Solid'));
   AppendMenuW(hXMenu, MF_POPUP or MF_STRING, hSub, PChar('Mode'));
   AppendMenuW(hXMenu, MF_STRING, IDM_CONTROLS, PChar('Show controls'));
+  AppendMenuW(hXMenu, MF_STRING or MenuCheck(Assigned(GDirectorSideBar) and GDirectorSideBar.Visible), IDM_SIDEBAR, PChar('Director Sidebar'));
   AppendMenuW(hXMenu, MF_SEPARATOR, 0, nil);
   AppendMenuW(hXMenu, MF_STRING, IDM_SPAWN, PChar('Spawn'));
   AppendMenuW(hXMenu, MF_STRING, IDM_DESPAWN, PChar('Despawn'));
@@ -272,6 +277,10 @@ begin
           Form2 := TForm2.Create(Application);
         Form2.Show;
       end;
+    {   - Director Sidebar: show / hide the direction panel through the
+      unit entry point (creates it on first use and persists SidebarOpen). }
+    IDM_SIDEBAR:
+      ToggleDirectorSideBar;
     IDM_SPAWN:
       if Assigned(GChaos) then
         GChaos.Spawn;

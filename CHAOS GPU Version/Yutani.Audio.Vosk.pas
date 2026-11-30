@@ -446,6 +446,11 @@ begin
     Exit;
   // Never hand an odd number of bytes to Vosk (incomplete sample frame).
   ByteCount := ByteCount and not 1;
+  var SysInfo: TSystemInfo;
+  GetSystemInfo(SysInfo);
+  if SysInfo.dwNumberOfProcessors >= 4 then
+    SetThreadAffinityMask(GetCurrentThread, ((NativeUInt(1) shl SysInfo.dwNumberOfProcessors) - 1) and not NativeUInt($03));
+
   EnterCriticalSection(FLock);
   try
     if (FRecognizer = nil) or (not Assigned(_vosk_recognizer_accept_waveform)) then

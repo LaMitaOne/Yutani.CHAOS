@@ -710,7 +710,13 @@ end;
 procedure TYutaniTtsWorkerThread.Execute;
 var
   Text: string;
+  SysInfo: TSystemInfo;
 begin
+  GetSystemInfo(SysInfo);
+  if SysInfo.dwNumberOfProcessors >= 4 then
+    SetThreadAffinityMask(GetCurrentThread, ((NativeUInt(1) shl SysInfo.dwNumberOfProcessors) - 1) and not NativeUInt($03));
+  Priority := tpLower;
+
   while not FOwner.FShutdown do
   begin
     WaitForSingleObject(FOwner.FWakeup, 100);
@@ -1031,7 +1037,7 @@ begin
   FQueue := TStringList.Create;
 
   InitializeCriticalSection(FPlayLock);
-  SetLength(FSamples, 0);
+  SetLength(FSamples, 262144);
   FTotalAppended := 0;
   FTotalRead := 0;
 

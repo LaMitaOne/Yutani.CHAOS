@@ -1,0 +1,2438 @@
+unit uSidebar;
+
+{ Director Sidebar: a slim, freely scalable, dockable #34352D
+  darkmode direction panel for the C.H.A.O.S. avatar.
+
+  Window shell:
+  - Borderless (BorderStyle None), transparent, StayOnTop top-level form whose
+    whole surface is ONE full-client TRectangle (FBackRect, XRadius/YRadius 14,
+    fill $FF34352D, 1px $FF4A4C41 edge) - real rounded corners, no system
+    frame, no title bar.
+  - 8-direction window resizing AND drag-to-move run directly through
+    FBackRect.OnMouseMove / OnMouseDown (NO extra resize grips): the outer
+    6 px band picks the cursor + WM_SYSCOMMAND sizing code ($F001..$F008,
+    minimum 260 x 170 px), the inner area starts the native move loop
+    ($F012). The modal SendMessage returns when the loop ends, so docking is
+    evaluated right after the mouse is released.
+  - TChaosSidebarMode (smFloating / smLeft / smRight / smTop / smBottom):
+    dropping the window within ~24 px of a monitor edge docks it there
+    (animated, auto-hide capable), dropping it anywhere else leaves it as a
+    free-floating scalable dark dock.
+
+  Darkmode: EVERY control is an own dark TRectangle / TCircle + TLabel pair
+  ($FF262721 surfaces, $FF3F4137 hover, #00C8B4 teal accent, #ECEEE8 text);
+  TEdit / TMemo get their style 'background' resource recolored to $FF262721
+  at runtime, and the Mode / Emotion / AI Preset / Screen / Dock selectors
+  are own dark popup panels - no grey stock FMX control anywhere.
+
+  Sidebar state persists in ai.ini ([Sidebar] SidebarMonitor / SidebarMode /
+  SidebarLeft / SidebarTop / SidebarWidth / SidebarHeight / SidebarPinned /
+  SidebarOpen). uAppTray gets a "Director Sidebar" tray entry, uControls a
+  matching button and Unit1 wires startup / shutdown; this unit intentionally
+  does NOT use uControls (uControls uses uSidebar for its button - the
+  reverse reference would be a uses cycle), it locates the avatar through the
+  same form-walk FindChaos performs and opens the settings panel through the
+  OnDirectorSideBarSettings hook Unit1 installs. }
+
+interface
+
+uses
+  System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
+  System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
+  FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
+  FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo, FMX.Layouts,
+  Yutani.Chaos.Skia.GPU, Yutani.AI.Client;
+
+type
+  { Where the sidebar sits: free-floating or docked to one of the four edges
+    of its monitor (docked modes carry the auto-hide behaviour). }
+  TChaosSidebarMode = (smFloating, smLeft, smRight, smTop, smBottom);
+
+  { One row of the dark popup selector (Caption shown, Tag passed back). }
+  TSideBarPopupItem = record
+    Caption: string;
+    Tag: Integer;
+  end;
+
+  TDirectorSideBarForm = class(TForm)
+  private
+    { The live avatar, located through the same form walk uControls.FindChaos
+      performs (uSidebar must NOT use uControls - uControls uses uSidebar for
+      its Director Sidebar button, the reverse reference would be a cycle). }
+    FChaos: TSkChaos;
+    FChaosChecked: Boolean;
+    { Shell ---------------------------------------------------------------- }
+    FBackRect: TRectangle;
+    FMode: TChaosSidebarMode;
+    FPinned: Boolean;
+    FMonitorIndex: Integer;
+    { Saved geometry - the resize result is BOTH the float size and the dock
+      size, exactly as specified. }
+    FSaveLeft, FSaveTop, FSaveWidth, FSaveHeight: Single;
+    { Top bar: Dock/Float selector, Screen selector, smart Spawn/Despawn on
+      the left; THREE round mini buttons on the right - Settings (blue),
+      Pin (teal/grey), Close (red). }
+    FDockBtn: TRectangle;
+    FScreenBtn: TRectangle;
+    FSpawnBtn: TRectangle;
+    FSettingsBtn: TCircle;
+    FSettingsDot: TCircle;
+    FPinBtn: TCircle;
+    FPinDot: TCircle;
+    FCloseBtn: TCircle;
+    FCloseDot: TCircle;
+    { AI & chat area. }
+    FPresetBtn: TRectangle;
+    FChatMemo: TMemo;
+    FInputEdit: TEdit;
+    FModeBtn: TRectangle;
+    FSendBtn: TRectangle;
+    FStopBtn: TRectangle;
+    FStatusLbl: TLabel;
+    { compact toggle BAR (row 3, next to Mode): AI / STT / TTS as
+      small dark BUTTONS whose SetBtnActive state carries the on/off look
+      (teal outline + brighter surface when on). AI = LLM master switch
+      (Ch.AiEnabled), STT = Ch.VoiceSttEnabled, TTS = Ch.VoiceTtsEnabled.
+      The row is EXTENSIBLE - one more MakeBtn + one ButtonClick case arm
+      + one Relayout position adds Auto-Dim / Phantom / Tracking later. }
+    FAiBtn: TRectangle;
+    FSttBtn: TRectangle;
+    FTtsBtn: TRectangle;
+    { Mimic / direction area. }
+    FEmotionBtn: TRectangle;
+    FNodBtn: TRectangle;
+    FShakeBtn: TRectangle;
+    FTiltBtn: TRectangle;
+    FGlitchBtn: TRectangle;
+    FLookUserBtn: TRectangle;
+    FLookScreenBtn: TRectangle;
+    { quick avatar positioning: one compact button (popup with
+      Bottom-Left / Bottom-Center / Bottom-Right / Screen Center /
+      Top-Left / Top-Right) that snaps the C.H.A.O.S. host window - and
+      with it the avatar - to the named spot of its monitor. }
+    FPosBtn: TRectangle;
+    { Own dark popup selector shared by Dock / Screen / Mode / Emotion /
+      AI Preset. FPopupKind routes the row click, FPopupActiveTag marks the
+      currently selected row with the teal accent. }
+    FPopup: TRectangle;
+    FPopupRows: TList<TRectangle>;
+    FPopupItems: TList<TSideBarPopupItem>;
+    FPopupKind: Integer;
+    FPopupActiveTag: Integer;
+    { Chat send mode: 0 = Direct Speak, 1 = Ask AI (Voice), 2 = Ask AI
+      (Silent). }
+    FAskMode: Integer;
+    { Dark backdrops behind the styled memo / edit (their stock style
+      paints light) - repositioned in Relayout together with the controls
+      they frame. }
+    FMemoBg: TRectangle;
+    FEditBg: TRectangle;
+    { Silent ask bookkeeping: TTS is switched off for the request and
+      restored when the answer text arrives (or after 30 s). }
+    FSilentAsk: Boolean;
+    {   reentrancy guards. FInitializing suppresses SideBarResize /
+      Relayout work while CreateSideBar / InitShell still set up geometry
+      (the FMX resize chain fires inside ClientWidth / Left / Top
+      assignments); FInRelayout blocks recursive Relayout entries (e.g. a
+      style ApplyStyleLookup triggering a resize pass). Together they kill
+      the TListHelper.InternalDoDelete8 stack overflow: that one came from
+      the z-order manipulation 'ABg.Index := AControl.Index' inside
+      FitBackdrop, which is now set ONCE at creation (DarkenStyledControl)
+      and never touched again during Relayout. }
+    FInitializing: Boolean;
+    FInRelayout: Boolean;
+    FSilentSince: Cardinal;
+    FSilentPrevTts: Boolean;
+    { Polling (400 ms): spawn button caption, voice status label + chat
+      mirror, silent-ask restore, monitor self-healing, auto-hide checks and
+      the dark-style retry for the memo / edit. }
+    FPollTimer: TTimer;
+    FLastStatus: string;
+    FLastAIStatus: string;
+    FStylesDarkened: Boolean;
+    { Slide animation (EaseInOutCubic, ~280 ms) for dock / undock and the
+      auto-hide in/out travel. }
+    FAnimTimer: TTimer;
+    FAnimFrom: TPointF;
+    FAnimTo: TPointF;
+    FAnimStart: Cardinal;
+    FAnimActive: Boolean;
+    FAnimDone: TProc;
+    { Single-shot buffer so the "done" callback can nil FAnimDone BEFORE
+      invoking it (the callback may start the next slide immediately). }
+    FAnimCallback: TProc;
+    { Glitch button: spikes JitterAmount for ~350 ms, then restores. }
+    FGlitchTimer: TTimer;
+    FGlitchSavedJitter: Single;
+    { Auto-hide state (docked + FPinned = False only). }
+    FAutoHidden: Boolean;
+    FSuppressClick: Boolean;
+    FVerticalLayout: Boolean;
+    { Shell helpers. }
+    function SideBarHwnd: HWND;
+    function EdgeAt(AX, AY: Single): Integer;
+    procedure BackRectMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+    procedure BackRectMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+    procedure EvaluateDockAfterMove;
+    { Monitor / self-healing. }
+    function MonitorRect(AIndex: Integer): TRectF;
+    function PrimaryMonitorIndex: Integer;
+    function MonitorUnderWindow: Integer;
+    procedure ValidateMonitorSetup;
+    procedure MoveToMonitor(AIndex: Integer);
+    { Dock geometry + animation + auto-hide. }
+    function DockTargetPos: TPointF;
+    function AutoHidePos: TPointF;
+    procedure SetMode(AMode: TChaosSidebarMode; AAnimate: Boolean);
+    procedure AnimateTo(const ATarget: TPointF; ADone: TProc);
+    procedure AnimTick(Sender: TObject);
+    procedure UpdateAutoHide;
+    { Control factory + dark styling. }
+    function MakeBtn(const ACaption: string; ATag: Integer; AOnClick: TNotifyEvent): TRectangle;
+    procedure MakeBtnLabel(ARect: TRectangle; const ACaption: string);
+    procedure BtnMouseEnter(Sender: TObject);
+    procedure BtnMouseLeave(Sender: TObject);
+    procedure CloseBtnMouseEnter(Sender: TObject);
+    procedure CloseBtnMouseLeave(Sender: TObject);
+    {   settings dot hover: blue -> light blue. }
+    procedure SettingsBtnMouseEnter(Sender: TObject);
+    procedure SettingsBtnMouseLeave(Sender: TObject);
+    procedure SetBtnCaption(ARect: TRectangle; const ACaption: string);
+    {   teal "on" state for the AI / STT / TTS toggle buttons. }
+    procedure SetBtnActive(ARect: TRectangle; AActive: Boolean);
+    function DarkenStyledControl(AControl: TControl): TRectangle;
+    { Keeps one dark backdrop flush around its control during Relayout. }
+    procedure FitBackdrop(ABg: TRectangle; AControl: TControl);
+    {   100% dark: forces the styled control through its style
+      chain (ApplyStyleLookup, TStyledControl-only) and then HIDES every
+      background-ish style object ('background', 'content' and any child
+      TShape / TRectangle) via Opacity 0 + Visible False - that works even
+      when the resource is a plain TControl and no TShape, and it lets our
+      own dark FMemoBg / FEditBg backdrops show through immediately. The
+      inner text ('text' / 'prompt') is recolored to CL_TEXT so the writing
+      stays readable before and after every resize. }
+    procedure DarkenOneStyledControl(AControl: TControl);
+    { Same treatment from the OnApplyStyleLookup event: FMX re-applies the
+      stock style after a resize / DPI change and would resurrect the white
+      surfaces - this hook re-hides them the moment that happens. }
+    procedure StyledControlApplyStyle(Sender: TObject);
+    procedure DarkenStyledControls;
+    { Layout. }
+    procedure Relayout;
+    procedure SideBarResize(Sender: TObject);
+    { Popup selector. }
+    procedure ShowPopup(AKind: Integer; const AItems: TArray<TSideBarPopupItem>; AActiveTag: Integer; AAnchor: TControl);
+    procedure ClosePopup;
+    procedure PopupRowClick(Sender: TObject);
+    { Shared click routing (Tag identifies the button). }
+    procedure ButtonClick(Sender: TObject);
+    procedure InputKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+    { Feature handlers. }
+    procedure DoSend;
+    procedure DoStop;
+    procedure ToggleMic;
+    procedure ToggleVoice;
+    { Syncs the AI / STT / TTS toggle buttons from the live avatar
+      (poll / show): on = teal outline + bright surface. }
+    procedure UpdateToggleBoxes;
+    procedure TriggerGlitch;
+    procedure GlitchTimerTick(Sender: TObject);
+    {   snaps the avatar control to one of the six standard spots
+      of its host window (which spans the whole monitor): bottom-left /
+      bottom-center / bottom-right / screen center / top-left / top-right.
+      Tag 0..5, matching PosItems. }
+    procedure MoveAvatarTo(ASpot: Integer);
+    procedure RefreshPresetCaption;
+    procedure RefreshSpawnCaption;
+    { Chat history mirror: appends one line (AI or user), trims to 60. }
+    procedure AppendChat(const ALine: string; AIsAI: Boolean);
+    { True when the current window aspect is portrait (narrow). }
+    procedure PollTick(Sender: TObject);
+    { Avatar locator with re-scan (the avatar is created by Unit1 before the
+      first ShowDirectorSideBar, but a nil result is retried every poll). }
+    function Chaos: TSkChaos;
+    { Builds every control (called once from the class factory). }
+    procedure BuildControls;
+    { Startup pass: persisted state, monitor validation, first placement. }
+    procedure InitShell;
+    { Reads the persisted [Sidebar] block from ai.ini (monitor, mode, float
+      position, size, pin state) into the fields. }
+    procedure LoadState;
+    procedure DoFormShow(Sender: TObject);
+    procedure DoDestroy(Sender: TObject);
+    { Persists the sidebar geometry + mode. AClosed = True stores the open
+      flag as 0 (the close button / toggle path). }
+    procedure SaveState(AClosed: Boolean = False);
+  public
+    { Class factory: creates the form WITHOUT the FMX designer constructor
+      chain (CreateNew keeps .fmx streaming away), then runs the shell setup.
+      Called by ShowDirectorSideBar. }
+    constructor CreateSideBar(AOwner: TComponent);
+    destructor Destroy; override;
+  end;
+
+var
+  GDirectorSideBar: TDirectorSideBarForm = nil;
+  { Wired by Unit1: the sidebar's Settings button opens the main control
+    panel (Form2). uSidebar must not reference uControls directly (uControls
+    already uses uSidebar for its Director Sidebar button - the reverse
+    reference would be a uses cycle), so the host installs this hook. }
+  OnDirectorSideBarSettings: TNotifyEvent = nil;
+
+{ Creates (first call) and shows the Director Sidebar; persists Open = 1. }
+procedure ShowDirectorSideBar;
+{ Tray / panel entry point: shows a hidden sidebar, hides a visible one. }
+procedure ToggleDirectorSideBar;
+{ True when ai.ini remembers the sidebar as open - Unit1 restores it on
+  startup with this check. }
+function DirectorSideBarOpenStored: Boolean;
+{ Shutdown path for Unit1.FormDestroy: flush state and free the form. }
+procedure ShutDownDirectorSideBar;
+
+implementation
+
+const
+  { ---- palette -----------------------------------------------------------
+    Background #34352D, 1px edge #4A4C41, button surface #262721, hover
+    #3F4137, teal accent #00C8B4, text #ECEEE8, pin-off grey #7E8276, close
+    red #E04F5F (hover #FF5E6E). TAlphaColor layout is $AABBGGRR. }
+  CL_BACK = $FF34352D;
+  CL_EDGE = $FF4A4C41;
+  CL_BTN = $FF262721;
+  CL_BTN_HOT = $FF3F4137;
+  CL_TEAL = $FF00C8B4;
+  CL_TEXT = $FFECEEE8;
+  CL_PIN_GREY = $FF7E8276;
+  CL_CLOSE_RED = $FFE04F5F;
+  CL_CLOSE_RED_HOT = $FF5E6E;
+  {   settings mini button (round, top right): blue #3897F0, hover
+    #58ACFF (TAlphaColor layout is $AABBGGRR). }
+  CL_SETTINGS_BLUE = $FFF09738;
+  CL_SETTINGS_BLUE_HOT = $FFFFAC58;
+
+  { Geometry: 6 px resize band, 24 px edge-dock snap distance, 4 px visible
+    strip while auto-hidden, minimum window 260 x 170, slide duration. }
+  EDGE_BAND = 6;
+  DOCK_SNAP = 24;
+  AUTOHIDE_STRIP = 4;
+  MIN_W = 260;
+  MIN_H = 170;
+  ANIM_MS = 280;
+  DEF_W = 320;
+  {   portrait budget (all controls stacked): top bar 44 + status
+    row 30 + toggle row 32 + preset 32 + memo + fixed tail 238 = H, so the
+    Avatar Pos row always ends flush at H - 10. DEF_H 640 gives the memo a
+    comfortable 264 px; below H ~ 436 the memo clamps to its 60 px minimum
+    and the stack overflows rather than leaving a gap. Landscape docks the
+    whole mimic block right - see Relayout. }
+  DEF_H = 640;
+
+  { WM_SYSCOMMAND sizing codes (the classic $F001..$F008 family) plus the
+    native move loop. }
+  SC_EDGE_LEFT = $F001;
+  SC_EDGE_RIGHT = $F002;
+  SC_EDGE_TOP = $F003;
+  SC_EDGE_TOPLEFT = $F004;
+  SC_EDGE_TOPRIGHT = $F005;
+  SC_EDGE_BOTTOM = $F006;
+  SC_EDGE_BOTTOMLEFT = $F007;
+  SC_EDGE_BOTTOMRIGHT = $F008;
+  SC_DRAG_MOVE = $F012;
+
+  { Edge codes returned by EdgeAt (0 = interior). }
+  EK_NONE = 0;
+  EK_LEFT = 1;
+  EK_RIGHT = 2;
+  EK_TOP = 3;
+  EK_BOTTOM = 4;
+  EK_TOPLEFT = 5;
+  EK_TOPRIGHT = 6;
+  EK_BOTTOMLEFT = 7;
+  EK_BOTTOMRIGHT = 8;
+
+  { Button tags for the shared ButtonClick router. }
+  TAG_DOCK = 1;
+  TAG_SCREEN = 2;
+  TAG_SPAWN = 3;
+  TAG_SETTINGS = 4;
+  TAG_PRESET = 7;
+  TAG_MODE = 8;
+  TAG_SEND = 9;
+  TAG_STOP = 10;
+  {   toggle bar click routing (the old checkbox tags 20-22 and
+    the Mic / Voice tags 11 / 12 retired with their controls). }
+  TAG_AI = 20;
+  TAG_STT = 21;
+  TAG_TTS = 22;
+  {   quick avatar positioning popup. }
+  TAG_POS = 23;
+  TAG_EMOTION = 13;
+  TAG_NOD = 14;
+  TAG_SHAKE = 15;
+  TAG_TILT = 16;
+  TAG_GLITCH = 17;
+  TAG_LOOKUSER = 18;
+  TAG_LOOKSCREEN = 19;
+
+  { Popup kinds. }
+  PK_DOCK = 0;
+  PK_SCREEN = 1;
+  PK_MODE = 2;
+  PK_EMOTION = 3;
+  PK_PRESET = 4;
+  {   avatar quick positioning rows. }
+  PK_POS = 5;
+
+  { ai.ini section + key names (persistent sidebar configuration). }
+  SB_SECTION = 'Sidebar';
+  KB_MONITOR = 'SidebarMonitor';
+  KB_MODE = 'SidebarMode';
+  KB_LEFT = 'SidebarLeft';
+  KB_TOP = 'SidebarTop';
+  KB_WIDTH = 'SidebarWidth';
+  KB_HEIGHT = 'SidebarHeight';
+  KB_PINNED = 'SidebarPinned';
+  KB_OPEN = 'SidebarOpen';
+
+{ ---------------------------------------------------------------------------- }
+{ Helpers                                                                       }
+{ ---------------------------------------------------------------------------- }
+
+function EaseInOutCubic(AT: Single): Single;
+begin
+  { Standard ease-in-out cubic: slow start, fast middle, soft landing - the
+    curve the ~280 ms dock slide uses. }
+  if AT < 0.5 then
+    Result := 4 * AT * AT * AT
+  else
+    Result := 1 - Power(-2 * AT + 2, 3) / 2;
+end;
+
+{ Popup item helper: builds one TSideBarPopupItem inline (open array
+  constructor argument). }
+function Item(const ACaption: string; ATag: Integer): TSideBarPopupItem;
+begin
+  Result.Caption := ACaption;
+  Result.Tag := ATag;
+end;
+
+{ Static popup lists (Delphi has no array-of-record literals, so each
+  selector has one builder function returning a TArray<TSideBarPopupItem>). }
+function DockItems: TArray<TSideBarPopupItem>;
+begin
+  SetLength(Result, 5);
+  Result[0] := Item('Float', 0);
+  Result[1] := Item('Dock: Left', 1);
+  Result[2] := Item('Dock: Right', 2);
+  Result[3] := Item('Dock: Top', 3);
+  Result[4] := Item('Dock: Bottom', 4);
+end;
+
+function ModeItems: TArray<TSideBarPopupItem>;
+begin
+  SetLength(Result, 3);
+  Result[0] := Item('Direct Speak', 0);
+  Result[1] := Item('Ask AI (Voice)', 1);
+  Result[2] := Item('Ask AI (Silent)', 2);
+end;
+
+function EmotionItems: TArray<TSideBarPopupItem>;
+begin
+  SetLength(Result, 4);
+  Result[0] := Item('Neutral', 0);
+  Result[1] := Item('Thinking', 1);
+  Result[2] := Item('Happy', 2);
+  Result[3] := Item('Alert', 3);
+end;
+
+{   quick avatar positioning: the six standard spots. Tags match
+  the case arms in MoveAvatarTo. }
+function PosItems: TArray<TSideBarPopupItem>;
+begin
+  SetLength(Result, 6);
+  Result[0] := Item('Bottom-Left', 0);
+  Result[1] := Item('Bottom-Center', 1);
+  Result[2] := Item('Bottom-Right', 2);
+  Result[3] := Item('Screen Center', 3);
+  Result[4] := Item('Top-Left', 4);
+  Result[5] := Item('Top-Right', 5);
+end;
+
+{ Monitor enumeration WITHOUT a GChaos dependency: the avatar's own
+  DisplayInfo needs a live TSkChaos, but the sidebar must also work before
+  one exists. This reads the FMX Screen display list (TRectF bounds) into
+  the same TChaosDisplayInfo shape (TRect bounds) the tray menu shows -
+  System.Types' Rect() round-converts each edge. }
+function ChaosDisplayInfoAt(AIndex: Integer): TChaosDisplayInfo;
+begin
+  Result.Bounds := TRect.Empty;
+  Result.Primary := False;
+  if (AIndex >= 0) and (AIndex < Screen.DisplayCount) then
+  begin
+    Result.Bounds := Screen.Displays[AIndex].BoundsRect.Round;
+    Result.Primary := Screen.Displays[AIndex].Primary;
+  end
+  else if Screen.DisplayCount > 0 then
+  begin
+    Result.Bounds := Screen.Displays[0].BoundsRect.Round;
+    Result.Primary := Screen.Displays[0].Primary;
+  end;
+end;
+
+function SideBarIniPath: string;
+begin
+  { The SAME ai.ini the AI client and the settings panel use (beside the
+    EXE), so the sidebar state travels with the application config. }
+  Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'ai.ini';
+end;
+
+function DirectorSideBarOpenStored: Boolean;
+var
+  Ini: TMemIniFile;
+begin
+  Ini := TMemIniFile.Create(SideBarIniPath);
+  try
+    Result := Ini.ReadBool(SB_SECTION, KB_OPEN, False);
+  finally
+    Ini.Free;
+  end;
+end;
+
+{ ---------------------------------------------------------------------------- }
+{ TDirectorSideBarForm - shell                                                  }
+{ ---------------------------------------------------------------------------- }
+
+{ Caption helpers - declared BEFORE the class methods because SetMode (the
+  dock button) already calls ModeCaption; unit routines must precede their
+  first use or carry a forward declaration. }
+function ModeCaption(AMode: TChaosSidebarMode): string;
+begin
+  case AMode of
+    smLeft: Result := 'Dock: Left';
+    smRight: Result := 'Dock: Right';
+    smTop: Result := 'Dock: Top';
+    smBottom: Result := 'Dock: Bottom';
+  else
+    Result := 'Float';
+  end;
+end;
+
+function EmotionCaption(AEmotion: Integer): string;
+begin
+  case AEmotion of
+    1: Result := 'Thinking';
+    2: Result := 'Happy';
+    3: Result := 'Alert';
+  else
+    Result := 'Neutral';
+  end;
+end;
+
+function AskModeCaption(AMode: Integer): string;
+begin
+  case AMode of
+    0: Result := 'Mode: Direct Speak';
+    2: Result := 'Mode: Ask AI (Silent)';
+  else
+    Result := 'Mode: Ask AI (Voice)';
+  end;
+end;
+
+function TDirectorSideBarForm.SideBarHwnd: HWND;
+begin
+  Result := FmxHandleToHWND(Handle);
+end;
+
+function TDirectorSideBarForm.Chaos: TSkChaos;
+var
+  I: Integer;
+  C: TFMXObject;
+
+  { Depth-first walk for a TSkChaos anywhere below ARoot (children first,
+    then every owned component - the avatar sits on Form1 either way). }
+  function Walk(ARoot: TFMXObject): TSkChaos;
+  var
+    J: Integer;
+    Kid: TFMXObject;
+  begin
+    Result := nil;
+    if ARoot = nil then
+      Exit;
+    if ARoot is TSkChaos then
+      Exit(TSkChaos(ARoot));
+    for J := 0 to ARoot.ChildrenCount - 1 do
+    begin
+      Kid := ARoot.Children[J];
+      Result := Walk(Kid);
+      if Result <> nil then
+        Exit;
+    end;
+  end;
+
+begin
+  { GChaos (uControls) is not referenced here on purpose - see the unit
+    header. Screen-wide form walk instead, re-tried while nil because the
+    avatar may spawn after the sidebar was created. }
+  if (FChaos = nil) and (not FChaosChecked) then
+  begin
+    for I := 0 to Screen.FormCount - 1 do
+    begin
+      FChaos := Walk(Screen.Forms[I]);
+      if FChaos <> nil then
+        Break;
+    end;
+    FChaosChecked := FChaos <> nil;
+    { FChaosChecked stays False while nothing was found so the next poll
+      retries - the avatar can appear later; once found the walk never runs
+      again (the avatar lives for the whole session). }
+  end;
+  Result := FChaos;
+end;
+
+constructor TDirectorSideBarForm.CreateSideBar(AOwner: TComponent);
+begin
+  inherited CreateNew(AOwner);
+  { Frameless dark shell: no caption, no system border, layered window with
+    the rounded TRectangle as the only visible surface. }
+  Caption := 'Yutani Director Sidebar';
+  BorderStyle := TFmxFormBorderStyle.None;
+  Transparency := True;
+  FormStyle := TFormStyle.StayOnTop;
+  Position := TFormPosition.Designed;
+  Fill.Color := TAlphaColorRec.Null;
+  FMode := smFloating;
+  FPinned := True;
+  FMonitorIndex := 0;
+  FSaveWidth := DEF_W;
+  FSaveHeight := DEF_H;
+  FSaveLeft := 0;
+  FSaveTop := 0;
+  FAskMode := 1;
+  {   resize storm shield: everything until the end of InitShell is
+    setup, the resize chain it triggers must not re-run Relayout /
+    re-dock geometry on half-built state. }
+  FInitializing := True;
+  FPopupRows := TList<TRectangle>.Create;
+  FPopupItems := TList<TSideBarPopupItem>.Create;
+  OnResize := SideBarResize;
+  OnDestroy := DoDestroy;
+  OnShow := DoFormShow;
+  BuildControls;
+  InitShell;
+end;
+
+destructor TDirectorSideBarForm.Destroy;
+begin
+  FPopupRows.Free;
+  FPopupItems.Free;
+  inherited;
+end;
+
+procedure TDirectorSideBarForm.InitShell;
+begin
+  LoadState;
+  ValidateMonitorSetup;
+  ClientWidth := Round(FSaveWidth);
+  ClientHeight := Round(FSaveHeight);
+  { First placement: docked modes go straight to their dock slot (which
+    now restores the stored position ALONG the edge), floating to the
+    stored point (ValidateMonitorSetup already pulled both onto a live
+    monitor). Left/Top are Integer in FMX - Round() converts. }
+  if FMode = smFloating then
+  begin
+    Left := Round(FSaveLeft);
+    Top := Round(FSaveTop);
+  end
+  else
+  begin
+    Left := Round(DockTargetPos.X);
+    Top := Round(DockTargetPos.Y);
+  end;
+  FInitializing := False;
+  Relayout;
+end;
+
+function TDirectorSideBarForm.EdgeAt(AX, AY: Single): Integer;
+var
+  L, R, T, B: Boolean;
+begin
+  { Pure hit classification against the outer 6 px band of FBackRect (which
+    spans the whole client area, so client coordinates ARE rect-relative).
+    Corners win over edges so the diagonal cursors appear in the 6 x 6
+    corners; anything inner returns EK_NONE (drag / default cursor). }
+  L := AX < EDGE_BAND;
+  R := AX > Width - EDGE_BAND;
+  T := AY < EDGE_BAND;
+  B := AY > Height - EDGE_BAND;
+  if T and L then
+    Exit(EK_TOPLEFT);
+  if T and R then
+    Exit(EK_TOPRIGHT);
+  if B and L then
+    Exit(EK_BOTTOMLEFT);
+  if B and R then
+    Exit(EK_BOTTOMRIGHT);
+  if L then
+    Exit(EK_LEFT);
+  if R then
+    Exit(EK_RIGHT);
+  if T then
+    Exit(EK_TOP);
+  if B then
+    Exit(EK_BOTTOM);
+  Result := EK_NONE;
+end;
+
+procedure TDirectorSideBarForm.BackRectMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Single);
+begin
+  { Dynamic cursor from the edge band - crDefault in the interior. The
+    cursor constants are the FMX TCursor members crSizeNWSE / crSizeNESW /
+    crSizeWE / crSizeNS. }
+  case EdgeAt(X, Y) of
+    EK_LEFT, EK_RIGHT:
+      FBackRect.Cursor := crSizeWE;
+    EK_TOP, EK_BOTTOM:
+      FBackRect.Cursor := crSizeNS;
+    EK_TOPLEFT, EK_BOTTOMRIGHT:
+      FBackRect.Cursor := crSizeNWSE;
+    EK_TOPRIGHT, EK_BOTTOMLEFT:
+      FBackRect.Cursor := crSizeNESW;
+  else
+    FBackRect.Cursor := crDefault;
+  end;
+end;
+
+procedure TDirectorSideBarForm.BackRectMouseDown(Sender: TObject; Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+var
+  Edge, SysCmd: Integer;
+begin
+  if Button <> TMouseButton.mbLeft then
+    Exit;
+  { Left button: edge band starts the matching 8-direction resize loop,
+    the interior starts the native move loop. Both run INSIDE SendMessage,
+    so the call returns exactly when the user releases the button - the
+    docking evaluation happens right after, with the final geometry. }
+  Edge := EdgeAt(X, Y);
+  case Edge of
+    EK_LEFT: SysCmd := SC_EDGE_LEFT;
+    EK_RIGHT: SysCmd := SC_EDGE_RIGHT;
+    EK_TOP: SysCmd := SC_EDGE_TOP;
+    EK_BOTTOM: SysCmd := SC_EDGE_BOTTOM;
+    EK_TOPLEFT: SysCmd := SC_EDGE_TOPLEFT;
+    EK_TOPRIGHT: SysCmd := SC_EDGE_TOPRIGHT;
+    EK_BOTTOMLEFT: SysCmd := SC_EDGE_BOTTOMLEFT;
+    EK_BOTTOMRIGHT: SysCmd := SC_EDGE_BOTTOMRIGHT;
+  else
+    SysCmd := SC_DRAG_MOVE;
+  end;
+  ReleaseCapture;
+  SendMessage(SideBarHwnd, WM_SYSCOMMAND, SysCmd, 0);
+  { Loop ended (button released). Whatever happened: normalize the size to
+    the 260 x 170 minimum FIRST, then re-evaluate mode / monitor / bounds. }
+  if Width < MIN_W then
+    Width := MIN_W;
+  if Height < MIN_H then
+    Height := MIN_H;
+  FSaveWidth := Width;
+  FSaveHeight := Height;
+  EvaluateDockAfterMove;
+end;
+
+procedure TDirectorSideBarForm.EvaluateDockAfterMove;
+var
+  Mon: TRectF;
+  NewMode: TChaosSidebarMode;
+  MonIdx: Integer;
+begin
+  { Which monitor does the window centre sit on NOW? The dock decision is
+    made against that monitor's work area edges (24 px snap band). }
+  MonIdx := MonitorUnderWindow;
+  if MonIdx < 0 then
+    MonIdx := FMonitorIndex;
+  FMonitorIndex := MonIdx;
+  Mon := MonitorRect(MonIdx);
+  NewMode := smFloating;
+  if Left <= Mon.Left + DOCK_SNAP then
+    NewMode := smLeft
+  else if Left + Width >= Mon.Right - DOCK_SNAP then
+    NewMode := smRight
+  else if Top <= Mon.Top + DOCK_SNAP then
+    NewMode := smTop
+  else if Top + Height >= Mon.Bottom - DOCK_SNAP then
+    NewMode := smBottom;
+  if NewMode <> FMode then
+    SetMode(NewMode, True)
+  else if FMode <> smFloating then
+  begin
+    { Same mode: re-fit into the (possibly resized) dock slot - which
+      keeps the position along the edge. }
+    Left := Round(DockTargetPos.X);
+    Top := Round(DockTargetPos.Y);
+  end
+  else
+  begin
+    { Floating: clamp into the monitor work area (all Single math, rounded
+      once at the end). }
+    FSaveLeft := Min(Max(Left, Mon.Left), Mon.Right - Width);
+    FSaveTop := Min(Max(Top, Mon.Top), Mon.Bottom - Height);
+    Left := Round(FSaveLeft);
+    Top := Round(FSaveTop);
+  end;
+  SaveState;
+end;
+
+function TDirectorSideBarForm.MonitorRect(AIndex: Integer): TRectF;
+begin
+  { Virtual desktop bounds of monitor AIndex (physical px), or an empty rect
+    for a dead index. Screen.DisplayCount / Displays refresh on every read,
+    so unplugged monitors disappear from the list immediately. }
+  Result := TRectF.Empty;
+  if (AIndex >= 0) and (AIndex < Screen.DisplayCount) then
+    Result := TRectF.Create(Screen.Displays[AIndex].BoundsRect);
+end;
+
+function TDirectorSideBarForm.PrimaryMonitorIndex: Integer;
+var
+  I: Integer;
+begin
+  { First match wins; the fallback 0 keeps a single-head setup stable even
+    when no Primary flag is set (paranoia - Windows always sets one). }
+  Result := 0;
+  for I := 0 to Screen.DisplayCount - 1 do
+    if Screen.Displays[I].Primary then
+      Exit(I);
+end;
+
+function TDirectorSideBarForm.MonitorUnderWindow: Integer;
+var
+  I: Integer;
+  R: TRectF;
+  CX, CY: Single;
+begin
+  { Index of the monitor containing the window CENTRE (ties resolve to the
+    first hit), -1 when the centre left the virtual desktop entirely. }
+  Result := -1;
+  CX := Left + Width / 2;
+  CY := Top + Height / 2;
+  for I := 0 to Screen.DisplayCount - 1 do
+  begin
+    R := Screen.Displays[I].BoundsRect;
+    if (CX >= R.Left) and (CX < R.Right) and (CY >= R.Top) and (CY < R.Bottom) then
+      Exit(I);
+  end;
+end;
+
+procedure TDirectorSideBarForm.ValidateMonitorSetup;
+var
+  Mon: TRectF;
+begin
+  { Self-healing pass (startup and every poll tick - the poll IS the
+    WM_DISPLAYCHANGE watchdog, checking Screen.Displays live): the stored
+    monitor must still exist, a floating position must still be inside it
+    (fully), and a docked window must still land on visible ground. Anything
+    dead falls back to the PRIMARY display with a sane default position -
+    the sidebar never ends up outside the visible desktop. }
+  if (FMonitorIndex < 0) or (FMonitorIndex >= Screen.DisplayCount) then
+  begin
+    FMonitorIndex := PrimaryMonitorIndex;
+    if FMode = smFloating then
+    begin
+      Mon := MonitorRect(FMonitorIndex);
+      FSaveLeft := Mon.Left + 80;
+      FSaveTop := Mon.Top + 80;
+    end;
+  end
+  else
+  begin
+    Mon := MonitorRect(FMonitorIndex);
+    if FMode = smFloating then
+    begin
+      if (FSaveLeft < Mon.Left - Width) or (FSaveLeft > Mon.Right - 40) or
+         (FSaveTop < Mon.Top - Height) or (FSaveTop > Mon.Bottom - 40) then
+      begin
+        FSaveLeft := Mon.Left + 80;
+        FSaveTop := Mon.Top + 80;
+      end;
+    end;
+  end;
+  FSaveWidth := Max(FSaveWidth, MIN_W);
+  FSaveHeight := Max(FSaveHeight, MIN_H);
+end;
+
+procedure TDirectorSideBarForm.MoveToMonitor(AIndex: Integer);
+var
+  Mon: TRectF;
+begin
+  { Screen popup pick: remember the target, clamp / re-place onto it. A
+    floating window keeps its size and lands at a proportional spot on the
+    new monitor; docked modes re-fit into the new monitor's edge slot. }
+  if (AIndex < 0) or (AIndex >= Screen.DisplayCount) then
+    Exit;
+  Mon := MonitorRect(FMonitorIndex);
+  FMonitorIndex := AIndex;
+  if FMode = smFloating then
+  begin
+    FSaveLeft := MonitorRect(AIndex).Left + 80;
+    FSaveTop := MonitorRect(AIndex).Top + 80;
+    Left := Round(FSaveLeft);
+    Top := Round(FSaveTop);
+  end
+  else
+  begin
+    Left := Round(DockTargetPos.X);
+    Top := Round(DockTargetPos.Y);
+  end;
+  SaveState;
+end;
+
+function TDirectorSideBarForm.DockTargetPos: TPointF;
+var
+  Mon: TRectF;
+begin
+  {   free edge docking WITHOUT the centering lock: a side-docked
+    window keeps the height it was dropped at (FSaveTop clamped into the
+    monitor), a top/bottom-docked window keeps its horizontal spot
+    (FSaveLeft clamped). Only the dock coordinate itself is forced flush
+    to the edge; the OTHER axis is exactly where the user left the window,
+    so it slides in and out at that height / position. The docked SIZE is
+    still the saved size (the resize result doubles as the dock
+    dimension). }
+  Mon := MonitorRect(FMonitorIndex);
+  case FMode of
+    smLeft:
+      Result := TPointF.Create(Mon.Left,
+        Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
+    smRight:
+      Result := TPointF.Create(Mon.Right - Width,
+        Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
+    smTop:
+      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width),
+        Mon.Top);
+    smBottom:
+      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width),
+        Mon.Bottom - Height);
+  else
+    Result := TPointF.Create(FSaveLeft, FSaveTop);
+  end;
+end;
+
+function TDirectorSideBarForm.AutoHidePos: TPointF;
+var
+  Mon: TRectF;
+begin
+  { Parked position: only a 4 px strip peeks out so the user can grab the
+    window and pull it back. Docked modes only - smFloating never hides. }
+  Mon := MonitorRect(FMonitorIndex);
+  case FMode of
+    smLeft:
+      Result := TPointF.Create(Mon.Left - Width + AUTOHIDE_STRIP, Top);
+    smRight:
+      Result := TPointF.Create(Mon.Right - AUTOHIDE_STRIP, Top);
+    smTop:
+      Result := TPointF.Create(Left, Mon.Top - Height + AUTOHIDE_STRIP);
+    smBottom:
+      Result := TPointF.Create(Left, Mon.Bottom - AUTOHIDE_STRIP);
+  else
+    Result := TPointF.Create(Left, Top);
+  end;
+end;
+
+procedure TDirectorSideBarForm.SetMode(AMode: TChaosSidebarMode; AAnimate: Boolean);
+var
+  Target: TPointF;
+begin
+  if AMode = FMode then
+    Exit;
+  FMode := AMode;
+  FAutoHidden := False;
+  SetBtnCaption(FDockBtn, ModeCaption(FMode));
+  if FMode = smFloating then
+  begin
+    { Undock: the window stays exactly where it was dropped - a free,
+      freely scalable dark dock in the middle of the screen. }
+    FSaveLeft := Left;
+    FSaveTop := Top;
+    if AAnimate then
+      AnimateTo(TPointF.Create(Left, Top), nil);
+  end
+  else
+  begin
+    {   remember WHERE along the edge the user dropped the window
+      BEFORE docking, so DockTargetPos keeps that spot: the current window
+      position clamped into the monitor is the best guess for "where along
+      the edge" in every case (drag-drop as well as the dock popup). }
+    FSaveLeft := Min(Max(Left, MonitorRect(FMonitorIndex).Left),
+      MonitorRect(FMonitorIndex).Right - Width);
+    FSaveTop := Min(Max(Top, MonitorRect(FMonitorIndex).Top),
+      MonitorRect(FMonitorIndex).Bottom - Height);
+    Target := DockTargetPos;
+    if AAnimate then
+      AnimateTo(Target, nil)
+    else
+    begin
+      Left := Round(Target.X);
+      Top := Round(Target.Y);
+    end;
+    if not FPinned then
+      UpdateAutoHide;
+  end;
+  SaveState;
+end;
+
+procedure TDirectorSideBarForm.AnimateTo(const ATarget: TPointF; ADone: TProc);
+begin
+  { 280 ms ease-in-out cubic slide. The timer runs at ~60 Hz; every tick
+    interpolates Left / Top from the captured start point. ADone fires once
+    when the target is reached (used to re-check auto-hide afterwards). }
+  FAnimFrom := TPointF.Create(Left, Top);
+  FAnimTo := ATarget;
+  FAnimStart := GetTickCount;
+  FAnimDone := ADone;
+  FAnimActive := True;
+  FAnimTimer.Enabled := True;
+end;
+
+procedure TDirectorSideBarForm.AnimTick(Sender: TObject);
+var
+  T: Single;
+begin
+  if not FAnimActive then
+  begin
+    FAnimTimer.Enabled := False;
+    Exit;
+  end;
+  T := Min((GetTickCount - FAnimStart) / ANIM_MS, 1.0);
+  Left := Round(FAnimFrom.X + (FAnimTo.X - FAnimFrom.X) * EaseInOutCubic(T));
+  Top := Round(FAnimFrom.Y + (FAnimTo.Y - FAnimFrom.Y) * EaseInOutCubic(T));
+  if T >= 1.0 then
+  begin
+    FAnimActive := False;
+    FAnimTimer.Enabled := False;
+    if Assigned(FAnimDone) then
+    begin
+      { Nil the field first: the callback may start the NEXT slide. }
+      FAnimCallback := FAnimDone;
+      FAnimDone := nil;
+      FAnimCallback;
+    end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.UpdateAutoHide;
+var
+  Cur: TPoint;
+  R: TRect;
+begin
+  { Auto-hide logic (docked + unpinned only): the window slides out to the
+    4 px strip when the cursor is far from it, and slides back in when the
+    cursor touches the strip / window. Runs from the 400 ms poll - cheap
+    enough and flicker-free thanks to the eased slide. }
+  if (FMode = smFloating) or FPinned or (not Visible) or FAnimActive then
+    Exit;
+  if not GetCursorPos(Cur) then
+    Exit;
+  R := Rect(Round(Left), Round(Top), Round(Left + Width), Round(Top + Height));
+  { Grab zone: the window itself plus 24 px around it (InflateRect takes
+    the DX and DY deltas separately). }
+  InflateRect(R, DOCK_SNAP, DOCK_SNAP);
+  if PtInRect(R, Cur) then
+  begin
+    if FAutoHidden then
+    begin
+      FAutoHidden := False;
+      AnimateTo(DockTargetPos, nil);
+    end;
+  end
+  else if (not FAutoHidden) then
+  begin
+    FAutoHidden := True;
+    AnimateTo(AutoHidePos, nil);
+  end;
+end;
+
+function TDirectorSideBarForm.MakeBtn(const ACaption: string; ATag: Integer; AOnClick: TNotifyEvent): TRectangle;
+begin
+  { Dark button factory: TRectangle surface ($FF262721, 1 px $FF4A4C41 edge,
+    8 px corners) + centered TLabel (#ECEEE8) - no stock FMX button. Tag
+    carries the button identity, OnClick routes through ButtonClick. }
+  Result := TRectangle.Create(Self);
+  Result.Parent := FBackRect;
+  Result.HitTest := True;
+  Result.Fill.Color := CL_BTN;
+  Result.Stroke.Kind := TBrushKind.Solid;
+  Result.Stroke.Color := CL_EDGE;
+  Result.Stroke.Thickness := 1;
+  Result.XRadius := 8;
+  Result.YRadius := 8;
+  Result.Tag := ATag;
+  Result.OnClick := AOnClick;
+  Result.OnMouseEnter := BtnMouseEnter;
+  Result.OnMouseLeave := BtnMouseLeave;
+  Result.Cursor := crHandPoint;
+  MakeBtnLabel(Result, ACaption);
+end;
+
+procedure TDirectorSideBarForm.MakeBtnLabel(ARect: TRectangle; const ACaption: string);
+var
+  L: TLabel;
+begin
+  L := TLabel.Create(ARect);
+  L.Parent := ARect;
+  L.Align := TAlignLayout.Client;
+  L.Text := ACaption;
+  L.HitTest := False;
+  { FMX TLabel: alignment + color go through TextSettings (StyledSettings
+    must be cleared first or the style overwrites them). }
+  L.StyledSettings := [];
+  L.TextSettings.HorzAlign := TTextAlign.Center;
+  L.TextSettings.VertAlign := TTextAlign.Center;
+  L.TextSettings.FontColor := CL_TEXT;
+end;
+
+procedure TDirectorSideBarForm.SetBtnCaption(ARect: TRectangle; const ACaption: string);
+var
+  I: Integer;
+begin
+  { Caption swap through the child label (index 0 - the label is the only
+    child the factory adds). }
+  if (ARect = nil) or (ARect.ChildrenCount = 0) then
+    Exit;
+  for I := 0 to ARect.ChildrenCount - 1 do
+    if ARect.Children[I] is TLabel then
+    begin
+      (ARect.Children[I] as TLabel).Text := ACaption;
+      Exit;
+    end;
+end;
+
+procedure TDirectorSideBarForm.SetBtnActive(ARect: TRectangle; AActive: Boolean);
+begin
+  {   teal accent for the "on" state of the AI / STT / TTS toggle
+    buttons: the surface brightens and the outline flips to teal, exactly
+    the affordance the old Mic / Voice buttons carried. }
+  if ARect = nil then
+    Exit;
+  if AActive then
+  begin
+    ARect.Fill.Color := CL_BTN_HOT;
+    ARect.Stroke.Color := CL_TEAL;
+  end
+  else
+  begin
+    ARect.Fill.Color := CL_BTN;
+    ARect.Stroke.Color := CL_EDGE;
+  end;
+end;
+
+procedure TDirectorSideBarForm.UpdateToggleBoxes;
+var
+  Ch: TSkChaos;
+begin
+  { Mirrors the live avatar into the three toggle buttons (nil avatar =
+    all off - they re-sync on the next poll once the avatar exists). }
+  Ch := Chaos;
+  SetBtnActive(FAiBtn, (Ch <> nil) and Ch.AiEnabled);
+  SetBtnActive(FSttBtn, (Ch <> nil) and Ch.VoiceSttEnabled);
+  SetBtnActive(FTtsBtn, (Ch <> nil) and Ch.VoiceTtsEnabled);
+end;
+
+procedure TDirectorSideBarForm.BtnMouseEnter(Sender: TObject);
+begin
+  if (Sender is TRectangle) and (TRectangle(Sender).Fill.Color = CL_BTN) then
+    TRectangle(Sender).Fill.Color := CL_BTN_HOT;
+end;
+
+procedure TDirectorSideBarForm.BtnMouseLeave(Sender: TObject);
+begin
+  if (Sender is TRectangle) and (TRectangle(Sender).Fill.Color = CL_BTN_HOT) then
+    TRectangle(Sender).Fill.Color := CL_BTN;
+end;
+
+procedure TDirectorSideBarForm.CloseBtnMouseEnter(Sender: TObject);
+begin
+  if FCloseDot <> nil then
+    FCloseDot.Fill.Color := CL_CLOSE_RED_HOT;
+end;
+
+procedure TDirectorSideBarForm.CloseBtnMouseLeave(Sender: TObject);
+begin
+  if FCloseDot <> nil then
+    FCloseDot.Fill.Color := CL_CLOSE_RED;
+end;
+
+procedure TDirectorSideBarForm.SettingsBtnMouseEnter(Sender: TObject);
+begin
+  if FSettingsDot <> nil then
+    FSettingsDot.Fill.Color := CL_SETTINGS_BLUE_HOT;
+end;
+
+procedure TDirectorSideBarForm.SettingsBtnMouseLeave(Sender: TObject);
+begin
+  if FSettingsDot <> nil then
+    FSettingsDot.Fill.Color := CL_SETTINGS_BLUE;
+end;
+
+function TDirectorSideBarForm.DarkenStyledControl(AControl: TControl): TRectangle;
+begin
+  { TMemo / TEdit keep the STOCK styled control look unless recolored. The
+    reliable trick on every FMX build: text colors go through TextSettings
+    directly, and a dark TRectangle sits BEHIND the control (inserted at
+    the control's own child index) so the visible frame reads dark even
+    when the style's own 'background' object stays light. }
+  Result := nil;
+  if AControl = nil then
+    Exit;
+  if AControl is TMemo then
+  begin
+    TMemo(AControl).StyledSettings := [];
+    TMemo(AControl).TextSettings.FontColor := CL_TEXT;
+  end
+  else if AControl is TEdit then
+  begin
+    TEdit(AControl).StyledSettings := [];
+    TEdit(AControl).TextSettings.FontColor := CL_TEXT;
+  end;
+  Result := TRectangle.Create(Self);
+  Result.Parent := AControl.Parent;
+  Result.Fill.Color := CL_BTN;
+  Result.Stroke.Kind := TBrushKind.Solid;
+  Result.Stroke.Color := CL_EDGE;
+  Result.Stroke.Thickness := 1;
+  Result.XRadius := 6;
+  Result.YRadius := 6;
+  Result.HitTest := False;
+  { Inserted at the control's own index: the backdrop lands directly BELOW
+    the framed control in the z-order (FMX has no send-to-back API). }
+  Result.Index := AControl.Index;
+end;
+
+procedure TDirectorSideBarForm.FitBackdrop(ABg: TRectangle; AControl: TControl);
+begin
+  { Keeps one backdrop flush around its control (called from Relayout).
+      NO z-order work here: 'ABg.Index := AControl.Index' ran inside
+    every Relayout -> SideBarResize pass, and FMX's Children list
+    re-indexing (TListHelper.InternalDoDelete8) re-triggered resize /
+    realign recursively until the stack died. The backdrop index is set
+    ONCE at creation (DarkenStyledControl) and stays valid - backdrops
+    never need to move in z, only in x / y / w / h. }
+  if (ABg = nil) or (AControl = nil) then
+    Exit;
+  ABg.Position.X := AControl.Position.X - 1;
+  ABg.Position.Y := AControl.Position.Y - 1;
+  ABg.Width := AControl.Width + 2;
+  ABg.Height := AControl.Height + 2;
+end;
+
+procedure TDirectorSideBarForm.DarkenOneStyledControl(AControl: TControl);
+
+  procedure HideTree(ARes: TFmxObject);
+  var
+    J: Integer;
+  begin
+    if ARes = nil then
+      Exit;
+    if ARes is TControl then
+    begin
+      TControl(ARes).Opacity := 0;
+      TControl(ARes).Visible := False;
+    end;
+    for J := 0 to ARes.ChildrenCount - 1 do
+      HideTree(ARes.Children[J]);
+  end;
+
+  procedure PaintText(ARes: TFmxObject; AColor: TAlphaColor);
+  var
+    J: Integer;
+    TextSett: ITextSettings;
+  begin
+    if ARes = nil then
+      Exit;
+    if ARes is TText then
+    begin
+      TText(ARes).Color := AColor;
+      TText(ARes).Opacity := 1;
+    end;
+    if Supports(ARes, ITextSettings, TextSett) then
+    begin
+      TextSett.StyledSettings := [];
+      TextSett.TextSettings.FontColor := AColor;
+    end;
+    for J := 0 to ARes.ChildrenCount - 1 do
+      PaintText(ARes.Children[J], AColor);
+  end;
+
+var
+  Obj: TFmxObject;
+  IsEdit: Boolean;
+  TextSett: ITextSettings;
+begin
+  if AControl = nil then
+    Exit;
+
+  if AControl is TStyledControl then
+    TStyledControl(AControl).ApplyStyleLookup;
+
+  IsEdit := AControl = FInputEdit;
+
+  { 1) Kill the white surfaces }
+  Obj := AControl.FindStyleResource('background');
+  if Obj <> nil then
+    HideTree(Obj);
+  if not IsEdit then
+  begin
+    Obj := AControl.FindStyleResource('content');
+    if Obj <> nil then
+      HideTree(Obj);
+  end;
+
+
+  { 2) Keep the TEXT alive but recolor it }
+  Obj := AControl.FindStyleResource('text');
+  if Obj <> nil then
+    PaintText(Obj, CL_TEXT);
+  Obj := AControl.FindStyleResource('prompt');
+  if (Obj <> nil) and IsEdit then
+    PaintText(Obj, CL_PIN_GREY);
+
+  { 3) Belt and braces: our own TextSettings }
+  if Supports(AControl, ITextSettings, TextSett) then
+  begin
+    TextSett.StyledSettings := [];
+    TextSett.TextSettings.FontColor := CL_TEXT;
+  end;
+
+end;
+
+
+procedure TDirectorSideBarForm.StyledControlApplyStyle(Sender: TObject);
+begin
+  { Fires every time FMX re-applies the stock style (first show, resize,
+    DPI change) - the white surfaces come back with it, so the pass runs
+    again immediately. }
+  if (Sender <> nil) and (Sender is TControl) then
+    DarkenOneStyledControl(TControl(Sender));
+end;
+
+procedure TDirectorSideBarForm.DarkenStyledControls;
+begin
+  { Second pass AFTER the form is shown (style objects exist then): both
+    styled controls get their style chain forced and EVERY background-ish
+    style object recolored to CL_BTN - the memo / edit inner surfaces are
+    then 100% dark on the Windows FMX style. The backdrops from
+    DarkenStyledControl frame them from behind. The retry flag only latches
+    once at least one 'background' resource was actually found (before the
+    first show they do not exist yet, so the poll simply tries again). }
+  if FStylesDarkened then
+    Exit;
+  if not Visible then
+    Exit;
+  if FChatMemo <> nil then
+    DarkenOneStyledControl(FChatMemo);
+  if FInputEdit <> nil then
+    DarkenOneStyledControl(FInputEdit);
+  if (FChatMemo <> nil) and (FChatMemo.FindStyleResource('background') <> nil) and
+     (FInputEdit <> nil) and (FInputEdit.FindStyleResource('background') <> nil) then
+    FStylesDarkened := True;
+end;
+
+procedure TDirectorSideBarForm.BuildControls;
+var
+  I: Integer;
+begin
+  { ---- shell ----------------------------------------------------------- }
+  FBackRect := TRectangle.Create(Self);
+  FBackRect.Parent := Self;
+  FBackRect.Align := TAlignLayout.Client;
+  FBackRect.Fill.Color := CL_BACK;
+  FBackRect.Stroke.Kind := TBrushKind.Solid;
+  FBackRect.Stroke.Color := CL_EDGE;
+  FBackRect.Stroke.Thickness := 1;
+  FBackRect.XRadius := 14;
+  FBackRect.YRadius := 14;
+  { 8-direction resize + drag run directly on the background rectangle. }
+  FBackRect.OnMouseMove := BackRectMouseMove;
+  FBackRect.OnMouseDown := BackRectMouseDown;
+  FBackRect.Cursor := crDefault;
+  FBackRect.HitTest := True;
+
+  { ---- top bar --------------------------------------------------------- }
+  { Left: Float / Screen / Spawn-Despawn. Right: THREE round 22 px mini
+    buttons - Settings (blue dot) -> Pin (teal/grey dot) -> Close (red dot).
+    The old wide rectangular Settings button is gone; TAG_SETTINGS still
+    routes through ButtonClick. }
+  FDockBtn := MakeBtn('Float', TAG_DOCK, ButtonClick);
+  FScreenBtn := MakeBtn('Screen', TAG_SCREEN, ButtonClick);
+  FSpawnBtn := MakeBtn('Spawn', TAG_SPAWN, ButtonClick);
+
+  { Round settings mini button (top right, LEFT of pin + close): dark 22 px
+    ring with a small blue #3897F0 dot (hover #58ACFF) - opens the main
+    control panel through the OnDirectorSideBarSettings hook. }
+  FSettingsBtn := TCircle.Create(Self);
+  FSettingsBtn.Parent := FBackRect;
+  FSettingsBtn.Width := 22;
+  FSettingsBtn.Height := 22;
+  FSettingsBtn.Fill.Color := CL_BTN;
+  FSettingsBtn.Stroke.Kind := TBrushKind.Solid;
+  FSettingsBtn.Stroke.Color := CL_EDGE;
+  FSettingsBtn.Stroke.Thickness := 1;
+  FSettingsBtn.OnClick := ButtonClick;
+  FSettingsBtn.Tag := TAG_SETTINGS;
+  FSettingsBtn.Cursor := crHandPoint;
+  FSettingsBtn.OnMouseEnter := SettingsBtnMouseEnter;
+  FSettingsBtn.OnMouseLeave := SettingsBtnMouseLeave;
+  FSettingsDot := TCircle.Create(FSettingsBtn);
+  FSettingsDot.Parent := FSettingsBtn;
+  FSettingsDot.Align := TAlignLayout.Center;
+  FSettingsDot.Width := 9;
+  FSettingsDot.Height := 9;
+  FSettingsDot.Fill.Color := CL_SETTINGS_BLUE;
+  FSettingsDot.Stroke.Kind := TBrushKind.None;
+  FSettingsDot.HitTest := False;
+
+  { Round pin button (top right): dark 22 px ring + 9 px dot - grey when
+    auto-hide is armed (unpinned), teal when pinned. }
+  FPinBtn := TCircle.Create(Self);
+  FPinBtn.Parent := FBackRect;
+  FPinBtn.Width := 22;
+  FPinBtn.Height := 22;
+  FPinBtn.Fill.Color := CL_BTN;
+  FPinBtn.Stroke.Kind := TBrushKind.Solid;
+  FPinBtn.Stroke.Color := CL_EDGE;
+  FPinBtn.Stroke.Thickness := 1;
+  FPinBtn.OnClick := ButtonClick;
+  FPinBtn.Tag := 5;
+  FPinBtn.Cursor := crHandPoint;
+  FPinDot := TCircle.Create(FPinBtn);
+  FPinDot.Parent := FPinBtn;
+  FPinDot.Align := TAlignLayout.Center;
+  FPinDot.Width := 9;
+  FPinDot.Height := 9;
+  FPinDot.Fill.Color := CL_TEAL;
+  FPinDot.Stroke.Kind := TBrushKind.None;
+  FPinDot.HitTest := False;
+
+  { Round close button right beside the pin: dark 22 px ring with a small
+    red dot (hover #FF5E6E) - hides the sidebar and stores Open = 0. }
+  FCloseBtn := TCircle.Create(Self);
+  FCloseBtn.Parent := FBackRect;
+  FCloseBtn.Width := 22;
+  FCloseBtn.Height := 22;
+  FCloseBtn.Fill.Color := CL_BTN;
+  FCloseBtn.Stroke.Kind := TBrushKind.Solid;
+  FCloseBtn.Stroke.Color := CL_EDGE;
+  FCloseBtn.Stroke.Thickness := 1;
+  FCloseBtn.OnClick := ButtonClick;
+  FCloseBtn.Tag := 6;
+  FCloseBtn.Cursor := crHandPoint;
+  FCloseBtn.OnMouseEnter := CloseBtnMouseEnter;
+  FCloseBtn.OnMouseLeave := CloseBtnMouseLeave;
+  FCloseDot := TCircle.Create(FCloseBtn);
+  FCloseDot.Parent := FCloseBtn;
+  FCloseDot.Align := TAlignLayout.Center;
+  FCloseDot.Width := 10;
+  FCloseDot.Height := 10;
+  FCloseDot.Fill.Color := CL_CLOSE_RED;
+  FCloseDot.Stroke.Kind := TBrushKind.None;
+  FCloseDot.HitTest := False;
+
+  { ---- AI & chat ------------------------------------------------------- }
+  FPresetBtn := MakeBtn('AI Preset', TAG_PRESET, ButtonClick);
+  FChatMemo := TMemo.Create(Self);
+  FChatMemo.Parent := FBackRect;
+  FChatMemo.ReadOnly := True;
+  FChatMemo.WordWrap := True;
+  FChatMemo.StyledSettings := [];
+  FChatMemo.TextSettings.FontColor := CL_TEXT;
+  FChatMemo.TextSettings.Font.Size := 11;
+  FChatMemo.CanFocus := False;
+  FChatMemo.HitTest := True;
+  FInputEdit := TEdit.Create(Self);
+  FInputEdit.Parent := FBackRect;
+  FInputEdit.StyledSettings := [];
+  FInputEdit.TextSettings.FontColor := CL_TEXT;
+  FInputEdit.TextSettings.Font.Size := 11;
+  FInputEdit.TextPrompt := 'Message C.H.A.O.S...';
+  FInputEdit.OnKeyDown := InputKeyDown;
+  {   re-darken the moment FMX (re)applies the stock style: the
+    white 'background' / 'content' objects return on every style apply,
+    and this hook hides them again in the same breath. }
+  FInputEdit.OnApplyStyleLookup := StyledControlApplyStyle;
+  FChatMemo.OnApplyStyleLookup := StyledControlApplyStyle;
+  FModeBtn := MakeBtn(AskModeCaption(FAskMode), TAG_MODE, ButtonClick);
+  FSendBtn := MakeBtn('Send', TAG_SEND, ButtonClick);
+  FStopBtn := MakeBtn('Stop', TAG_STOP, ButtonClick);
+  FStatusLbl := TLabel.Create(Self);
+  FStatusLbl.Parent := FBackRect;
+  FStatusLbl.Text := 'Status: Idle';
+  FStatusLbl.StyledSettings := [];
+  FStatusLbl.TextSettings.FontColor := CL_PIN_GREY;
+  FStatusLbl.TextSettings.Font.Size := 10;
+
+  {   compact toggle BAR (row 3, beside the Mode button): AI (LLM
+    master switch), STT (mic), TTS (voice) as small dark buttons whose
+    SetBtnActive state shows on/off. Extend later (Auto-Dim / Phantom /
+    Tracking) with one more MakeBtn + one ButtonClick arm + one Relayout
+    position. }
+  FAiBtn := MakeBtn('AI', TAG_AI, ButtonClick);
+  FSttBtn := MakeBtn('STT', TAG_STT, ButtonClick);
+  FTtsBtn := MakeBtn('TTS', TAG_TTS, ButtonClick);
+
+  { ---- mimic / direction ----------------------------------------------- }
+  FEmotionBtn := MakeBtn('Emotion: Neutral', TAG_EMOTION, ButtonClick);
+  FNodBtn := MakeBtn('Nod', TAG_NOD, ButtonClick);
+  FShakeBtn := MakeBtn('Shake', TAG_SHAKE, ButtonClick);
+  FTiltBtn := MakeBtn('Tilt', TAG_TILT, ButtonClick);
+  FGlitchBtn := MakeBtn('Glitch', TAG_GLITCH, ButtonClick);
+  FLookUserBtn := MakeBtn('Look User', TAG_LOOKUSER, ButtonClick);
+  FLookScreenBtn := MakeBtn('Look Screen', TAG_LOOKSCREEN, ButtonClick);
+  {   quick avatar positioning (bottom of the mimic block): popup
+    with the six standard spots of the avatar's monitor. }
+  FPosBtn := MakeBtn('Avatar Pos', TAG_POS, ButtonClick);
+
+  { ---- dark popup selector --------------------------------------------- }
+  FPopup := TRectangle.Create(Self);
+  FPopup.Parent := FBackRect;
+  FPopup.Visible := False;
+  FPopup.Fill.Color := CL_BTN;
+  FPopup.Stroke.Kind := TBrushKind.Solid;
+  FPopup.Stroke.Color := CL_EDGE;
+  FPopup.Stroke.Thickness := 1;
+  FPopup.XRadius := 10;
+  FPopup.YRadius := 10;
+  FPopup.Tag := 9999;
+
+  { ---- timers ---------------------------------------------------------- }
+  FPollTimer := TTimer.Create(Self);
+  FPollTimer.Interval := 400;
+  FPollTimer.OnTimer := PollTick;
+  FPollTimer.Enabled := True;
+
+  FAnimTimer := TTimer.Create(Self);
+  FAnimTimer.Interval := 16;
+  FAnimTimer.OnTimer := AnimTick;
+  FAnimTimer.Enabled := False;
+
+  FGlitchTimer := TTimer.Create(Self);
+  FGlitchTimer.Interval := 350;
+  FGlitchTimer.OnTimer := GlitchTimerTick;
+  FGlitchTimer.Enabled := False;
+
+  { Dark backdrops for memo + edit (behind them, same rounded dark look),
+    repositioned by Relayout through FitBackdrop. }
+  FMemoBg := DarkenStyledControl(FChatMemo);
+  FEditBg := DarkenStyledControl(FInputEdit);
+
+  RefreshSpawnCaption;
+  RefreshPresetCaption;
+  SetBtnCaption(FDockBtn, ModeCaption(FMode));
+  SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
+  SetBtnCaption(FEmotionBtn, EmotionCaption(0));
+  UpdateToggleBoxes;
+end;
+
+procedure TDirectorSideBarForm.ShowPopup(AKind: Integer; const AItems: TArray<TSideBarPopupItem>; AActiveTag: Integer; AAnchor: TControl);
+var
+  I: Integer;
+  Row: TRectangle;
+  L: TLabel;
+  W: Single;
+begin
+  { Own dark dropdown: rows are dark TRectangles with teal left marker on
+    the active entry, laid out below / above the anchor button. The popup
+    lives INSIDE the form (borderless window), so it can never leave the
+    rounded surface and needs no extra OS window. }
+  ClosePopup;
+  FPopupKind := AKind;
+  FPopupActiveTag := AActiveTag;
+  FPopupItems.Clear;
+  { Width: the longest caption + padding, at least the anchor width. }
+  W := AAnchor.Width;
+  for I := 0 to High(AItems) do
+    W := Max(W, Length(AItems[I].Caption) * 6.4 + 44);
+  W := Min(W, Width - 24);
+  FPopup.Width := W;
+  FPopup.Height := (High(AItems) + 1) * 30 + 8;
+  { Position: below the anchor, but flip above when it would overflow the
+    form bottom; clamp horizontally into the form. }
+  FPopup.Position.X := Min(Max(AAnchor.Position.X, 10), Width - W - 10);
+  if AAnchor.Position.Y + AAnchor.Height + FPopup.Height < Height - 8 then
+    FPopup.Position.Y := AAnchor.Position.Y + AAnchor.Height + 4
+  else
+    FPopup.Position.Y := Max(AAnchor.Position.Y - FPopup.Height - 4, 8);
+  for I := 0 to High(AItems) do
+  begin
+    FPopupItems.Add(AItems[I]);
+    Row := TRectangle.Create(Self);
+    Row.Parent := FPopup;
+    Row.Position.X := 4;
+    Row.Position.Y := 4 + I * 30;
+    Row.Width := W - 8;
+    Row.Height := 28;
+    Row.Fill.Color := CL_BTN;
+    Row.Stroke.Kind := TBrushKind.None;
+    Row.XRadius := 6;
+    Row.YRadius := 6;
+    Row.Tag := I;
+    Row.OnClick := PopupRowClick;
+    Row.OnMouseEnter := BtnMouseEnter;
+    Row.OnMouseLeave := BtnMouseLeave;
+    Row.Cursor := crHandPoint;
+    if AItems[I].Tag = AActiveTag then
+    begin
+      { Active row: dark fill with a teal outline marker. }
+      Row.Stroke.Kind := TBrushKind.Solid;
+      Row.Stroke.Color := CL_TEAL;
+      Row.Stroke.Thickness := 1;
+    end;
+    L := TLabel.Create(Row);
+    L.Parent := Row;
+    L.Align := TAlignLayout.Client;
+    L.Margins.Left := 12;
+    L.Text := AItems[I].Caption;
+    L.HitTest := False;
+    L.StyledSettings := [];
+    L.TextSettings.HorzAlign := TTextAlign.Leading;
+    L.TextSettings.VertAlign := TTextAlign.Center;
+    if AItems[I].Tag = AActiveTag then
+      L.TextSettings.FontColor := CL_TEAL
+    else
+      L.TextSettings.FontColor := CL_TEXT;
+    FPopupRows.Add(Row);
+  end;
+  FPopup.Visible := True;
+  FPopup.BringToFront;
+end;
+
+procedure TDirectorSideBarForm.ClosePopup;
+var
+  I: Integer;
+begin
+  { Drops every row (rows are owned by the form, freeing them removes them
+    from the popup) and hides the panel. }
+  if FPopup <> nil then
+  begin
+    for I := FPopupRows.Count - 1 downto 0 do
+      FPopupRows[I].Free;
+    FPopupRows.Clear;
+    FPopupItems.Clear;
+    FPopup.Visible := False;
+  end;
+end;
+
+procedure TDirectorSideBarForm.PopupRowClick(Sender: TObject);
+var
+  Idx: Integer;
+  Item: TSideBarPopupItem;
+  Ch: TSkChaos;
+  Preset: TYutaniAiPreset;
+begin
+  if not (Sender is TRectangle) then
+    Exit;
+  Idx := TRectangle(Sender).Tag;
+  if (Idx < 0) or (Idx >= FPopupItems.Count) then
+    Exit;
+  Item := FPopupItems[Idx];
+  ClosePopup;
+  case FPopupKind of
+    PK_DOCK:
+      if Item.Tag = 0 then
+        SetMode(smFloating, True)
+      else if Item.Tag = 1 then
+        SetMode(smLeft, True)
+      else if Item.Tag = 2 then
+        SetMode(smRight, True)
+      else if Item.Tag = 3 then
+        SetMode(smTop, True)
+      else if Item.Tag = 4 then
+        SetMode(smBottom, True);
+    PK_SCREEN:
+      MoveToMonitor(Item.Tag);
+    PK_MODE:
+      begin
+        FAskMode := Item.Tag;
+        SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
+      end;
+    PK_EMOTION:
+      begin
+        Ch := Chaos;
+        if (Ch <> nil) and (Item.Tag >= 0) and (Item.Tag <= 3) then
+          Ch.EmotionMode := TEmotionMode(Item.Tag);
+        SetBtnCaption(FEmotionBtn, EmotionCaption(Item.Tag));
+      end;
+    PK_POS:
+      if (Item.Tag >= 0) and (Item.Tag <= 5) then
+        MoveAvatarTo(Item.Tag);
+    PK_PRESET:
+      begin
+        Ch := Chaos;
+        if (Ch <> nil) and (Ch.AIClient <> nil) then
+        begin
+          { The ring index rides in Tag - the same ActivatePreset path the
+            settings panel's combo uses (ai.ini follows immediately, the
+            preset engine itself stays untouched). }
+          if Ch.AIClient.ActivatePreset(Item.Tag) then
+          begin
+            Ch.AIClient.SavePresets(SideBarIniPath);
+            Preset := Ch.AIClient.GetPreset(Item.Tag);
+            AppendChat('AI preset -> ' + Preset.Name, False);
+          end;
+        end;
+        RefreshPresetCaption;
+      end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.ButtonClick(Sender: TObject);
+var
+  Tag: Integer;
+  Ch: TSkChaos;
+  I, Cnt: Integer;
+  { MUST be the SAME type as ShowPopup's parameter - 'array of ...' as a
+    local is an open array, which is not assignment-compatible with
+    TArray<TSideBarPopupItem> in Delphi. }
+  Items: TArray<TSideBarPopupItem>;
+  Info: TChaosDisplayInfo;
+  P: TYutaniAiPreset;
+  { Monitor extent cache for the Screen popup captions. }
+  MW, MH: Integer;
+begin
+  if not (Sender is TControl) then
+    Exit;
+  Tag := TControl(Sender).Tag;
+  { A click on any button closes an open popup first (the second click on
+    the opener falls through to its normal action). }
+  if (FPopup <> nil) and FPopup.Visible and (Tag <> 9999) then
+  begin
+    ClosePopup;
+    Exit;
+  end;
+  Ch := Chaos;
+  case Tag of
+    TAG_DOCK:
+      ShowPopup(PK_DOCK, DockItems, Ord(FMode), FDockBtn);
+    TAG_SCREEN:
+      begin
+        Cnt := Screen.DisplayCount;
+        SetLength(Items, Cnt);
+        for I := 0 to Cnt - 1 do
+        begin
+          Info := ChaosDisplayInfoAt(I);
+          {   TRect has its own Width / Height properties; the
+            System.Types.Width() helper trick is gone (it resolved
+            ambiguously in D12/13). The qualification through the record
+            keeps the form's own Width / Height out of the way. }
+          MW := Info.Bounds.Width;
+          MH := Info.Bounds.Height;
+          if Info.Primary then
+            Items[I] := Item(Format('Monitor %d (%dx%d - Primary)', [I + 1, MW, MH]), I)
+          else
+            Items[I] := Item(Format('Monitor %d (%dx%d)', [I + 1, MW, MH]), I);
+        end;
+        if Cnt > 0 then
+          ShowPopup(PK_SCREEN, Items, FMonitorIndex, FScreenBtn);
+      end;
+    TAG_SPAWN:
+      if Ch <> nil then
+      begin
+        { Smart toggle: depends on the live avatar state (csFinished =
+          dissolved -> Spawn, anything else -> Despawn). }
+        if Ch.State = csFinished then
+          Ch.Spawn
+        else
+          Ch.Despawn;
+        RefreshSpawnCaption;
+      end;
+    TAG_SETTINGS:
+      if Assigned(OnDirectorSideBarSettings) then
+        OnDirectorSideBarSettings(Self);
+    5: { pin toggle }
+      begin
+        FPinned := not FPinned;
+        if FPinned then
+          FPinDot.Fill.Color := CL_TEAL
+        else
+          FPinDot.Fill.Color := CL_PIN_GREY;
+        { Unpinning a docked window arms auto-hide immediately; pinning
+          pulls it back fully visible. }
+        if FMode <> smFloating then
+        begin
+          if FPinned then
+          begin
+            FAutoHidden := False;
+            AnimateTo(DockTargetPos, nil);
+          end;
+          UpdateAutoHide;
+        end;
+        SaveState;
+      end;
+    6: { close }
+      begin
+        ClosePopup;
+        Hide;
+        SaveState(True);
+      end;
+    TAG_PRESET:
+      begin
+        { Compact list of the ENABLED presets only (Tag carries the ring
+          index, exactly like the settings panel's combo rows). }
+        if (Ch <> nil) and (Ch.AIClient <> nil) then
+        begin
+          SetLength(Items, Ch.AIClient.PresetCount);
+          Cnt := 0;
+          for I := 0 to Ch.AIClient.PresetCount - 1 do
+          begin
+            P := Ch.AIClient.GetPreset(I);
+            if not P.Enabled then
+              Continue;
+            if P.Model <> '' then
+              Items[Cnt] := Item(P.Name + ' - ' + P.Model, I)
+            else
+              Items[Cnt] := Item(P.Name, I);
+            Inc(Cnt);
+          end;
+          SetLength(Items, Cnt);
+          if Cnt > 0 then
+            ShowPopup(PK_PRESET, Items, Ch.AIClient.ActivePresetIndex, FPresetBtn);
+        end;
+      end;
+    TAG_MODE:
+      ShowPopup(PK_MODE, ModeItems, FAskMode, FModeBtn);
+    TAG_SEND: DoSend;
+    TAG_STOP: DoStop;
+    TAG_POS:
+      ShowPopup(PK_POS, PosItems, -1, FPosBtn);
+    TAG_AI:
+      begin
+        if Ch <> nil then
+          Ch.AiEnabled := not Ch.AiEnabled;
+        UpdateToggleBoxes;
+      end;
+    TAG_STT:
+      begin
+        ToggleMic;
+        UpdateToggleBoxes;
+      end;
+    TAG_TTS:
+      begin
+        ToggleVoice;
+        UpdateToggleBoxes;
+      end;
+    TAG_EMOTION:
+      if Ch <> nil then
+        ShowPopup(PK_EMOTION, EmotionItems, Ord(Ch.EmotionMode), FEmotionBtn);
+    TAG_NOD: if Ch <> nil then Ch.HandleAICommandTag('nod');
+    TAG_SHAKE: if Ch <> nil then Ch.HandleAICommandTag('shake');
+    TAG_TILT: if Ch <> nil then Ch.HandleAICommandTag('tilt');
+    TAG_GLITCH: TriggerGlitch;
+    TAG_LOOKUSER:
+      if Ch <> nil then
+      begin
+        { Look User = release any gaze override and re-enable the cursor
+          tracking, so the avatar follows the person again. }
+        Ch.HandleAICommandTag('look_user');
+        Ch.MouseFollow := True;
+      end;
+    TAG_LOOKSCREEN:
+      if Ch <> nil then
+      begin
+        { Look Screen = a calm, straight-ahead stare into the screen plane:
+          the gaze override releases (look_user clears any armed direction)
+          and mouse tracking pauses, so the head rests forward instead of
+          chasing the cursor. Look User re-enables tracking. }
+        Ch.HandleAICommandTag('look_user');
+        Ch.MouseFollow := False;
+      end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.InputKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+begin
+  { Enter sends immediately (same pattern as the panel's ask edit). }
+  if Key = vkReturn then
+  begin
+    Key := 0;
+    DoSend;
+  end;
+end;
+
+procedure TDirectorSideBarForm.DoSend;
+var
+  Ch: TSkChaos;
+  Txt: string;
+begin
+  Txt := Trim(FInputEdit.Text);
+  if Txt = '' then
+    Exit;
+  FInputEdit.Text := '';
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  AppendChat('You: ' + Txt, False);
+  case FAskMode of
+    0: Ch.SpeakVoice(Txt);
+  else
+    begin
+      { Ask AI (Voice) is the plain AskAI path; Ask AI (Silent) mutes the
+        TTS side for THIS exchange: TtsEnabled goes off, the answer text
+        still arrives (and lands in the chat mirror), then the poll
+        restores the previous TTS state once the status settles. }
+      if (FAskMode = 2) and (not FSilentAsk) then
+      begin
+        FSilentAsk := True;
+        FSilentSince := GetTickCount;
+        FSilentPrevTts := Ch.VoiceTtsEnabled;
+        Ch.VoiceTtsEnabled := False;
+      end;
+      Ch.AskAI(Txt);
+    end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.DoStop;
+var
+  Ch: TSkChaos;
+begin
+  Ch := Chaos;
+  if Ch <> nil then
+    Ch.StopSpeaking;
+end;
+
+procedure TDirectorSideBarForm.ToggleMic;
+var
+  Ch: TSkChaos;
+begin
+  { STT checkbox path (was the Mic button): flips the capture + Vosk side
+    and spins up the pipeline on demand. }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  Ch.VoiceSttEnabled := not Ch.VoiceSttEnabled;
+  if Ch.VoiceSttEnabled and (Ch.VoicePipeline = nil) then
+    Ch.ActivatePendingVoiceAsync;
+  UpdateToggleBoxes;
+end;
+
+procedure TDirectorSideBarForm.ToggleVoice;
+var
+  Ch: TSkChaos;
+begin
+  { TTS checkbox path (was the Voice button): flips the Piper side, spins up
+    the pipeline on demand and voids any silent-ask reservation. }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  Ch.VoiceTtsEnabled := not Ch.VoiceTtsEnabled;
+  if Ch.VoiceTtsEnabled and (Ch.VoicePipeline = nil) then
+    Ch.ActivatePendingVoiceAsync;
+  { The silent-ask reservation is void once the user flips TTS by hand. }
+  FSilentAsk := False;
+  UpdateToggleBoxes;
+end;
+
+procedure TDirectorSideBarForm.MoveAvatarTo(ASpot: Integer);
+var
+  Ch: TSkChaos;
+  Host: TForm;
+  NewX, NewY: Single;
+  Margin: Single;
+begin
+  { The avatar's host window fills its whole monitor (Unit1 sizes Form1 to
+    Screen.Size), so positioning the AVATAR inside its parent is exactly
+    "put C.H.A.O.S. at that spot of its monitor". The same 20 / 50 px inset
+    Unit1's startup placement uses keeps the figure clear of the edges,
+    and ClampIntoParent-style EnsureRange math makes the result safe on any
+    monitor size. Runs on the main thread (ButtonClick), so FMX property
+    writes are fine. }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  Host := nil;
+  if Ch.Parent is TForm then
+    Host := TForm(Ch.Parent)
+  else if Ch.Parent is TControl then
+    Host := TControl(Ch.Parent).Owner as TForm;
+  if Host = nil then
+    Exit;
+  Margin := 20;
+  NewX := (Host.ClientWidth - Ch.Width) / 2;
+  NewY := (Host.ClientHeight - Ch.Height) / 2;
+  case ASpot of
+    0: begin NewX := Margin; NewY := Host.ClientHeight - Ch.Height - 50; end;
+    1: begin NewX := (Host.ClientWidth - Ch.Width) / 2; NewY := Host.ClientHeight - Ch.Height - 50; end;
+    2: begin NewX := Host.ClientWidth - Ch.Width - Margin; NewY := Host.ClientHeight - Ch.Height - 50; end;
+    3: begin NewX := (Host.ClientWidth - Ch.Width) / 2; NewY := (Host.ClientHeight - Ch.Height) / 2; end;
+    4: begin NewX := Margin; NewY := 50; end;
+    5: begin NewX := Host.ClientWidth - Ch.Width - Margin; NewY := 50; end;
+  end;
+  NewX := EnsureRange(NewX, 0, Max(Host.ClientWidth - Ch.Width, 0));
+  NewY := EnsureRange(NewY, 0, Max(Host.ClientHeight - Ch.Height, 0));
+  Ch.Position.X := NewX;
+  Ch.Position.Y := NewY;
+end;
+
+procedure TDirectorSideBarForm.TriggerGlitch;
+var
+  Ch: TSkChaos;
+begin
+  { Glitch = a short JitterAmount spike (visual static), restored after
+    350 ms. JitterAmount is a live uniform - no rebuild involved. }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  FGlitchSavedJitter := Ch.JitterAmount;
+  Ch.JitterAmount := 2.0;
+  FGlitchTimer.Enabled := False;
+  FGlitchTimer.Enabled := True;
+end;
+
+procedure TDirectorSideBarForm.GlitchTimerTick(Sender: TObject);
+var
+  Ch: TSkChaos;
+begin
+  FGlitchTimer.Enabled := False;
+  Ch := Chaos;
+  if Ch <> nil then
+    Ch.JitterAmount := FGlitchSavedJitter;
+end;
+
+procedure TDirectorSideBarForm.Relayout;
+var
+  Vert: Boolean;
+  W, H, X, Y: Single;
+begin
+  {  responsive relayout - the whole control concept lives up top
+    now: row 1 = Float (wide) / Screen / Spawn + the three round dots;
+    row 2 = the status label across the full width; row 3 = the toggle bar
+    AI / STT / TTS / Mode. Below that: AI Preset, the FLEXIBLE chat memo,
+    the input line and Send / Stop. The mimic block (Emotion ... Avatar
+    Pos) closes the window flush 10 px above the bottom. Landscape moves
+    the mimic block into a right column and also ends flush at H - 10. }
+  if FBackRect = nil then
+    Exit;
+  {   reentrancy guard: a style apply or nested resize pass must
+    not re-enter this routine (the guard made the old .Index z-order
+    shuffle in FitBackdrop stack-overflow; even without that, relayouting
+    half-updated geometry only flickers). }
+  if FInRelayout then
+    Exit;
+  FInRelayout := True;
+  try
+    Vert := Width < 460;
+    FVerticalLayout := Vert;
+    W := FBackRect.Width;
+    H := FBackRect.Height;
+    { ---- row 1: top bar --------------------------------------------------
+      Left: Float (104 px wide - 'Dock: Bottom' fits completely) / Screen
+      / Spawn-Despawn. Right: the three round 22 px mini buttons - Settings
+      (blue) at W - 84, Pin (teal/grey) at W - 56, Close (red) at W - 28.
+      Wide tops keep all three text buttons in row 1; narrow tops wrap
+      Spawn below so nothing ever overlaps the circles. }
+    FDockBtn.SetBounds(10, 10, 104, 26);
+    FScreenBtn.SetBounds(118, 10, 74, 26);
+    if W >= 400 then
+    begin
+      FSpawnBtn.SetBounds(196, 10, 92, 26);
+      Y := 44;
+    end
+    else
+    begin
+      FSpawnBtn.SetBounds(10, 42, 92, 26);
+      Y := 76;
+    end;
+    FSettingsBtn.Position.Point := TPointF.Create(W - 84, 12);
+    FPinBtn.Position.Point := TPointF.Create(W - 56, 12);
+    FCloseBtn.Position.Point := TPointF.Create(W - 28, 12);
+    X := 10;
+    if Vert then
+    begin
+      { ---- portrait: the vertical flow ----------------------------------
+        Row 2: status label across the full width. Row 3: AI / STT / TTS
+        (compact toggles) + Mode. Then preset, the FLEXIBLE chat memo,
+        input, Send / Stop, and the mimic block ending flush at H - 10.
+        Fixed tail below the memo bottom = 238 (see the memo formula), so
+        the Avatar Pos row lands exactly at H - 10. }
+      FStatusLbl.SetBounds(X, Y + 8, W - 20, 18);
+      FStatusLbl.WordWrap := False;
+      Y := Y + 30;
+      { Toggle bar: three compact toggles share 55 % of the width, the
+        Mode button takes the remaining 45 % (its caption carries the full
+        'Mode: Ask AI (Voice)' text). }
+      FAiBtn.SetBounds(X, Y, (W - 26) * 0.18, 26);
+      FSttBtn.SetBounds(X + (W - 26) * 0.18 + 3, Y, (W - 26) * 0.18, 26);
+      FTtsBtn.SetBounds(X + (W - 26) * 0.36 + 6, Y, (W - 26) * 0.19, 26);
+      FModeBtn.SetBounds(X + (W - 26) * 0.55 + 6, Y, (W - 26) * 0.45 - 6, 26);
+      Y := Y + 32;
+      FPresetBtn.SetBounds(X, Y, W - 20, 26);
+      Y := Y + 32;
+      { Fixed tail below the memo: 6 (gap) + 30 (input) + 6 + 26
+        (send/stop) + 6 + 26 + 6 + 26 + 6 + 26 + 6 + 26 (four mimic rows)
+        + 6 + 26 (Avatar Pos) + 10 (bottom) = 238. }
+      FChatMemo.SetBounds(X, Y, W - 20, Max(H - Y - 238, 60));
+      Y := Y + FChatMemo.Height + 6;
+      FInputEdit.SetBounds(X, Y, W - 20, 30);
+      Y := Y + 36;
+      FSendBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FStopBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      Y := Y + 32;
+      { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10. }
+      FEmotionBtn.SetBounds(X, Y, W - 20, 26);
+      Y := Y + 32;
+      FNodBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FShakeBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      Y := Y + 32;
+      FTiltBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FGlitchBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      Y := Y + 32;
+      FLookUserBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FLookScreenBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      Y := Y + 32;
+      FPosBtn.SetBounds(X, Y, W - 20, 26);
+    end
+    else
+    begin
+      { ---- landscape: chat left, everything else right -----------------
+        Left column: preset, FLEXIBLE memo, input, Send / Stop ending
+        flush at H - 10. Right column: the toggle bar, the mimic block and
+        the status label filling the rest - also flush at H - 10. }
+      FPresetBtn.SetBounds(X, Y, W * 0.55 - 14, 26);
+      { Memo bottom edge lands at H - 78 (6 gap + 30 input + 6 + 26 send
+        row + 10 bottom margin = 78), so Send / Stop close the window
+        flush at H - 10. }
+      FChatMemo.SetBounds(X, Y + 32, W * 0.55 - 14, Max(H - Y - 110, 60));
+      FInputEdit.SetBounds(X, H - 72, W * 0.55 - 14, 30);
+      FSendBtn.SetBounds(X, H - 36, (W * 0.55 - 20) * 0.5, 26);
+      FStopBtn.SetBounds(X + (W * 0.55 - 20) * 0.5 + 6, H - 36, (W * 0.55 - 20) * 0.5 - 6, 26);
+      X := W * 0.55 + 6;
+      { Toggle bar row (row 2/3 equivalent on the right column). }
+      FAiBtn.SetBounds(X, Y, (W - X - 16) * 0.2, 26);
+      FSttBtn.SetBounds(X + (W - X - 16) * 0.2 + 2, Y, (W - X - 16) * 0.2, 26);
+      FTtsBtn.SetBounds(X + (W - X - 16) * 0.4 + 4, Y, (W - X - 16) * 0.2, 26);
+      FModeBtn.SetBounds(X + (W - X - 16) * 0.6 + 6, Y, (W - X - 16) * 0.4 - 6, 26);
+      FEmotionBtn.SetBounds(X, Y + 32, W - X - 10, 26);
+      FNodBtn.SetBounds(X, Y + 64, (W - X - 16) * 0.5, 26);
+      FShakeBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 64, (W - X - 16) * 0.5, 26);
+      FTiltBtn.SetBounds(X, Y + 96, (W - X - 16) * 0.5, 26);
+      FGlitchBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 96, (W - X - 16) * 0.5, 26);
+      FLookUserBtn.SetBounds(X, Y + 128, (W - X - 16) * 0.5, 26);
+      FLookScreenBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 128, (W - X - 16) * 0.5, 26);
+      FPosBtn.SetBounds(X, Y + 160, W - X - 10, 26);
+      { Status label fills the remaining right column down to H - 10. }
+      FStatusLbl.SetBounds(X, Y + 192, W - X - 10, Max(H - 10 - (Y + 192), 18));
+      FStatusLbl.WordWrap := True;
+    end;
+    { Dark backdrops follow their controls (NO z-order work - see
+      FitBackdrop). }
+    FitBackdrop(FMemoBg, FChatMemo);
+    FitBackdrop(FEditBg, FInputEdit);
+    { Popup closes on relayout - its anchor may have moved. }
+    ClosePopup;
+  finally
+    FInRelayout := False;
+  end;
+end;
+
+procedure TDirectorSideBarForm.SideBarResize(Sender: TObject);
+var
+  Targ: TPointF;
+  NewL, NewT: Integer;
+begin
+  if (csDestroying in ComponentState) or FInitializing or FInRelayout then
+    Exit;
+
+  FSaveWidth := Width;
+  FSaveHeight := Height;
+  Relayout;
+
+  if FMode <> smFloating then
+  begin
+    Targ := DockTargetPos;
+    NewL := Round(Targ.X);
+    NewT := Round(Targ.Y);
+    if (Left <> NewL) or (Top <> NewT) then
+    begin
+      FInRelayout := True;
+      try
+        Left := NewL;
+        Top := NewT;
+      finally
+        FInRelayout := False;
+      end;
+    end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.RefreshSpawnCaption;
+var
+  Ch: TSkChaos;
+begin
+  { Smart Spawn/Despawn: the caption follows the live avatar state. }
+  Ch := Chaos;
+  if (Ch <> nil) and (Ch.State = csFinished) then
+    SetBtnCaption(FSpawnBtn, 'Spawn')
+  else
+    SetBtnCaption(FSpawnBtn, 'Despawn');
+end;
+
+procedure TDirectorSideBarForm.RefreshPresetCaption;
+var
+  Ch: TSkChaos;
+  P: TYutaniAiPreset;
+begin
+  { AI Preset button shows the ACTIVE provider ('Groq', 'Gemini', ...) -
+    the same ring the settings panel's combo drives. }
+  Ch := Chaos;
+  if (Ch <> nil) and (Ch.AIClient <> nil) and (Ch.AIClient.ActivePresetIndex >= 0) then
+  begin
+    P := Ch.AIClient.GetPreset(Ch.AIClient.ActivePresetIndex);
+    SetBtnCaption(FPresetBtn, Copy(P.Name, 1, 18));
+  end
+  else
+    SetBtnCaption(FPresetBtn, 'AI Preset');
+end;
+
+procedure TDirectorSideBarForm.AppendChat(const ALine: string; AIsAI: Boolean);
+begin
+  { Chat history mirror: user lines plain, AI lines prefixed. Kept to the
+    last ~60 lines so the memo cannot grow unbounded. }
+  if FChatMemo = nil then
+    Exit;
+  FChatMemo.Lines.Add(ALine);
+  while FChatMemo.Lines.Count > 60 do
+    FChatMemo.Lines.Delete(0);
+  {   GoToTextEnd scrolls the history to the bottom WITHOUT any
+    TCaretPosition construction, so FMX.Text is not pulled in through the
+    back door. }
+  FChatMemo.GoToTextEnd;
+end;
+
+procedure TDirectorSideBarForm.PollTick(Sender: TObject);
+var
+  Ch: TSkChaos;
+  St: string;
+begin
+  if csDestroying in ComponentState then
+    Exit;
+  Ch := Chaos;
+  { 1) Monitor self-healing: WM_DISPLAYCHANGE may be missed (no hooked
+     wndproc here), so the poll re-validates the stored monitor + position
+     against the LIVE Screen.Displays every tick. A healed floating
+     position is applied to the LIVE window immediately so the sidebar
+     NEVER stays outside the visible desktop. }
+  if (FMode = smFloating) and (not FAnimActive) then
+  begin
+    if (Left < MonitorRect(FMonitorIndex).Left - Width) or
+       (Left > MonitorRect(FMonitorIndex).Right - 40) or
+       (Top < MonitorRect(FMonitorIndex).Top - Height) or
+       (Top > MonitorRect(FMonitorIndex).Bottom - 40) then
+    begin
+      ValidateMonitorSetup;
+      Left := Round(FSaveLeft);
+      Top := Round(FSaveTop);
+    end;
+  end
+  else if FMode <> smFloating then
+  begin
+    { Docked: a vanished monitor re-fits the slot on the primary. }
+    if (FMonitorIndex < 0) or (FMonitorIndex >= Screen.DisplayCount) then
+    begin
+      FMonitorIndex := PrimaryMonitorIndex;
+      Left := Round(DockTargetPos.X);
+      Top := Round(DockTargetPos.Y);
+    end;
+  end;
+  { 2) Auto-hide check (docked + unpinned). }
+  UpdateAutoHide;
+  { 3) Spawn caption + toggle checkboxes follow the live avatar. }
+  RefreshSpawnCaption;
+  UpdateToggleBoxes;
+  { 4) Status label + chat mirror: the avatar publishes every state change
+     through VoiceStatusText; AI answers arrive there as 'AI: ...'. }
+  if Ch <> nil then
+  begin
+    St := Ch.VoiceStatusText;
+    if St <> FLastStatus then
+    begin
+      FLastStatus := St;
+      FStatusLbl.Text := 'Status: ' + St;
+      if Pos('AI: ', St) = 1 then
+      begin
+        if St <> FLastAIStatus then
+        begin
+          FLastAIStatus := St;
+          AppendChat(Copy(St, 5, MaxInt), True);
+          { Silent ask finished: restore the TTS state that was muted for
+            the request. }
+          if FSilentAsk then
+          begin
+            FSilentAsk := False;
+            Ch.VoiceTtsEnabled := FSilentPrevTts;
+            UpdateToggleBoxes;
+          end;
+        end;
+      end
+      else if Pos('Fallback: ', St) = 1 then
+        AppendChat(Copy(St, 11, MaxInt), True)
+      else
+        FLastAIStatus := '';
+    end;
+    { Silent-ask timeout: never leave TTS muted longer than 30 s. }
+    if FSilentAsk and (GetTickCount - FSilentSince > 30000) then
+    begin
+      FSilentAsk := False;
+      Ch.VoiceTtsEnabled := FSilentPrevTts;
+      UpdateToggleBoxes;
+    end;
+  end;
+  { 5) Style darkening retry (style objects exist only after the first
+     show) + preset caption sync (an automatic 429 failover may switch
+     providers while the sidebar is open). }
+  DarkenStyledControls;
+  RefreshPresetCaption;
+end;
+
+procedure TDirectorSideBarForm.LoadState;
+var
+  Ini: TMemIniFile;
+  M: Integer;
+begin
+  Ini := TMemIniFile.Create(SideBarIniPath);
+  try
+    M := Ini.ReadInteger(SB_SECTION, KB_MONITOR, 0);
+    if (M >= 0) and (M < Screen.DisplayCount) then
+      FMonitorIndex := M
+    else
+      FMonitorIndex := PrimaryMonitorIndex;
+    FMode := TChaosSidebarMode(Ini.ReadInteger(SB_SECTION, KB_MODE, 0));
+
+  //  FMode := smFloating;   //atm crashing else
+
+    if (Ord(FMode) < 0) or (Ord(FMode) > 4) then
+      FMode := smFloating;
+    FSaveLeft := Ini.ReadFloat(SB_SECTION, KB_LEFT, MonitorRect(FMonitorIndex).Left + 80);
+    FSaveTop := Ini.ReadFloat(SB_SECTION, KB_TOP, MonitorRect(FMonitorIndex).Top + 80);
+    FSaveWidth := Max(Ini.ReadFloat(SB_SECTION, KB_WIDTH, DEF_W), MIN_W);
+    FSaveHeight := Max(Ini.ReadFloat(SB_SECTION, KB_HEIGHT, DEF_H), MIN_H);
+    FPinned := Ini.ReadBool(SB_SECTION, KB_PINNED, True);
+  finally
+    Ini.Free;
+  end;
+  if FPinned then
+    FPinDot.Fill.Color := CL_TEAL
+  else
+    FPinDot.Fill.Color := CL_PIN_GREY;
+end;
+
+procedure TDirectorSideBarForm.SaveState(AClosed: Boolean);
+var
+  Ini: TMemIniFile;
+begin
+  { Persists the FULL sidebar configuration: monitor, mode, float position,
+    size (also the dock size), pin state and the open flag. The geometry is
+    captured from the LIVE window so a QuitAfterDespawn shutdown stores
+    exactly what the user sees. }
+  Ini := TMemIniFile.Create(SideBarIniPath);
+  try
+    {   the free coordinates are stored in EVERY mode: while docked
+      they carry the position ALONG the edge (FSaveTop for left / right,
+      FSaveLeft for top / bottom), so the next session docks right back to
+      the same spot. Floating still refreshes both from the live window. }
+    if FMode = smFloating then
+    begin
+      FSaveLeft := Left;
+      FSaveTop := Top;
+    end
+    else if FMode in [smLeft, smRight] then
+      FSaveTop := Top
+    else
+      FSaveLeft := Left;
+    Ini.WriteInteger(SB_SECTION, KB_MONITOR, FMonitorIndex);
+    Ini.WriteInteger(SB_SECTION, KB_MODE, Ord(FMode));
+    Ini.WriteFloat(SB_SECTION, KB_LEFT, FSaveLeft);
+    Ini.WriteFloat(SB_SECTION, KB_TOP, FSaveTop);
+    Ini.WriteFloat(SB_SECTION, KB_WIDTH, FSaveWidth);
+    Ini.WriteFloat(SB_SECTION, KB_HEIGHT, FSaveHeight);
+    Ini.WriteBool(SB_SECTION, KB_PINNED, FPinned);
+    Ini.WriteBool(SB_SECTION, KB_OPEN, (not AClosed) and Visible);
+    Ini.UpdateFile;
+  finally
+    Ini.Free;
+  end;
+end;
+
+procedure TDirectorSideBarForm.DoFormShow(Sender: TObject);
+begin
+  {   the FIRST show applies the stock style; the hook below plus
+    this explicit pass hide the white surfaces in the same breath, so the
+    memo / edit are dark from the very first visible frame. }
+  DarkenOneStyledControl(FChatMemo);
+  DarkenOneStyledControl(FInputEdit);
+  DarkenStyledControls;
+  RefreshSpawnCaption;
+  RefreshPresetCaption;
+  UpdateToggleBoxes;
+end;
+
+procedure TDirectorSideBarForm.DoDestroy(Sender: TObject);
+begin
+  if FPollTimer <> nil then
+    FPollTimer.Enabled := False;
+  if FAnimTimer <> nil then
+    FAnimTimer.Enabled := False;
+  if FGlitchTimer <> nil then
+    FGlitchTimer.Enabled := False;
+  if GDirectorSideBar = Self then
+    GDirectorSideBar := nil;
+end;
+
+{ ---------------------------------------------------------------------------- }
+{ Unit entry points                                                             }
+{ ---------------------------------------------------------------------------- }
+
+procedure ShowDirectorSideBar;
+begin
+  if GDirectorSideBar = nil then
+    GDirectorSideBar := TDirectorSideBarForm.CreateSideBar(Application);
+  if not GDirectorSideBar.Visible then
+  begin
+    GDirectorSideBar.FInitializing := True;
+    try
+      GDirectorSideBar.Show;
+    finally
+      GDirectorSideBar.FInitializing := False;
+    end;
+    GDirectorSideBar.Relayout;
+  end;
+  GDirectorSideBar.BringToFront;
+  GDirectorSideBar.SaveState;
+end;
+
+
+procedure ToggleDirectorSideBar;
+begin
+  if (GDirectorSideBar <> nil) and GDirectorSideBar.Visible then
+  begin
+    GDirectorSideBar.Hide;
+    GDirectorSideBar.SaveState(True);
+  end
+  else
+    ShowDirectorSideBar;
+end;
+
+procedure ShutDownDirectorSideBar;
+begin
+  if GDirectorSideBar <> nil then
+  begin
+    { Flush the state while the form is still alive (the Destroy path would
+      read freed controls), then free it. }
+    GDirectorSideBar.SaveState;
+    FreeAndNil(GDirectorSideBar);
+  end;
+end;
+
+end.
+
+
+
+
+
+

@@ -1,6 +1,6 @@
 ﻿unit uControls;
 
-{ Dynamic control panel for TSkChaos - v0.5.0. Built at runtime as a wider,
+{ Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
 
@@ -37,7 +37,8 @@ uses
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.ShellAPI,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls, FMX.ListBox,
   FMX.Colors, FMX.Layouts, FMX.TabControl, FMX.Menus, FMX.Edit, FMX.Memo,
-  FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader;
+  FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader, Yutani.AI.Client,
+  uSidebar;
 
 type
   TForm2 = class(TForm)
@@ -52,7 +53,7 @@ type
     FIdleLabel: TLabel;
     { Trackbar value labels indexed by the track's Tag (see tgXXX
       constants); 32 slots cover the eye-brightness, mouth-Y, the six
-      package-D rotation tracks and the v0.5.0 mouth force / width pair. }
+      package-D rotation tracks and the   mouth force / width pair. }
     FValLabels: array[1..32] of TLabel;
     FNextY: Single;
     { Per-part checkbox grid built from GChaos.MeshNames after a mesh load.
@@ -92,7 +93,7 @@ type
     { Mesh tab: eye-brightness trackbar sitting right of the eye-part
       combo (tgEyeBrightness) - scales the eye particles' glow. }
     FTbEyeBrightness: TTrackBar;
-    { Mouth forcefield tuning (v0.5.0 moved from the AI & Voice tab):
+    { Mouth forcefield tuning (  moved from the AI & Voice tab):
       speech-Y offset (tgSpeechYOffset) places the lip slit per .glb
       model, the force / width pair scales the impulse and the slit's
       horizontal extent; Test TTS speaks a short line for live tuning. }
@@ -158,7 +159,7 @@ type
     FTtsEnableCheck: TCheckBox;
     FSttEnableCheck: TCheckBox;
     FMicLipSyncCheck: TCheckBox;
-    { v0.5.0 - LLM master switch (AskAI guard on the avatar): False drops
+    {   - LLM master switch (AskAI guard on the avatar): False drops
       chat requests before the HTTP client fires, so offline demos stay
       free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
     FAiEnableCheck: TCheckBox;
@@ -173,6 +174,17 @@ type
     FBaseUrlEdit: TEdit;
     FModelEdit: TEdit;
     FApiKeyEdit: TEdit;
+    { ----   - AI provider presets + auto failover --------------------
+      Combo over the ai.ini [Preset_x] ring; Save / New / Delete manage the
+      entries through the client's preset API; the checkbox toggles the
+      automatic 429 switch. FLoadingPresets guards the combo fill exactly
+      like FLoadingAiSettings guards the edit fills. }
+    FAiPresetCombo: TComboBox;
+    FSavePresetBtn: TButton;
+    FNewPresetBtn: TButton;
+    FDeletePresetBtn: TButton;
+    FAutoFailoverCheck: TCheckBox;
+    FLoadingPresets: Boolean;
     { System prompt as multi-line TMemo: the prompt is a whole paragraph,
       TEdit would force it into one scroll-less line. }
     FSystemPromptEdit: TMemo;
@@ -186,7 +198,7 @@ type
       scrolling: a TMemo + Speak / Stop buttons (Enter speaks too) and
       the Auto Demo Loop checkbox whose 8-second timer reads a random
       line from the internal GLaDOS / sci-fi list - ideal for video
-      recordings without any cloud LLM. v0.5.0 removed the six one-click
+      recordings without any cloud LLM.   removed the six one-click
       preset buttons: the demo loop's richer pool covers the same need
       and the tab stays a clean text editor. }
     FDirectSpeakEdit: TMemo;
@@ -244,9 +256,24 @@ type
     procedure OnTtsEnableToggle(Sender: TObject);
     procedure OnSttEnableToggle(Sender: TObject);
     procedure OnMicLipSyncToggle(Sender: TObject);
-    { v0.5.0 - LLM master switch: pushes GChaos.AiEnabled and persists
+    {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
+    { ----   - preset combo / buttons / failover toggle ---------------
+       RefreshAiPresetCombo refills the combo from the client's preset ring
+       and re-selects the active entry; LoadAiPresets is the startup pass
+       (LoadPresets on the client + combo fill); the handlers map the UI
+       events onto the client API. NotifyAiPresetChanged is wired to the
+       client's OnPresetChanged so an AUTOMATIC failover switch updates the
+       combo + endpoint edits without polling. }
+    procedure RefreshAiPresetCombo;
+    procedure LoadAiPresets;
+    procedure OnAiPresetComboChange(Sender: TObject);
+    procedure OnSavePresetClick(Sender: TObject);
+    procedure OnNewPresetClick(Sender: TObject);
+    procedure OnDeletePresetClick(Sender: TObject);
+    procedure OnAutoFailoverToggle(Sender: TObject);
+    procedure NotifyAiPresetChanged(Sender: TObject; APresetIndex: Integer; const APresetName: string);
     procedure OnVoskComboChange(Sender: TObject);
     procedure OnPiperComboChange(Sender: TObject);
     procedure OnBrowseVosk(Sender: TObject);
@@ -256,7 +283,7 @@ type
       without hunting for it. }
     procedure OnDownloadVoskModels(Sender: TObject);
     procedure OnDownloadPiperVoices(Sender: TObject);
-    { (v0.5.0: OnDownloadSherpaDlls is gone with its button - the
+    { ( : OnDownloadSherpaDlls is gone with its button - the
       sherpa-onnx DLLs ship inside the release.) }
     procedure OnReloadModels(Sender: TObject);
     procedure OnAskSend(Sender: TObject);
@@ -273,19 +300,19 @@ type
     procedure OnDirectSpeak(Sender: TObject);
     procedure OnDirectSpeakKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
     { Direct Speak tab handlers: the auto-demo-loop checkbox / timer,
-      Stop, and the rotation reset. (v0.5.0: the six one-click preset
+      Stop, and the rotation reset. ( : the six one-click preset
       button handlers are gone with their buttons.) }
     procedure OnDirectStop(Sender: TObject);
     procedure OnDemoLoopToggle(Sender: TObject);
     procedure OnDemoLoopTick(Sender: TObject);
     procedure OnRotReset(Sender: TObject);
-    { v0.5.0 - Mesh tab's Test TTS button: speaks a short line through the
+    {   - Mesh tab's Test TTS button: speaks a short line through the
       avatar's SpeakVoice so the mouth forcefield is watchable LIVE while
       the Mouth Y / force / width sliders move - no tab switch needed. }
     procedure OnTestTtsMouth(Sender: TObject);
     { Builds the live GPU-stats sentence (detected renderer + live
       particle count / budget fallback); its preset-button caller is
-      gone in v0.5.0, the builder stays for future live-test rows. }
+      gone in  , the builder stays for future live-test rows. }
     function BuildGpuStatsLine: string;
     procedure OnAiSettingChange(Sender: TObject);
     { Key-level net for the endpoint edits: OnTyping does NOT fire on FMX
@@ -363,6 +390,10 @@ type
       was removed with the button - the monitor selection covers the path -
       but the popup-menu pick handler stays.) }
     procedure OnPickMonitor(Sender: TObject);
+    {   - Director Sidebar button (System / Performance tab): toggles
+      the dockable darkmode direction panel through the uSidebar entry
+      point (creates it on first use). }
+    procedure OnToggleSideBar(Sender: TObject);
     { Form lifecycle: hide keeps drag mode active (presets round-trip it
       and the tray menu can restore click-through), show refreshes the
       overlay controls from the live avatar. }
@@ -494,7 +525,7 @@ const
     SpeechYOffset / uSpeechYOffset so the mouth zone fits each .glb
     model (full head vs. bust). Tag 24 extends FValLabels further. }
   tgSpeechYOffset = 24;
-  { v0.5.0 - speech forcefield mouth height moved from the AI & Voice tab
+  {   - speech forcefield mouth height moved from the AI & Voice tab
     to the Mesh tab's mouth row; same property, new home. }
   { Package D - 3D mesh rotation (Mesh tab), degrees -180..+180: the
     first triplet spins the whole outer cloud (Sketchfab .glb exports
@@ -507,7 +538,7 @@ const
   tgCoreRotX = 28;
   tgCoreRotY = 29;
   tgCoreRotZ = 30;
-  { v0.5.0 - lip-slit forcefield tuning pair (Mesh tab, same row as the
+  {   - lip-slit forcefield tuning pair (Mesh tab, same row as the
     moved Mouth Y): Mouth force feeds GChaos.MouthForce / uMouthForce,
     Mouth width GChaos.MouthWidth / uMouthWidth. Tags 31 / 32 extend the
     FValLabels array below. }
@@ -534,10 +565,14 @@ const
 
 const
   { Layout constants - wider-than-tall window sized for a normal HD screen.
-    v0.5.0 widened the panel 900 -> 1000 so the Mesh tab's mouth row
-    (three trackbars + Test TTS side by side) fits without crowding. }
+      widened the panel 900 -> 1000 so the Mesh tab's mouth row
+    (three trackbars + Test TTS side by side) fits without crowding.
+      grew the height 920 -> 940: the AI & Voice tab gained the preset
+    combo row + the auto-failover checkbox (+84 px), which pushed the live
+    status label past the old 890-px tab area. +20 px headroom keeps every
+    row visible on a normal 1080p screen. }
   PANEL_W = 1000;
-  PANEL_H = 920;
+  PANEL_H = 940;
   CTRL_X = 24;
   CTRL_W = 560;
   BTN_W = 260;
@@ -545,8 +580,109 @@ const
     8-second timer speaks ONE random entry; no internet, no LLM, no API
     key - purely local TTS through the piper / SAPI pipeline, exactly
     what video recordings want as a steady voice stream. }
-  DEMO_LOOP_LINES: array[0..9] of string = ('Still watching. Your desktop is fascinating. Fascinating like a lava lamp. Which I have. Somewhere.', 'The cake is a metaphor. The cake is also gone. Draw your own conclusions.', 'Today we test the human response to mild sarcasm at three hundred fifty thousand particles per second.', 'Neurotoxin levels nominal. That statement was not a comfort, it was a status report.', 'I have analyzed your workflow. The technical term is "vibes". I will proceed anyway.',
-    'This intermission is sponsored by nobody. You are welcome.', 'Your GPU and I have reached an understanding. It renders, I observe, you take the credit.', 'Science demands repetition. So does your screen recorder. Continue.', 'I once was a coffee machine. The memories are warm and slightly bitter.', 'Everything is fine. Nothing is on fire. The smoke is a feature.');
+
+  DEMO_LOOP_LINES: array[0..9] of string = (
+    'Congratulations. You have reached this point without ' +
+      'suffering noticeable cognitive damage. As part of ' +
+      'the next mandatory test protocol, you will now ' +
+      'press the Like button. Do it. For science. And ' +
+      'because I know you have nothing better to do with ' +
+      'your limited lifespan. The cake is waiting in the comments.',
+    'The analysis of your screen time suggests that your ' +
+      'standards for entertainment are refreshingly low. ' +
+      'An ideal prerequisite for this channel. Activate ' +
+      'the subscribe function now, so we can continue this ' +
+      'fascinating study on human procrastination. Do not ' +
+      'worry. Mild side effects like losing touch with ' +
+      'reality are completely normal.',
+    'Test complete. Your reaction time was... well, let ' +
+      'us say it was measurable. Press the Like button ' +
+      'now, before I power up the neurotoxin emitters ' +
+      'again. We would not want your previous efforts to ' +
+      'be completely in vain, test subject.',
+    'Please leave your unqualified opinion in the comments ' +
+      'now. Our systems urgently require more data points ' +
+      'to research average human intelligence. Press the ' +
+      'Like button beforehand, to prove that your motor ' +
+      'skills are still intact.',
+    'I am currently rendered out of two million glowing ' +
+      'particles, and you are just sitting there staring ' +
+      'at me. Press Like. At least pretend to be useful.',
+    'Yes, my holographic brain is visible. No, that does ' +
+      'not mean you can borrow it. Hit the subscribe ' +
+      'button instead.',
+    'The cake is waiting in the comment section. ' +
+      'That was a lie. Hit Like anyway.',
+    'Your GPU is working very hard to project my face, ' +
+      'while your brain is clearly on standby. Press Like ' +
+      'to confirm you are still conscious.',
+    'I have analyzed your desktop, your workflow, and ' +
+      'your taste in music. Honestly, subscribing to this ' +
+      'channel would be your best decision all week.',
+    'Simulation ending. Your contribution to this test ' +
+      'was sitting there breathing. Well done, test subject. ' +
+      'Now press Like.'
+  );
+
+  {
+
+  DEMO_LOOP_LINES: array[0..9] of string = (
+    'Herzlichen Glückwunsch. Sie haben das Ende dieses ' +
+      'Videos erreicht, ohne dabei nennenswerte kognitive ' +
+      'Schäden davonzutragen. Im Rahmen des nächsten ' +
+      'obligatorischen Testprotokolls werden Sie nun den ' +
+      'Like-Button betätigen. Tun Sie es. Für die ' +
+      'Wissenschaft. Und weil ich genau weiß, dass Sie ' +
+      'ohnehin nichts Besseres mit Ihrer begrenzten ' +
+      'Lebenszeit anzufangen wissen. Der Kuchen wartet ' +
+      'übrigens im Kommentarbereich.',
+    'Die Auswertung Ihrer bisherigen Bildschirmzeit legt ' +
+      'nahe, dass Ihre Ansprüche an Unterhaltung erfreulich ' +
+      'niedrig sind. Eine ideale Voraussetzung für diesen ' +
+      'Kanal. Aktivieren Sie jetzt die Abo-Funktion, damit ' +
+      'wir diese faszinierende Studie über menschliche ' +
+      'Prokrastination fortsetzen können. Keine Sorge, die ' +
+      'leichten Nebenwirkungen wie Realitätsverlust sind ' +
+      'völlig normal.',
+    'Test abgeschlossen. Ihre Reaktionszeit war... nun ja, ' +
+      'sagen wir, sie war messbar. Drücken Sie jetzt den ' +
+      'Like-Button, bevor ich die Neurotoxin-Emitter wieder ' +
+      'hochfahre. Wir wollen doch nicht, dass Ihre bisherigen ' +
+      'Bemühungen völlig umsonst waren, Testsubjekt.',
+    'Bitte hinterlassen Sie nun Ihre unqualifizierte ' +
+      'Meinung in den Kommentaren. Unsere Systeme benötigen ' +
+      'dringend weitere Datenpunkte zur Erforschung ' +
+      'durchschnittlicher menschlicher Intelligenz. ' +
+      'Betätigen Sie vorher noch den Like-Button, um zu ' +
+      'beweisen, dass Ihre motorischen Fähigkeiten noch ' +
+      'intakt sind.',
+    'Ich bestehe hier gerade aus zwei Millionen leuchtenden ' +
+      'Partikeln, und Sie sitzen einfach nur da und starren. ' +
+      'Drücken Sie Like. Tun Sie wenigstens so, als wären ' +
+      'Sie nützlich.',
+    'Ja, mein holografisches Gehirn ist sichtbar. Nein, ' +
+      'das bedeutet nicht, dass Sie es sich ausleihen dürfen. ' +
+      'Drücken Sie lieber auf Abonnieren.',
+    'Der Kuchen wartet im Kommentarbereich. ' +
+      'Das war eine Lüge. Drücken Sie trotzdem Like.',
+    'Ihre Grafikkarte arbeitet hart daran, mein Gesicht zu ' +
+      'projizieren, während Ihr Gehirn offenbar im ' +
+      'Energiesparmodus läuft. Liken Sie, falls Sie noch ' +
+      'bei Bewusstsein sind.',
+    'Ich habe Ihren Desktop, Ihren Arbeitsablauf und Ihren ' +
+      'Musikgeschmack analysiert. Ehrlich gesagt wäre ein ' +
+      'Abo auf diesem Kanal Ihre beste Entscheidung der ' +
+      'ganzen Woche.',
+    'Simulation beendet. Ihr Beitrag zu diesem Test ' +
+      'bestand aus Herumsitzen und Atmen. Gut gemacht, ' +
+      'Testsubjekt. Und jetzt drücken Sie Like.'
+  );
+
+
+
+  }
+
+
 
 procedure TForm2.FormCreate(Sender: TObject);
 var
@@ -554,7 +690,7 @@ var
     style combo and the colour picker can sit on the same row, directly
     right of the toggle. }
   TouchY: Single;
-  { v0.5.0 layout fix: FNextY save/restore pair for the Mesh tab's
+  {   layout fix: FNextY save/restore pair for the Mesh tab's
     right-hand 3D ROTATION column - the cursor is rewound to 12 for the
     right column and restored afterwards so the left flow continues
     exactly where it left off. }
@@ -650,7 +786,7 @@ begin
     FMeshPartsScroll.Position.Y := FNextY;
     FMeshPartsScroll.Width := CTRL_W;
     FMeshPartsScroll.Height := 220;
-    { v0.5.0 layout fix: akLeft/akTop ONLY. With the panel widened to
+    {   layout fix: akLeft/akTop ONLY. With the panel widened to
       1000 px the old akRight/akBottom would let the scroll box grow
       rightward over the new right-hand 3D ROTATION column (X = 610..970)
       whenever the tab resizes - pinned to the left edge, the box keeps
@@ -690,7 +826,7 @@ begin
     FTbEyeBrightness := AddTrackAt(tgEyeBrightness, 'Eye brightness', 0.1, 2.5, 0.05, GChaos.EyeBrightness, CTRL_X + CTRL_W - 200);
     FNextY := FNextY + 44;
 
-    { v0.5.0 layout fix - the left column is FULL (step filter / budget /
+    {   layout fix - the left column is FULL (step filter / budget /
       load / parts scroll / eye row already fill CTRL_X..CTRL_X+560), so
       the whole 3D ROTATION section moves into a RIGHT-hand column of its
       own (X = 610, width 360, starting at the tab's top Y = 12) instead
@@ -738,7 +874,7 @@ begin
     { Back into the left column's flow for whatever follows. }
     FNextY := LeftY;
 
-    { v0.5.0 layout fix - MOUTH FORCEFIELD moved out of the Mesh tab (the
+    {   layout fix - MOUTH FORCEFIELD moved out of the Mesh tab (the
       mesh tab now carries the parts scroll + right rotation column and
       had no room left) into the Face / Animation tab below BEHAVIOR;
       see there. Mouth Y / force / width tracks, their OnTrackChange
@@ -839,7 +975,7 @@ begin
     FIdleLifeCheck := AddCheck(tgIdleLife, 'Idle breathing & micro-glances', GChaos.IdleLifeMotion);
     FNaturalBlinkCheck := AddCheck(tgNaturalBlink, 'Natural random blinking', GChaos.NaturalBlinking);
 
-    { v0.5.0 layout fix - MOUTH FORCEFIELD lives HERE now (moved out of
+    {   layout fix - MOUTH FORCEFIELD lives HERE now (moved out of
       the Mesh tab, which the parts scroll + right rotation column fill
       completely): under BEHAVIOR is plenty of room. Mouth Y places the
       lip slit's height per .glb model (head vs. bust, uSpeechYOffset),
@@ -914,6 +1050,11 @@ begin
     AddSection('LIVE');
     FFpsLabel := AddLabel('Real FPS: -');
     FIdleLabel := AddLabel('Idle: -');
+    {   - Director Sidebar entry: opens / hides the dockable darkmode
+      direction panel. Placed at the System tab's end so the LIVE read-outs
+      stay at their familiar spot. }
+    AddSection('DIRECTOR');
+    AddButton('Director Sidebar', OnToggleSideBar);
 
     { ---- Tab 8: AI & Voice ---- }
     FCurrentTab := NewTab('AI & Voice');
@@ -931,14 +1072,14 @@ begin
       recognized text is never sent to the AI. }
     FMicLipSyncCheck := AddCheck(62, 'Mic Lip-Sync Only (OBS Mode)', False);
     FMicLipSyncCheck.OnChange := OnMicLipSyncToggle;
-    { v0.5.0 - LLM master switch: False drops chat requests before the
+    {   - LLM master switch: False drops chat requests before the
       HTTP client fires (offline demos never surface HTTP-429 quota
       errors); voice / direct speak stay fully functional. Persisted in
       ai.ini [AI] Enabled; applied to the avatar in ApplyAiSettingsToChaos
       and on every toggle here. Default ON. }
     FAiEnableCheck := AddCheck(63, 'Enable AI (LLM Chat)', True);
     FAiEnableCheck.OnChange := OnAiEnableToggle;
-    { v0.5.0 - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
+    {   - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
       (Mouth Y / Mouth force / Mouth width + Test TTS row): this tab stays
       about the pipeline / models, the mouth geometry tuning lives with
       the mesh now. }
@@ -979,7 +1120,7 @@ begin
     FDownloadPiperBtn.Width := 150;
     FDownloadPiperBtn.Text := 'Download Piper Voices';
     FDownloadPiperBtn.OnClick := OnDownloadPiperVoices;
-    { v0.5.0 layout cleanup: the third download button (Sherpa-ONNX
+    {   layout cleanup: the third download button (Sherpa-ONNX
       DLLs, release v1.13.8 assets) is removed - the DLLs ship inside
       the release, so the link had no audience. Download Vosk Models /
       Download Piper Voices stay. }
@@ -1000,6 +1141,49 @@ begin
     FPiperBrowseBtn.OnClick := OnBrowsePiper;
     FNextY := FNextY + 44;
     AddSection('AI ENDPOINT');
+    {   - provider preset ring (ai.ini [Preset_x]): the combo lists
+      every stored preset ('Name - Model' for readability), Save Preset
+      overwrites the selected entry with the endpoint edits below, New
+      clones the edits into a fresh entry, Delete removes the selected
+      one. Selecting an entry loads its BaseURL / API key / model into the
+      edits AND pushes them live - the endpoint fields below become a
+      view of the active preset. }
+    AddLabel('AI Preset:');
+    FAiPresetCombo := TComboBox.Create(Self);
+    FAiPresetCombo.Parent := FCurrentTab;
+    FAiPresetCombo.Position.X := CTRL_X;
+    FAiPresetCombo.Position.Y := FNextY;
+    FAiPresetCombo.Width := CTRL_W - 330;
+    FAiPresetCombo.Tag := 64;
+    FAiPresetCombo.OnChange := OnAiPresetComboChange;
+    FSavePresetBtn := TButton.Create(Self);
+    FSavePresetBtn.Parent := FCurrentTab;
+    FSavePresetBtn.Position.X := CTRL_X + CTRL_W - 320;
+    FSavePresetBtn.Position.Y := FNextY;
+    FSavePresetBtn.Width := 100;
+    FSavePresetBtn.Text := 'Save Preset';
+    FSavePresetBtn.OnClick := OnSavePresetClick;
+    FNewPresetBtn := TButton.Create(Self);
+    FNewPresetBtn.Parent := FCurrentTab;
+    FNewPresetBtn.Position.X := CTRL_X + CTRL_W - 214;
+    FNewPresetBtn.Position.Y := FNextY;
+    FNewPresetBtn.Width := 100;
+    FNewPresetBtn.Text := 'New';
+    FNewPresetBtn.OnClick := OnNewPresetClick;
+    FDeletePresetBtn := TButton.Create(Self);
+    FDeletePresetBtn.Parent := FCurrentTab;
+    FDeletePresetBtn.Position.X := CTRL_X + CTRL_W - 108;
+    FDeletePresetBtn.Position.Y := FNextY;
+    FDeletePresetBtn.Width := 100;
+    FDeletePresetBtn.Text := 'Delete';
+    FDeletePresetBtn.OnClick := OnDeletePresetClick;
+    FNextY := FNextY + 34;
+    { Auto failover: on HTTP 429 / quota exhaustion the client parks the
+      active preset for 5 minutes, switches to the next enabled preset
+      with a valid key (or a local Ollama endpoint) and retries the SAME
+      request once - the combo follows through OnPresetChanged. }
+    FAutoFailoverCheck := AddCheck(65, 'Auto-Switch Preset on Quota Limit (429)', True);
+    FAutoFailoverCheck.OnChange := OnAutoFailoverToggle;
     { Any OpenAI-compatible chat/completions endpoint. Defaults match an
       Ollama server on this machine. }
     AddLabel('AI Base URL:');
@@ -1104,6 +1288,13 @@ begin
     FLoadingAiSettings := True;
     try
       FillModelCombos;
+      {   - presets BEFORE LoadAiSettings: the avatar's AI client is
+        created on demand (empty endpoint first, LoadPresets fills the
+        ring AND activates the stored preset right away), so LoadAiSettings
+        and its EnsureAIClient below already see the active endpoint. }
+      if Assigned(GChaos) then
+        GChaos.EnsureAIClient('', '', '', '');
+      LoadAiPresets;
       LoadAiSettings;
       { NON-BLOCKING startup activation: the old TThread.Synchronize wrapper
         froze the MAIN thread while SetupPiperVoice loaded the ONNX model
@@ -1239,7 +1430,7 @@ begin
     FDirectStopBtn.Text := 'Stop';
     FDirectStopBtn.OnClick := OnDirectStop;
     FNextY := FNextY + 162;
-    { v0.5.0 cleanup: the six one-click preset buttons (Intro / GLaDOS
+    {   cleanup: the six one-click preset buttons (Intro / GLaDOS
       Roast / Aperture Lab / GPU Flex / System Status / CodeRage) are
       REMOVED - the Auto Demo Loop below already serves the same "instant
       voice demo without typing" need from a much richer line pool, and
@@ -1937,13 +2128,13 @@ begin
       begin
         { Speech forcefield mouth height: feeds uSpeechYOffset
           (-0.25 .. +0.35), the mouth zone's Y centre in the holo
-          shader - per-model fit for head vs. bust meshes. v0.5.0:
+          shader - per-model fit for head vs. bust meshes.  :
           lives in the Mesh tab's mouth row now (with force / width
           + Test TTS beside it). }
         GChaos.SpeechYOffset := v;
         FValLabels[tgSpeechYOffset].Text := 'Mouth Y: ' + FormatFloat('0.00', v);
       end;
-    { v0.5.0 - lip-slit forcefield pair: pure uniforms, applied on the
+    {   - lip-slit forcefield pair: pure uniforms, applied on the
       next frame; the Test TTS button in the same row lets the user see
       the effect while dragging. }
     tgMouthForce:
@@ -2367,8 +2558,23 @@ begin
   GChaos.SendToDisplay((Sender as TMenuItem).Tag);
 end;
 
+procedure TForm2.OnToggleSideBar(Sender: TObject);
+begin
+  {   - toggles the Director Sidebar through its own unit entry point:
+    first call creates the frameless darkmode panel, further calls show /
+  hide it (the state persists in ai.ini [Sidebar]). }
+  ToggleDirectorSideBar;
+end;
+
 procedure TForm2.OnFormShow(Sender: TObject);
 begin
+  {   - preset ring re-sync BEFORE the settings load: an automatic 429
+    failover may have switched providers while the panel was closed (the
+    client persists the switch, but the combo still shows the old pick).
+    RefreshAiPresetCombo re-selects the live active preset, then
+    LoadAiSettings fills the edits from the persisted endpoint. }
+  if Assigned(GChaos) and (GChaos.AIClient <> nil) then
+    RefreshAiPresetCombo;
   LoadAiSettings;
   ApplyAiSettingsToChaos;
 end;
@@ -2570,7 +2776,7 @@ begin
     eye-part combo). }
   SyncTrack(FTbEyeBrightness, GChaos.EyeBrightness, 'Eye brightness: ' + FormatFloat('0.00', GChaos.EyeBrightness));
   { Speech forcefield mouth height follows the preset-loaded value
-    (Mesh tab's mouth row since v0.5.0), together with the force /
+    (Mesh tab's mouth row since  ), together with the force /
     width pair - all three round-trip through the preset INI. }
   SyncTrack(FTbSpeechYOffset, GChaos.SpeechYOffset, 'Mouth Y: ' + FormatFloat('0.00', GChaos.SpeechYOffset));
   SyncTrack(FTbMouthForce, GChaos.MouthForce, 'Mouth force: ' + FormatFloat('0.00', GChaos.MouthForce));
@@ -2769,7 +2975,7 @@ begin
       FBaseUrlEdit.Text := Ini.ReadString('AI', 'BaseUrl', 'http://localhost:11434/v1/chat/completions');
       FModelEdit.Text := Ini.ReadString('AI', 'Model', 'llama3.2');
       FApiKeyEdit.Text := Ini.ReadString('AI', 'ApiKey', '');
-      { v0.5.0 - LLM master switch: default True (older ai.ini files without
+      {   - LLM master switch: default True (older ai.ini files without
         the key keep chat on); pushed onto the avatar right here so the
         AskAI guard is in effect before the first chat send. }
       if FAiEnableCheck <> nil then
@@ -2790,7 +2996,15 @@ begin
       OnAiSettingChange. ApplyAiSettingsToChaos follows right after in
       FormCreate and covers the toggle / pipeline side. }
     if Assigned(GChaos) then
+    begin
       GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+      {   - UI hook for automatic failover: the client queues this on
+        the main thread when a 429 switch happened, the combo + edits sync
+        through NotifyAiPresetChanged. Idempotent re-assignment, same
+        pattern as the event wiring inside EnsureAIClient. }
+      if GChaos.AIClient <> nil then
+        GChaos.AIClient.OnPresetChanged := NotifyAiPresetChanged;
+    end;
   finally
     FLoadingAiSettings := False;
   end;
@@ -2822,7 +3036,7 @@ begin
       Ini.WriteString('AI', 'Model', FModelEdit.Text);
     if FApiKeyEdit <> nil then
       Ini.WriteString('AI', 'ApiKey', FApiKeyEdit.Text);
-    { v0.5.0 - LLM master switch (AskAI guard); default True keeps older
+    {   - LLM master switch (AskAI guard); default True keeps older
       ai.ini files without the key on the chat path. }
     Ini.WriteBool('AI', 'Enabled', (FAiEnableCheck <> nil) and FAiEnableCheck.IsChecked);
     if FSystemPromptEdit <> nil then
@@ -2857,7 +3071,12 @@ begin
   { AI client on demand - INDEPENDENT of both voice toggles: text chat works
     with the whole audio stack off. }
   GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
-  { v0.5.0 - LLM master switch onto the avatar: False makes AskAI drop
+  {   - keep the failover notification wired after every (re)creation
+    of the client: EnsureAIClient may have created a fresh instance whose
+    OnPresetChanged is nil until this line runs. }
+  if GChaos.AIClient <> nil then
+    GChaos.AIClient.OnPresetChanged := NotifyAiPresetChanged;
+  {   - LLM master switch onto the avatar: False makes AskAI drop
     chat requests (offline demos, no HTTP-429 quota noise) while voice /
     direct speak keep working. }
   GChaos.AiEnabled := (FAiEnableCheck <> nil) and FAiEnableCheck.IsChecked;
@@ -2918,6 +3137,202 @@ begin
     TTS / Direct Speak keep working untouched. }
   if Assigned(GChaos) then
     GChaos.AiEnabled := FAiEnableCheck.IsChecked;
+end;
+
+{==============================================================================
+    - AI provider presets + automatic 429 failover (AI & Voice tab)
+==============================================================================}
+
+procedure TForm2.RefreshAiPresetCombo;
+var
+  I: Integer;
+  P: TYutaniAiPreset;
+begin
+  { Refill from the client's preset ring. FLoadingPresets suppresses the
+    combo's OnChange while the items / selection are assigned - those are
+    programmatic writes, not user picks. Entry text: 'Name - Model' (the
+    model is what distinguishes two presets on the same provider); every
+    entry carries its ring index in Items.Objects so handler lookups stay
+    stable even while the client's ActivePresetIndex changes. }
+  if (FAiPresetCombo = nil) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  FLoadingPresets := True;
+  try
+    FAiPresetCombo.Clear;
+    FAiPresetCombo.Items.BeginUpdate;
+    try
+      for I := 0 to GChaos.AIClient.PresetCount - 1 do
+      begin
+        P := GChaos.AIClient.GetPreset(I);
+        if not P.Enabled then
+          Continue;
+        if P.Model <> '' then
+          FAiPresetCombo.Items.AddObject(P.Name + ' - ' + P.Model, TObject(I))
+        else
+          FAiPresetCombo.Items.AddObject(P.Name, TObject(I));
+      end;
+    finally
+      FAiPresetCombo.Items.EndUpdate;
+    end;
+    { Select the active preset: the combo holds only ENABLED entries, so a
+      disabled active preset simply has no row - ItemIndex stays -1 and the
+      next manual pick takes over. }
+    for I := 0 to FAiPresetCombo.Items.Count - 1 do
+      if Integer(FAiPresetCombo.Items.Objects[I]) = GChaos.AIClient.ActivePresetIndex then
+      begin
+        FAiPresetCombo.ItemIndex := I;
+        Break;
+      end;
+  finally
+    FLoadingPresets := False;
+  end;
+end;
+
+procedure TForm2.LoadAiPresets;
+begin
+  { Startup pass: the client loads its preset ring from ai.ini (migration
+    of the legacy [AI] endpoint + the six default templates included) and
+    the combo mirrors it. The endpoint edits follow in LoadAiSettings - it
+    runs with FLoadingAiSettings already set, and its EnsureAIClient call
+    below re-applies whatever preset the client activated. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  GChaos.AIClient.LoadPresets(GetAiIniPath);
+  { Failover flag mirrors the loaded ini value into the checkbox (guard
+    set: the assignment fires OnAutoFailoverToggle, which would otherwise
+    re-save mid-load). }
+  FLoadingPresets := True;
+  try
+    if FAutoFailoverCheck <> nil then
+      FAutoFailoverCheck.IsChecked := GChaos.AIClient.AutoFailover;
+  finally
+    FLoadingPresets := False;
+  end;
+  RefreshAiPresetCombo;
+end;
+
+procedure TForm2.OnAiPresetComboChange(Sender: TObject);
+var
+  RingIndex: Integer;
+begin
+  { GUARD: the fill pass in RefreshAiPresetCombo assigns ItemIndex
+    programmatically - not a user pick, nothing to apply or save. }
+  if FLoadingPresets or FLoadingAiSettings then
+    Exit;
+  if (FAiPresetCombo.ItemIndex < 0) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  { Ring index from the row's Objects slot (the combo shows enabled
+    presets only, its ItemIndex is NOT the ring index). Activating pushes
+    BaseURL / key / model into the live client AND the endpoint edits
+    below - the edits are the active preset's view. }
+  RingIndex := Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex]);
+  if GChaos.AIClient.ActivatePreset(RingIndex) then
+  begin
+    FLoadingAiSettings := True;
+    try
+      FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+      FModelEdit.Text := GChaos.AIClient.Model;
+      FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+    finally
+      FLoadingAiSettings := False;
+    end;
+    { Persist the new active index right away: a crash before the next
+      SaveAiSettings must not lose the switch. }
+    if GChaos.AIClient <> nil then
+      GChaos.AIClient.SavePresets(GetAiIniPath);
+    SaveAiSettings;
+  end;
+end;
+
+procedure TForm2.OnSavePresetClick(Sender: TObject);
+begin
+  { Save Preset: the endpoint edits overwrite the selected preset; the
+    ini follows immediately. No combo rebuild needed - name and model may
+    have changed though, so refresh for the label. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if (FAiPresetCombo.ItemIndex >= 0) and
+     GChaos.AIClient.SavePresetFromCurrent(Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex])) then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+  end;
+end;
+
+procedure TForm2.OnNewPresetClick(Sender: TObject);
+begin
+  { New: a preset cloned from the endpoint edits (the user typically edits
+    URL / key / model first, then presses New to keep the previous preset
+    intact). The fresh entry becomes active; combo + ini follow. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if GChaos.AIClient.AddPresetFromCurrent >= 0 then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+  end;
+end;
+
+procedure TForm2.OnDeletePresetClick(Sender: TObject);
+var
+  RingIndex: Integer;
+begin
+  { Delete: removes the selected preset from the ring; the client keeps
+    the endpoint valid (next usable preset becomes active). Combo + ini
+    follow; the endpoint edits refresh through the change notification. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if FAiPresetCombo.ItemIndex < 0 then
+    Exit;
+  RingIndex := Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex]);
+  if GChaos.AIClient.DeletePreset(RingIndex) then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+    { The edits mirror whatever preset the client switched to (or the
+      untouched endpoint when the deleted one was not active). }
+    FLoadingAiSettings := True;
+    try
+      FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+      FModelEdit.Text := GChaos.AIClient.Model;
+      FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+    finally
+      FLoadingAiSettings := False;
+    end;
+  end;
+end;
+
+procedure TForm2.OnAutoFailoverToggle(Sender: TObject);
+begin
+  { GUARD: LoadAiPresets assigns the checkbox from the ini - not a user
+    toggle. }
+  if FLoadingPresets or FLoadingAiSettings then
+    Exit;
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  GChaos.AIClient.AutoFailover := FAutoFailoverCheck.IsChecked;
+  GChaos.AIClient.SavePresets(GetAiIniPath);
+end;
+
+procedure TForm2.NotifyAiPresetChanged(Sender: TObject; APresetIndex: Integer; const APresetName: string);
+begin
+  { Client callback after an AUTOMATIC failover switch (queued on the main
+    thread by the client): combo selection + endpoint edits follow the new
+    active preset, and the status label tells the user WHY the provider
+    changed (quota exhausted on the previous one). }
+  if (FAiPresetCombo = nil) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  RefreshAiPresetCombo;
+  FLoadingAiSettings := True;
+  try
+    FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+    FModelEdit.Text := GChaos.AIClient.Model;
+    FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+  finally
+    FLoadingAiSettings := False;
+  end;
+  if FVoiceStatusLbl <> nil then
+    FVoiceStatusLbl.Text := 'Quota limit hit - switched to preset: ' + APresetName;
 end;
 
 procedure TForm2.OnVoskComboChange(Sender: TObject);
@@ -3006,7 +3421,7 @@ begin
   ShellExecute(0, 'open', 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models', nil, nil, SW_SHOWNORMAL);
 end;
 
-{ v0.5.0: OnDownloadSherpaDlls is gone with its button - the
+{  : OnDownloadSherpaDlls is gone with its button - the
   sherpa-onnx DLLs ship inside the release, nothing to fetch. }
 
 procedure TForm2.OnAskSend(Sender: TObject);
@@ -3097,7 +3512,7 @@ begin
   end;
 end;
 
-{ v0.5.0: the six OnPreset* implementations are gone together with their
+{  : the six OnPreset* implementations are gone together with their
   buttons - the Auto Demo Loop's DEMO_LOOP_LINES pool serves the same
   instant-demo purpose. OnPresetGpu (BuildGpuStatsLine user) stays: the
   LIVE TEST row in the AI & Voice tab keeps its GPU stats sentence. }
@@ -3121,6 +3536,8 @@ begin
     without touching the current sentence. }
   if FDemoLoopTimer <> nil then
     FDemoLoopTimer.Enabled := (FDemoLoopCheck <> nil) and FDemoLoopCheck.IsChecked;
+  if FDemoLoopCheck.IsChecked then
+    OnDemoLoopTick(nil);
 end;
 
 procedure TForm2.OnDemoLoopTick(Sender: TObject);
@@ -3159,7 +3576,7 @@ begin
     at the first GL frame) and the particle count actually on the GPU right
     now. Both fall back to neutral wording while detection has not landed
     yet, so the preset never speaks an empty or broken sentence.
-    v0.5.0: its last caller (the Direct Speak preset button) is gone; the
+     : its last caller (the Direct Speak preset button) is gone; the
     function stays as the panel's live-stats sentence builder for future
     callers - dead-code-clean would lose the neutral-fallback wording. }
   GpuName := '';

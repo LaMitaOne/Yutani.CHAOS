@@ -149,6 +149,7 @@
         <DCCReference Include="Yutani.Audio.PiperTTS.pas"/>
         <DCCReference Include="Yutani.Audio.Vosk.pas"/>
         <DCCReference Include="Yutani.AI.Client.pas"/>
+        <DCCReference Include="uSidebar.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

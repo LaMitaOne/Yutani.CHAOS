@@ -6,7 +6,7 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, Winapi.Windows,
   Winapi.Messages, Winapi.DwmApi, FMX.Platform.Win, FMX.Types, FMX.Controls,
   FMX.Forms, FMX.Graphics, FMX.Skia, System.Skia, FMX.Utils, System.Math,
-  Yutani.Chaos.Skia.GPU, uControls;
+  Yutani.Chaos.Skia.GPU, uControls, uSidebar;
 
 type
   TForm1 = class(TForm)
@@ -25,6 +25,15 @@ type
     procedure RemoveTopmostHook;
     procedure HighlightTick(Sender: TObject);
     procedure OnHighlighterWake(Sender: TObject);
+    { - [open_controls] hook from the avatar: creates Form2 on first
+      use, then shows / foregrounds the settings panel. Runs on the main
+      thread (the AI client queues the command tags there). }
+    procedure OnOpenControlsRequest(Sender: TObject);
+    { - Director Sidebar (uSidebar): the sidebar's Settings button
+      fires this hook (uSidebar must not reference uControls directly - the
+      reverse uses would be a cycle), landing in the same create-or-front
+      routine as the avatar's [open_controls] command. }
+    procedure OnSideBarSettings(Sender: TObject);
     procedure OnHighlighterDraw(ASender: TObject; const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single);
     procedure SetupDwmPreview;
     procedure SendIconicThumbnail(Wnd: HWND; AMaxWidth, AMaxHeight: Integer);
@@ -184,8 +193,43 @@ begin
   FHighlightTick.OnTimer := HighlightTick;
   FHighlightTick.Enabled := True;
   FChaos.OnHighlighterWake := OnHighlighterWake;
+  {  - [open_controls]: the avatar fires this hook instead of
+    referencing Form2 directly (uControls already uses the GPU unit - a
+    direct reference would be a uses cycle). }
+  FChaos.OnOpenControls := OnOpenControlsRequest;
+  {  - Director Sidebar: the panel's Settings button opens Form2
+    through this hook; a stored SidebarOpen=1 restores the panel right at
+    startup (ShowDirectorSideBar creates it lazily on first use). }
+  OnDirectorSideBarSettings := OnSideBarSettings;
+  if DirectorSideBarOpenStored then
+    ShowDirectorSideBar;
 
   Self.OnShow := FormShow;
+end;
+
+procedure TForm1.OnOpenControlsRequest(Sender: TObject);
+begin
+  { Settings panel entry for the AI's [open_controls] command: create the
+    panel lazily on first use (Unit1 owns the Form2 var through uControls),
+    then show it or push an already-visible one back to the front. }
+  if Form2 = nil then
+    Form2 := TForm2.Create(Self);
+  if not Form2.Visible then
+    Form2.Show
+  else
+    Form2.BringToFront;
+end;
+
+procedure TForm1.OnSideBarSettings(Sender: TObject);
+begin
+  { - Director Sidebar's Settings button: identical create-or-front
+    routine as [open_controls], so both entry points behave the same. }
+  if Form2 = nil then
+    Form2 := TForm2.Create(Self);
+  if not Form2.Visible then
+    Form2.Show
+  else
+    Form2.BringToFront;
 end;
 
 procedure TForm1.OnHighlighterDraw(ASender: TObject; const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single);
@@ -364,6 +408,10 @@ begin
   FHighlightHost := nil;
   if Form2 <> nil then
     Form2.SaveSettingsIfBuilt;
+  { - Director Sidebar: persist geometry / mode / open flag and free
+    the panel while its controls are still intact (the avatar may already
+    be gone - the sidebar's poll tolerates that). }
+  ShutDownDirectorSideBar;
   if FChaos <> nil then
     FChaos.Active := False;
   FChaos := nil;
