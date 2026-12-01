@@ -19,10 +19,7 @@ The first Delphian lifeform :D
 Looking at this now…   
 those 4 days of fighting with compute shaders before seeing the first pixel were absolutely worth it.    
 (Now i wish I*d have an ai capable laptop :P)   
-     
-
-
-     
+           
 [Anime Head Base Mesh](https://sketchfab.com/3d-models/anime-head-base-mesh-58e291934379438584012d09faefedf6) by MarFab   
    
 Sample Videos:    
@@ -34,6 +31,10 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 ---
 
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
+
+<img width="806" height="28" alt="Unbenannt" src="https://github.com/user-attachments/assets/271c7644-1e9a-4945-b79e-e6a1d169f6dd" />
+      
+2 hours in despawned mode...
           
 ## ✨ Key Features      
     
