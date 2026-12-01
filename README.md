@@ -1,11 +1,11 @@
-# Yutani C.H.A.O.S. – GPU Edition  v0.50
+# Yutani C.H.A.O.S. – GPU Edition  v0.51
            
 > 😼😵‍💫 *Waves hand* — You want to click on that **⭐ Star** button... you really want to click on that star...       
 > *Damn, the Force doesn't work online :P*     
        
 **An ultra-lightweight, GPU-accelerated 3D holographic AI desktop companion written in Delphi (FireMonkey + Skia4Delphi + OpenGL 4.3 Compute Shaders).**
      
-Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows at **~150 MB RAM** with virtually zero system overhead—combining up to **2,000,000 real-time compute particles** with **offline speech recognition (Vosk STT)**, **neural text-to-speech (Piper / Sherpa-ONNX & SAPI)**, **autonomous moods**, and **interactive GPU touch effects**.      
+Unlike heavy Electron or game-engine overlays, Yutani C.H.A.O.S. GPU runs natively on Windows at ~150 MB RAM with minimal system overhead (~5% CPU/GPU on integrated graphics, 0% when despawned)—combining up to 2,000,000 real-time compute particles with offline speech recognition (Vosk STT), local neural text-to-speech (Piper / Sherpa-ONNX & SAPI), on-demand screen & webcam vision, autonomous subsumption instincts & moods, human-like Bézier mouse control, and interactive GPU touch effects.      
      
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani.CHAOS)  
      
@@ -23,6 +23,7 @@ those 4 days of fighting with compute shaders before seeing the first pixel were
 [Anime Head Base Mesh](https://sketchfab.com/3d-models/anime-head-base-mesh-58e291934379438584012d09faefedf6) by MarFab   
    
 Sample Videos:    
+v0.51: https://youtu.be/N22s--1QsDg   
 v0.50: https://www.youtube.com/shorts/C4r-Tecseok    
 v0.42: https://youtube.com/shorts/4EH4Bxa7Ly4      
 v0.41: https://youtube.com/shorts/KJQ-Pby8XWk     
@@ -41,10 +42,13 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
     
 - **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 7 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
 - **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com/LaMitaOne/Vosk4Delphi) speech-to-text, [`PiperTTS4Delphi`](https://github.com/LaMitaOne/PiperTTS4Delphi) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
-- **Autonomous AI & Living Expression:** Zero-dependency REST bridge for local LLMs (Ollama / LM Studio) or cloud APIs (`OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).   
+- **Autonomous AI & Living Expression:** Zero-dependency REST bridge with automatic multi-provider failover for local LLMs (`Ollama` / `LM Studio`) and cloud APIs (`Google Gemini`, `NVIDIA NIM`, `OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and expressive mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).
+- **Subsumption Instincts & System Senses (`Yutani.SystemSenses`):** Gives the avatar continuous low-level awareness of battery status, CPU/GPU load, time of day, open apps, and direct cursor pokes—triggering autonomous reactions, warnings, or sarcastic eye-poke defenses without burning API tokens when idle.
+- **On-Demand Screen & Webcam Vision + Human-Like Bézier Mouse Control:** Captures crisp full-resolution desktop screenshots (`1920px`) or live webcam frames (`BI_RGB`, `YUY2`, and `MJPG`) strictly on demand—never recording in the background—allowing the AI to inspect your screen, see you via camera, glance toward UI targets, and smoothly glide the cursor along curved Bézier trajectories to click elements (`[click: x, y]`).
+- **Dockable Edge Sidebar & Tabbed Runtime Cockpit (`uSidebar` & `uControls`):** Pairs a compact, dockable edge sidebar for quick chat, mood switching, presets, and feature toggles with a full tabbed runtime cockpit and persistent INI profiles (`ai.ini` & `heads/*.ini`) for API keys, custom system prompts, and low-end hardware tuning, plus a dependency-free Win32 `Shell_NotifyIconW` system tray menu (`uAppTray`).
 - **3D Mesh Loader & Presets:** Load custom `.glb` / `.obj` heads and inner cores with live X/Y/Z rotation sliders, eye part tagging, and persistent INI presets.  
 - **Multi-Monitor & Desktop Integration:** DPI-aware monitor switching, click-through topmost transparency, Skia desktop `AliveHighlighter`, and live Windows Taskbar / `Alt+Tab` hologram previews.     
-- **100% GPU Particle Simulation & Splatting:** Spring-damper physics, 3D perspective projection, normal-based rim lighting, volumetric depth shading, and soft radial glow splatting executed directly Inside OpenGL 4.3 Compute Shaders (`SSBO` + coherent `imageLoad`/`imageStore`).   
+- **100% GPU Particle Simulation & Splatting:** Spring-damper physics, 3D perspective projection, normal-based rim lighting, volumetric depth shading, and soft radial glow splatting executed directly inside OpenGL 4.3 Compute Shaders (`SSBO` + coherent `imageLoad`/`imageStore`).   
 - **Interactive 3D Cursor Force-Field (`MouseForceField`):** Passing the mouse cursor through the hologram radially displaces, swirls, and gently depresses particles in 3D depth before smoothly springing them back into shape—working seamlessly even in full click-through mode.
 - **Organic Liveliness (`IdleLifeMotion` & `NaturalBlinking`):** Combines global cursor tracking (`GetCursorPos`) with multi-frequency idle breathing drift, subtle saccadic micro-glances when the cursor is stationary, and randomized natural blink intervals with occasional double-blinks.   
 - **Zero-Dependency 3D Mesh Loader (`.glb` & `.obj`):** Parses binary glTF 2.0 scene hierarchies (`nodes` + `TRS`/`matrix` transforms), extracts normals, supports interactive per-part sub-mesh filtering (hair, eyes, glasses, armor, internal parts), body-part classification, and glTF morph targets / vertex-frame animations.   
@@ -55,8 +59,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 - **Anatomical Neck-Pivot & Mesh Orientation Control:** Smoothly tracks the cursor with spring-damped inertia and a `smoothstep` neck pivot—turning and nodding naturally while keeping shoulders steady, or switching to `0.00 (OFF)` for distortion-free rigid rotation on floating heads and skulls.    
 - **True Per-Pixel Desktop Transparency, Auto-Dim & DirtyRect Highlighter:** Renders premultiplied-alpha frames via zero-copy dual-PBO readback onto a borderless, transparent, click-through (`WS_EX_TRANSPARENT`) FireMonkey layered window with automatic hover dimming (`AutoDimOnHover`), interactive dragging, corner snapping, live avatar resizing, and a decoupled fullscreen Skia screen highlighter (`TAliveHighlighter`) with `DirtyRect` clipping (`0%` load when idle).   
 - **Per-Mesh Auto-Presets & Auto-Save on Exit:** Automatically saves and restores complete per-head setups (`heads/*.ini` + startup index) including outer & inner meshes, neck pivot, orientation, per-part colors/visibility, hologram style, appearance settings, feature toggles, avatar size, and screen position.   
-- **True `0%` CPU / GPU Despawn & Adaptive FPS:** Includes holographic top-to-bottom build-up (`Spawn`), gravity-driven tear-down (`Despawn` parking the overlay at `0.0–0.8%` CPU and `0%` GPU while keeping the OpenGL context warm), and automatic `ActiveTargetFPS` / `IdleTargetFPS` throttling.    
-- **Tabbed Runtime Control Panel & Native System Tray:** Features a compact, HD-screen-friendly tabbed cockpit (`uControls`) with individual toggles for every behavioral feature (`MouseForceField`, `IdleLifeMotion`, `NaturalBlinking`, `AutoDimOnHover`, `AdaptiveFPS`) for live profiling and low-end hardware tuning, plus a dependency-free Win32 `Shell_NotifyIconW` system tray menu (`uAppTray`).   
+- **True `0%` CPU / GPU Despawn & Adaptive FPS:** Includes holographic top-to-bottom build-up (`Spawn`), gravity-driven tear-down (`Despawn` parking the overlay at `0.0–0.8%` CPU and `0%` GPU while keeping the OpenGL context warm), and automatic `ActiveTargetFPS` / `IdleTargetFPS` throttling.   
     
 ---      
        
@@ -90,18 +93,22 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
      
 ## 🧩 Project Architecture     
     
-- `Yutani.Chaos.Skia.GPU.pas` — Offscreen OpenGL 4.3 context, compute shaders (`PARTICLE_SRC`, `HOLO_PARTICLE_SRC`, `CLEAR_SRC`, `BLUR_SRC`), dual-PBO readback, speech-reactive lip-slit forcefield, living eye blink/look-around, 3D mesh rotation, preset serialization, and `TSkChaos` component.
-- `Yutani.AI.Client.pas` — Asynchronous REST client for OpenAI-compatible LLMs (local Ollama / LM Studio or OpenRouter) with persistent `ai.ini` config and mood/gesture tag parsing (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).
+- `Yutani.Chaos.Skia.GPU.pas` — Offscreen OpenGL 4.3 context, compute shaders (`PARTICLE_SRC`, `HOLO_PARTICLE_SRC`, `CLEAR_SRC`, `BLUR_SRC`), dual-PBO readback, speech-reactive lip-slit forcefield, living eye blink/look-around, 3D mesh rotation, cursor touch/eye-poke detection, preset serialization, and `TSkChaos` component.
+- `Yutani.AI.Client.pas` — Asynchronous REST client for OpenAI-compatible LLMs (`Ollama`, `LM Studio`, `Google Gemini`, `NVIDIA NIM`, `OpenRouter`) with automatic multi-provider failover, multimodal vision support, persistent `ai.ini` presets, and action/mood tag parsing (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`, `[click: x, y]`, `[open_app: ...]`).
+- `Yutani.SystemSenses.pas` — Low-level subsumption awareness module polling battery status, CPU/GPU load, time of day, and active environment context for autonomous behavior without idle API usage.
+- `Yutani.Webcam.pas` — Lightweight native Win32 VFW (`avicap32`) webcam capture and live face/motion tracking unit supporting `BI_RGB`, `YUY2`, and `MJPG` formats plus on-demand snapshots.
 - `Yutani.Audio.Vosk.pas` — Native offline Speech-to-Text (`libvosk`) wrapper with real-time partial/final transcription, wake-word filtering, and microphone RMS lip-sync capture.
-- `Yutani.Audio.PiperTTS.pas` — Non-blocking neural Text-to-Speech (`Sherpa-ONNX` / Piper) wrapper with automatic Windows SAPI fallback and live voice amplitude output.
+- `Yutani.Audio.PiperTTS.pas` — Non-blocking neural Text-to-Speech (`Sherpa-ONNX` / Piper) wrapper with automatic Windows SAPI fallback, unsupported model architecture protection, and live voice amplitude output.
 - `Yutani.GPUInfo.pas` — Live GPU hardware detection and 15 ms OpenGL compute benchmark diagnostics.
 - `Yutani.MeshLoader.pas` — Zero-dependency `.glb` (glTF 2.0) and `.obj` parser with scene-graph transforms, sub-mesh filtering, normal calculation, and blend-shape support.
 - `Yutani.PhotoTo3D.pas` — 2D portrait-to-3D point-cloud pipeline with Sobel depth-gradient normals and hybrid stitching.
 - `uSkiaCustomThreadedBase.pas` — High-precision QPC background render thread with hybrid `Sleep`/spin-wait pacing, `RealFPS` counter, and Adaptive Idle-FPS controller.
 - `uSkiaAliveHighlighter.pas` — Organic Skia energy-trail screen highlighter driven directly from the overlay canvas.
+- `uSidebar.pas` — Compact, dockable edge sidebar for quick chat input, mood switching, presets, spawn/despawn, and live AI/STT/TTS toggles.
 - `uControls.pas` — Runtime-generated tabbed control form (`Appearance`, `Mesh`, `Photo`, `Face / Animation`, `AI & Voice`, `Direct Speak`, `Config`, `Info / Debug`).
 - `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.
-- `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with live Windows Taskbar / `Alt+Tab` DWM hologram previews.
+- `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with DPI-aware bounds protection, full-resolution on-demand screen capture, human-like Bézier cursor movement, and live Windows Taskbar / `Alt+Tab` DWM hologram previews.
+      
              
 
 🖥️ Finally, a real purpose for those tiny secondary screens built into laptops (ThinkBook Plus Gen3, ZenBook ScreenPad & co.)        
@@ -118,7 +125,20 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
 ---    
          
 ## 📝 Changelog       
-     
+    
+## v0.51    
+    
+- **Dockable Edge Sidebar (`uSidebar`):** Added a sleek, auto-hiding edge-docked sidebar with responsive single- and dual-column layouts, live chat/log history, quick toggles for **AI**, **STT**, **TTS**, **Mode**, **Screen**, **Cam**, **Follow**, **Glitch**, **Speaker**, and smooth despawn-move-respawn screen positioning & more.    
+- **(more todo)Webcam Vision & Local Real-Time Face Follow (`Yutani.Webcam`):** Zero-dependency Windows webcam capture (`avicap32`) featuring 100% local YCbCr skin-tone/motion centroid tracking so the hologram smoothly follows your face across the room without burning cloud tokens, plus on-demand webcam glances (*"schau mich an"* / *"look at me"* or the **Cam** button) and optional motion-triggered auto-watch.  
+- **On-Demand Screen Vision & Human-Like Bézier Cursor (`[click: x, y]`):** C.H.A.O.S. can now capture your desktop on demand (via voice keywords like *"schau mal"* / *"look at my screen"* / *"click on"* or the sidebar **Screen** button), analyze it via multimodal Vision LLMs (Gemini, Mistral/Pixtral, NVIDIA NIM), look toward the target, glide the mouse cursor along a natural, slightly curved Bézier trajectory with micro-jitter, and click it.  
+- **Subsumption Architecture & System Senses (`Yutani.SystemSenses`):** Zero-overhead local awareness of host hardware specs (CPU, RAM, GPU tier, battery/AC status, screen resolution, time of day, fullscreen detection, and active dev/3D tools like Delphi, Blender, OBS, VS Code, or Ollama) with instant local survival reflexes (critical battery / high load) and dry, context-aware startup greetings.   
+- **Interactive Touch & Eye-Poke Reactions:** Hovering or poking the hologram's face or eyes with the cursor triggers spontaneous, context-aware AI reactions after randomized dwell timers.   
+- **Alive Gaze, Randomized Head Gestures & Glitches:** Added idle wander gaze, randomized multi-step head shakes/nods, and a triggerable CRT/hologram glitch effect.
+- **AI Provider Presets & Auto-Failover:** Built-in one-click presets for **Ollama (Local)**, **Google Gemini**, **Mistral**, **NVIDIA NIM**, **Groq**, and **OpenRouter**, with automatic failover across configured providers when a rate limit or timeout hits.  
+- **Piper Multi-Speaker Selection & Split AI / Voice Tabs:** Added `Speaker ID` selection (auto-detecting `num_speakers` from `.onnx.json`), split the `AI & Voice` tab into dedicated **AI** and **Voice** tabs, and synced Darkmode / Cartoon styles to the tray menu.  
+   
+    
+         
 # v0.5.0 – The "Interactive Voice, AI & Touch" (or "I'm taking a break a few days") Update    
      
 Instead of actually taking a break, CHAOS just learned how to listen, think, talk back, blink, rotate in 3D, change its mood on its own.    
