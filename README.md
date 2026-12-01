@@ -11,9 +11,9 @@ Unlike heavy Electron or game-engine overlays, Yutani C.H.A.O.S. GPU runs native
      
       
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/259fb660-3919-4576-8c8f-2a39fddffe42" />
+        
+https://github.com/user-attachments/assets/a81039a5-1485-4653-b142-68930064a66d
      
-https://github.com/user-attachments/assets/ea00aa21-54c7-4403-a10e-86d1bb049e98
-
 The first Delphian lifeform :D    
             
 Looking at this now…   
@@ -74,7 +74,9 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 - **Mobile Version:** Trying to get it running on...old...phones :D.    
      
 ---     
-     
+    
+https://github.com/user-attachments/assets/ea00aa21-54c7-4403-a10e-86d1bb049e98
+      
 ## ⚡ Real-World Performance Benchmarks  
      
 Tested in transparent desktop overlay mode on Windows:  
