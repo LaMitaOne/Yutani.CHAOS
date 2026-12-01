@@ -150,6 +150,8 @@
         <DCCReference Include="Yutani.Audio.Vosk.pas"/>
         <DCCReference Include="Yutani.AI.Client.pas"/>
         <DCCReference Include="uSidebar.pas"/>
+        <DCCReference Include="Yutani.Webcam.pas"/>
+        <DCCReference Include="Yutani.SystemSenses.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>

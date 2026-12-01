@@ -4,7 +4,7 @@ unit Yutani.Audio.PiperTTS;
  *  Yutani.Audio.PiperTTS - Offline TTS (Piper/VITS via sherpa-onnx)
  *                           with automatic Windows SAPI fallback
  *------------------------------------------------------------------------------
- *  Version: 1.0
+ *  Version: 1.1
  *  Author : Lara Miriam Tamy Reschke / LamitaOne
  *
  *  Self-contained text-to-speech component for the Yutani avatar project.
@@ -647,6 +647,7 @@ begin
     except
       on E: Exception do
       begin
+        FOwner.FEngineKind := tekSapi;
         FOwner.DoFallback('sherpa bridge generate raised (' + E.Message + ') - falling back to Windows SAPI');
         GenerateFailed := True;
         RaiseGeneratedFailure := True; // route to SAPI below (avatar must stay audible)
@@ -1324,6 +1325,15 @@ var
 begin
   Result := False;
 
+  if (Pos('kitten', LowerCase(ExtractFileName(AModelPath))) > 0) or
+     (Pos('kitten', LowerCase(ExtractFileName(ExtractFileDir(AModelPath)))) > 0) then
+  begin
+    FEngineKind := tekSapi;
+    DoFallback(Format('Unsupported model architecture (%s): KittenTTS is not compatible with the Piper VITS bridge - falling back to Windows SAPI.', [ExtractFileName(AModelPath)]));
+    Exit;
+  end;
+
+
   if FEngineKind <> tekUninitialized then
   begin
     DoError('SetupPiperVoice called twice - create a new TYutaniPiperTTS ' + 'instance to change the voice.');
@@ -1371,6 +1381,16 @@ begin
   begin
     FEngineKind := tekSapi;
     Reason := Format('espeak-ng-data directory not found: %s', [AEspeakDataDir]);
+    DoFallback(Reason);
+    Exit;
+  end;
+
+  // --- reject unsupported non-Piper model architectures before calling C++ ---
+  if (Pos('kitten', LowerCase(ExtractFileName(AModelPath))) > 0) or
+     (Pos('kitten', LowerCase(ExtractFileName(ExtractFileDir(AModelPath)))) > 0) then
+  begin
+    FEngineKind := tekSapi;
+    Reason := Format('Unsupported model architecture (%s): KittenTTS models are not compatible with the Piper VITS bridge - falling back to Windows SAPI.', [ExtractFileName(AModelPath)]);
     DoFallback(Reason);
     Exit;
   end;

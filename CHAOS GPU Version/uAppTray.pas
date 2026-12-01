@@ -3,8 +3,9 @@ unit uAppTray;
 { Windows notification-area (tray) icon with a popup menu for the Yutani
   Chaos avatar.
 
-  - Right-click opens a menu: a "Mode" submenu with the five HoloStyle modes,
-    "Show controls" to surface Form2, and "Exit" to quit.
+  - Right-click opens a menu: a "Mode" submenu with the seven HoloStyle
+    modes (five classic looks plus Darkmode and Cartoon), "Show controls"
+    to surface Form2, and "Exit" to quit.
   - Left-click shows the controls form directly.
 
   FMX has no built-in TTrayIcon, so this wraps the Win32 Shell_NotifyIcon API
@@ -53,6 +54,11 @@ const
   IDM_MODE_CYBER = 1003;
   IDM_MODE_BLUEPRINT = 1004;
   IDM_MODE_SOLID = 1005;
+  {   v0.7 - the two late HoloStyle members (Ord 5 / 6, matching the
+    shader branches 5 / 6 in HOLO_PARTICLE_SRC) join the mode submenu so
+    the tray reaches the full style list the controls panel offers. }
+  IDM_MODE_DARKMODE = 1006;
+  IDM_MODE_CARTOON = 1007;
   IDM_CONTROLS = 1010;
   {   - Director Sidebar: toggles the dockable darkmode direction
     panel (uSidebar). 1020 keeps clear of the 10xx block and the 2000+
@@ -194,6 +200,12 @@ begin
   AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsCyberMatrix)), IDM_MODE_CYBER, PChar('Cyber Matrix'));
   AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsBlueprint)), IDM_MODE_BLUEPRINT, PChar('Blueprint'));
   AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsSolid)), IDM_MODE_SOLID, PChar('Solid'));
+  {   v0.7 - Darkmode / Cartoon close the mode submenu: their Ord values
+    (5 / 6) map straight onto the uHoloStyle shader branches, so the
+    check marks and the SetHoloStyle path work exactly like the five
+    classic entries. }
+  AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsDarkmode)), IDM_MODE_DARKMODE, PChar('Darkmode'));
+  AppendMenuW(hSub, MF_STRING or MenuCheck(Assigned(GChaos) and (GChaos.HoloStyle = hsCartoon)), IDM_MODE_CARTOON, PChar('Cartoon'));
   AppendMenuW(hXMenu, MF_POPUP or MF_STRING, hSub, PChar('Mode'));
   AppendMenuW(hXMenu, MF_STRING, IDM_CONTROLS, PChar('Show controls'));
   AppendMenuW(hXMenu, MF_STRING or MenuCheck(Assigned(GDirectorSideBar) and GDirectorSideBar.Visible), IDM_SIDEBAR, PChar('Director Sidebar'));
@@ -271,6 +283,15 @@ begin
     IDM_MODE_SOLID:
       if Assigned(GChaos) then
         GChaos.HoloStyle := hsSolid;
+    {   v0.7 - the two late style members ride the same
+      property-set path; SetHoloStyle is uniform-only, so switching from
+      the tray is as live as from the panel combo. }
+    IDM_MODE_DARKMODE:
+      if Assigned(GChaos) then
+        GChaos.HoloStyle := hsDarkmode;
+    IDM_MODE_CARTOON:
+      if Assigned(GChaos) then
+        GChaos.HoloStyle := hsCartoon;
     IDM_CONTROLS:
       begin
         if not Assigned(Form2) then

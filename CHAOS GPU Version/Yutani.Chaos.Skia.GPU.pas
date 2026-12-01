@@ -36,11 +36,11 @@ interface
 uses
   Winapi.Windows, Winapi.ShellAPI, System.SysUtils, System.Types, System.Classes,
   System.Math, System.Math.Vectors, System.UITypes, System.SyncObjs,
-  System.IniFiles, System.IOUtils, System.Generics.Collections,
-  System.Threading, System.StrUtils, FMX.Types, FMX.Controls, FMX.Graphics,
-  FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia, uSkiaCustomThreadedBase,
-  uSkiaAliveHighlighter, Yutani.MeshLoader, Yutani.PhotoTo3D,
-  Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo;
+  System.IniFiles, System.IOUtils, System.Generics.Collections, System.Threading,
+  System.StrUtils, FMX.Types, FMX.Controls, FMX.Graphics, FMX.Forms,
+  FMX.Platform.Win, FMX.Skia, System.Skia, uSkiaCustomThreadedBase,
+  uSkiaAliveHighlighter, Yutani.MeshLoader, Yutani.PhotoTo3D, Yutani.AI.Client,
+  Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam;
 
 const
   CHAOS_WIDTH = 236;
@@ -92,13 +92,11 @@ const
   GL_MAP_PERSISTENT_BIT = $0040;
   GL_MAP_COHERENT_BIT = $0080;
   GL_DYNAMIC_COPY = $88EA;
-
   { Monitor enumeration (value not exposed by Winapi.Windows): the
     primary flag of MONITORINFOEX.dwFlags. The SetWindowPos flags
     (SWP_NOSIZE / SWP_NOZORDER / SWP_NOACTIVATE) come from
     Winapi.Windows, which the unit already uses. }
   MONITORINFOF_PRIMARY = $00000001;
-
   {   - known-folder GUIDs for the [open_app:<name>] start-menu
     search (Winapi.ShellAPI does not export the Knownfolders.h constants):
     FOLDERID_Programs = %APPDATA%\Microsoft\Windows\Start Menu\Programs,
@@ -107,7 +105,6 @@ const
     (learn.microsoft.com/windows/win32/shell/knownfolderid). }
   FOLDERID_Programs: TGUID = '{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}';
   FOLDERID_CommonPrograms: TGUID = '{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}';
-
   { Visual style identifiers sent to the holo shader as uHoloStyle; the
     values must stay in sync with Ord(THoloStyle). }
   HOLO_STYLE_HOLOGRAM = 0;
@@ -115,18 +112,15 @@ const
   HOLO_STYLE_CYBER = 2;
   HOLO_STYLE_BLUEPRINT = 3;
   HOLO_STYLE_SOLID = 4;
-
   { Flag bit marking the inner brain-core layer of the volumetric style.
     The low nibble of Flags still carries the body-region id used for
     contour / circuit placement (1 head, 2 torso/neck, 3 arms, 4 legs). }
   PARTICLE_FLAG_INNER_CORE = $00000100;
-
   { Flag bit marking eye geometry (eyeball / sclera / iris meshes whose name
     contains "eye" but not "lash" / "brow"). The holo shader dims particles
     carrying this flag with uEyeOpeness so a blink reads as a smooth
     holographic fade instead of a geometric lid displacement. }
   PARTICLE_FLAG_EYE = $00000200;
-
   { Auto-dim on mouseover: alpha multiplier the avatar eases to while the
     cursor hovers its screen rect (0.22 keeps the avatar visible but easy
     to see through), and the interpolation speed in 1/s units. }
@@ -141,7 +135,6 @@ type
   TEyeState = (esOpen, esMid, esClosed);
 
   TEmotionMode = (emNeutral, emThinking, emHappy, emAlert);
-
   { Switchable material / colour mode for the hologram renderer. The five
     styles map 1:1 onto the uHoloStyle values the shader branches on.
     Two new members extend the tail (their Ord values 5 / 6 match the new
@@ -149,7 +142,6 @@ type
     full HDR glow kept for eyes / inner core / speech, hsCartoon =
     cel-shaded quantized lighting with an ink outline at grazing edges. }
   THoloStyle = (hsHologram, hsAndroidCircuit, hsCyberMatrix, hsBlueprint, hsSolid, hsDarkmode, hsCartoon);
-
   { Selectable touch effect style. The Ord values map 1:1 onto the
     uTouchEffectStyle values the holo shader branches on:
     0 = Forcefield (soft radial push, the original behaviour),
@@ -157,7 +149,6 @@ type
     2 = ColorFade (no displacement, colour blend into TouchEffectColor),
     3 = Ripple (soft concentric sine wave, Z displacement + shimmer). }
   TChaosTouchEffectStyle = (tesForcefield, tesGlow, tesColorFade, tesRipple);
-
   { Active particle source. The depth-map face is the legacy path; mesh,
     photo and hybrid route through the holo shader. }
   TChaosSource = (srcDepthMap, srcMesh, srcPhoto, srcHybrid);
@@ -175,14 +166,22 @@ type
   PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; stdcall;
 
   PFNGLDELETESHADERPROC = procedure(shader: Cardinal); stdcall;
-
+  {   - Paket B - touch poke zones: where the cursor rests on the avatar.
+    tzEye = the upper/middle eye band (a "poke in the eye"), tzFace =
+    anywhere else on the hologram face / body. }
+  TAvatarTouchZone = (tzFace, tzEye);
+  {   - Paket B - fired on the MAIN thread (TThread.Queue from the render
+    thread's touch accumulation) when the cursor has been resting on the
+    avatar long enough to trigger the AI: AZoneName is 'eye' or 'face',
+    ADurationSec the unbroken touch duration in seconds. The host wires
+    this to FAiClient.SendEvent; unassigned, the pokes stay unreported. }
+  TAvatarTouchedEvent = procedure(Sender: TObject; const AZoneName: string; ADurationSec: Double) of object;
   { Physical (device / pixel) bounds of one attached monitor plus its
     primary flag - what SendToDisplay snaps the host window onto. }
   TChaosDisplayInfo = record
     Bounds: TRect;
     Primary: Boolean;
   end;
-
   { MONITORINFOEXW for the EnumDisplayMonitors callback; TChaosDisplayInfo
     is the trimmed public view the panel consumes. }
   TMonitorInfoEx = record
@@ -244,7 +243,6 @@ type
   PFNGLBINDBUFFERPROC = procedure(target: Cardinal; buffer: Cardinal); stdcall;
 
   PFNGLBUFFERDATAPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; usage: Cardinal); stdcall;
-
   { glBufferStorage (GL 4.4): immutable storage, flags allow persistent mapping. }
 
   PFNGLBUFFERSTORAGEPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; flags: Cardinal); stdcall;
@@ -370,7 +368,26 @@ type
     FTouchEffectColor: TAlphaColor;
     FIdleLifeMotion: Boolean;
     FClickThrough: Boolean;
-    FLookTargetX, FLookTargetY: Single;
+    {   v0.7 - gaze model, layer 1 of 3: the cursor ANCHOR in look units.
+      While MouseFollow is on it carries the live pointer (±1.2 / ±0.9,
+      see RenderEffect); while it is off the wander state machine
+      (FWander*) eases it through the full-screen radius -0.90..+0.90 /
+      -0.65..+0.65. Renamed from FLookTarget*: the name now says what it
+      is (an anchor), not what consumes it. }
+    FCursorLookX, FCursorLookY: Single;
+    {   - Webcam face-follow blend (render thread): 0..1 weight eased at
+      ~2.2/s while the webcam runs, FaceFollowEnabled is on, a face is
+      tracked AND the cursor has rested for > 0.35 s ("the mouse is not
+      actively moving"); at weight 1 the face anchor owns the cursor
+      anchor below. When any of the four conditions drops the weight fades
+      back out and the cursor / wander tracking resumes without a snap -
+      the same soft crossfade idea as FGazeOverrideActive, but anchored in
+      layer 1 so the saccade life keeps riding on top (a continuous
+      LookAtNormalized park would freeze it). FFaceTarget* hold the last
+      valid face aim so the RELEASE fade mixes from the face position back
+      to the fresh cursor / wander value instead of snapping. }
+    FFaceFollowBlend: Single;
+    FFaceTargetX, FFaceTargetY: Single;
     FCurrentMeshFile: string;
     FCurrentPhotoFile: string;
     { While a preset applies, mesh (re)loads must not trigger the automatic
@@ -448,15 +465,40 @@ type
     { Idle-life state: a resting cursor (or MouseFollow off) must not freeze
       the avatar. FMouseStillTimer counts the seconds the cursor stayed
       within 2 px (mouse sampling jitter tolerance); past 1.4 s FIdleBlend
-      crossfades the multi-sinus head drift in. FSaccadeTimer paces
-      unregular fixation changes - mostly tiny micro-saccades, occasionally
-      a distinct sideways "thinking" glance. The rolled offsets are chase
-      targets for FSaccadeSmoothX/Y, which ease toward them at 10/s so the
-      head (eyes included - they rotate rigidly with it) glides into the
-      new fixation instead of snapping within a single frame. }
+      crossfades the multi-sinus head drift in.
+        v0.7 - the gaze model is now THREE cleanly separated layers:
+      (1) the cursor anchor FCursorLookX/Y above, (2) the saccade OFFSET
+      layer here - FSaccadeTargetX/Y are the freshly rolled fixation
+      targets, FSaccadeX/Y the values eased toward them at 10/s so the
+      head (eyes included - they rotate rigidly with it) glides into a
+      new fixation instead of snapping within a single frame, and
+      FSaccadeBurstLeft paces the 2-3-look mini-bursts while the avatar
+      tracks the cursor - and (3) the AI override target FGazeTarget* on
+      top. MouseFollow ON: the bursts stay inside a ±0.18 radius around
+      the cursor, so the avatar follows the pointer but looks ALIVE
+      around it instead of glued to it like a laser dot. MouseFollow
+      OFF: the wander state machine (FWander*) drives the anchor through
+      wide swings, fast 2-4-look saccade series and rest pauses, while
+      this layer keeps small micro-jolts. }
     FSaccadeTimer: Single;
-    FSaccadeOffsetX, FSaccadeOffsetY: Single;
-    FSaccadeSmoothX, FSaccadeSmoothY: Single;
+    FSaccadeTargetX, FSaccadeTargetY: Single;
+    FSaccadeX, FSaccadeY: Single;
+    FSaccadeBurstLeft: Integer;
+    {   v0.7 - MouseFollow-off wander ("free scanning") state machine,
+      rendered thread side: FWanderMode 0 = slow wide swing across
+      quadrants, 1 = fast saccade series, 2 = rest pause;
+      FWanderModeTimer counts the current phase down;
+      FWanderSaccadeLeft holds the series' remaining looks;
+      FWanderSpeed is the phase's chase-rate factor (0.7..1.3 of the
+      base 4.5/s for swings, ~2.5..4.0 for the snappy series looks);
+      FWanderTargetX/Y is the anchor's chase target inside the
+      full-screen radius (-0.90..+0.90 X, -0.65..+0.65 Y). All re-rolled
+      from Random like the rest of the idle life. }
+    FWanderMode: Integer;
+    FWanderModeTimer: Single;
+    FWanderSaccadeLeft: Integer;
+    FWanderSpeed: Single;
+    FWanderTargetX, FWanderTargetY: Single;
     FLastCursorPos: TPoint;
     FMouseStillTimer: Single;
     FIdleBlend: Single;
@@ -497,6 +539,12 @@ type
       (uses cycle), so the host form wires this to its own create-and-show
       routine for Form2. }
     FOnOpenControls: TNotifyEvent;
+    {   v0.7 - despawn-completion hook: fires on the MAIN thread
+      (TThread.Queue from the render thread's csFading -> csFinished
+      transition) right after the despawn scanline completed - the
+      sidebar's Despawn -> move -> Spawn relocation sequencing hangs
+      off it instead of polling. }
+    FOnDespawnComplete: TNotifyEvent;
     FEmotionMode: TEmotionMode;
     FAccentColor, FEyeColor, FMouthColor, FFaceColor: TAlphaColor;
     { Alive highlighter entity (organic light-snake overlay) drawn on top of
@@ -575,6 +623,16 @@ type
     FRimLightStrength: Single;
     FHoloAlpha: Single;
     FJitterAmount: Single;
+    {   v0.7 - visible glitch burst: TriggerGlitch arms FGlitchAmount at
+      1.0 and the render thread decays it linearly to 0 over
+      FGlitchDuration seconds (UpdateGlitch); the value is uploaded as
+      uGlitch every holo frame and drives the shader's scanline slice
+      jumps / accent flicker / particle spikes. 0 = off (the shader's
+      > 0.01 gate then costs nothing). UI-thread writes are plain Single
+      assignments, the decay is render-thread only - the same ownership
+      split the look override uses. }
+    FGlitchAmount: Single;
+    FGlitchDuration: Single;
     FInnerCore: Boolean;
     { Custom inner core / brain mesh, loaded independently of the outer
       cloud. BuildMeshTargets appends its points inside the head while
@@ -650,6 +708,9 @@ type
     FLocP_TrigY, FLocP_TrigX: Integer;
     FLocH_HoloStyle, FLocH_ParticleSize, FLocH_GlowIntensity: Integer;
     FLocH_RimLightStrength, FLocH_Alpha, FLocH_Jitter: Integer;
+    {   v0.7 - location of the glitch burst strength (uGlitch, 0..1,
+      decays over TriggerGlitch's duration; 0 = off). }
+    FLocH_Glitch: Integer;
     FLocH_FaceColor, FLocH_AccentColor: Integer;
     { Locations of the facial-animation uniforms: uMouthOpen drives the
       mouth-jaw deformation, uEyeOpeness the eye dim-blink; uHeadCenter /
@@ -697,6 +758,27 @@ type
       the pipeline's own events marshal into it. }
     FAIClient: TYutaniAIClient;
     FVoicePipeline: TYutaniVoicePipeline;
+    {   - Zero-dependency webcam module (Yutani.Webcam): hidden 1x1 VFW
+      capture window on its own worker thread. FaceFollowEnabled + the
+      tracking snapshot drive the render-thread gaze layer
+      (UpdateWebcamFaceGaze), CaptureFrameBase64 feeds the multimodal AI
+      turns ("look at me" phrases, sidebar Cam button, auto-watch glance).
+      Created in the constructor, released in the destructor (Stop is
+      thread-safe and joins the worker before anything is freed). }
+    FWebcam: TYutaniWebcam;
+    {   - Auto AI cam glance state (persisted by the controls panel in
+      ai.ini [Webcam]): when AutoCamWatchEnabled is True, the HOST's
+      one-second timer (Unit1) counts AutoCamWatchIntervalSec down and
+      sends a webcam snapshot as an [internal event] ONLY when the webcam
+      reported real room motion (MotionDelta) - API quota saver. Pure
+      state storage: the timer lives on the host form. }
+    FAutoCamWatchEnabled: Boolean;
+    FAutoCamWatchIntervalSec: Integer;
+    {   - set at the START of the destructor (before the webcam is shut
+      down / freed): the background capture threads of AskAIWithWebcam
+      re-check it right before touching FWebcam, shrinking the
+      shutdown-race window to a single field read. }
+    FWebcamShutdownIssued: Boolean;
     {   - LLM master switch (default True): while False, AskAI drops
       incoming chat requests BEFORE touching the client, so offline demos
       never surface HTTP-429 quota errors. SpeakVoice / Direct Speak stay
@@ -725,6 +807,15 @@ type
     FShakeOscAmp: Single;
     FShakeOscTime: Double;
     FShakeOscDur: Double;
+    {   v0.7 - organic shake character: every [shake] start re-rolls the
+      oscillator's frequency (2.1 + Random * 0.8 Hz), the start direction
+      (+1 / -1, multiplying BOTH the sinus and the opening kick) and the
+      vertical nick share for the FGestureVelY impulse, so no two shakes
+      look identical. Amplitude (0.42 + Random * 0.22) and duration
+      (0.95 + Random * 0.35 s) re-roll in ApplyHeadGesture. Render-thread
+      side like the whole oscillator. }
+    FShakeOscFreq: Double;
+    FShakeOscDir: Single;
     { ----   - AI autonomy: confirmation engine + look overrides --------
       Generic confirmation engine: a critical / system-near action id plus
       its argument parked until the user repeats one of the explicit
@@ -740,16 +831,20 @@ type
       talking: HandleVoiceTtsEnd flips it back and runs QuitAfterDespawn,
       so Application.Terminate never cuts the speech off mid-sentence. }
     FCloseAfterSpeak: Boolean;
-    { KI-gesteuerte Blickrichtung: [look_left] / [look_right] / [look_up] /
-      [look_down] oversteer the gaze for ~3 seconds, [look_user] returns to
-      the mouse / user tracking immediately. FLookOverrideActive is the 0..1
-      crossfade the render thread eases (attack AND release ~2.5/s, so the
-      override blends in softly and fades back to tracking the same way);
-      FLookOverrideTimer counts the remaining hold seconds; FLookOverrideX/Y
-      carry the commanded direction (±1 / 0, scaled like FLookTarget). }
-    FLookOverrideActive: Single;
-    FLookOverrideTimer: Single;
-    FLookOverrideX, FLookOverrideY: Single;
+    {   v0.7 - AI gaze override target (layer 3 of the gaze model):
+      [look_left] / [look_right] / [look_up] / [look_down] park a
+      direction pre-scaled to the strong 2.2 / 1.5 look units (so the
+      gesture reads beyond the tracking rail), LookAtNormalized parks a
+      precise clamped -1..1 screen-area target that maps 1:1; both hold
+      for FGazeOverrideTimer seconds, [look_user] releases immediately.
+      FGazeOverrideActive is the 0..1 crossfade the render thread eases
+      (attack AND release ~2.5/s, so the override blends in softly and
+      fades back to tracking the same way). Writes arrive on the main
+      thread - plain Single assignments, atomic like the old
+      look-override fields, a torn frame merely softens one blend. }
+    FGazeOverrideActive: Single;
+    FGazeOverrideTimer: Single;
+    FGazeTargetX, FGazeTargetY: Single;
     { Subtile Stimmungs-Akzente: while a mood is active the holo shader tints
       ONLY the eyes, the mouth-slit speech wave and the rim light toward a
       mood colour (uMoodAccentTint) for ~4 seconds; FMoodTintStrength eases
@@ -768,6 +863,43 @@ type
       running pipeline, with changed paths tears it down and rebuilds. }
     FActiveVoskModelDir: string;
     FActivePiperVoice: string;
+    { ----   - Paket B: system senses + avatar touch poke ------------------
+      FSystemSenses is the subsumption stack (battery / RAM / CPU reflexes,
+      hardware class, process watchdog, AI context snapshot), polled from
+      RenderEffect on the render thread at the senses' own intervals (the
+      object locks itself, several calls cost ~0 % CPU). FSensesContextSec
+      paces the SystemContext refresh to every full minute, FStartupGreeted
+      makes the one-time startup greeting fire exactly once per PROCESS
+      (not per respawn), FStartupGreetAtMS stamps when the greeting may
+      run (2.5 s after the first rendered frame - the GL init / forming
+      animation gets the CPU to itself first). }
+    FSystemSenses: TYutaniSystemSenses;
+    FSensesContextSec: Double;
+    FStartupGreeted: Boolean;
+    FStartupGreetAtMS: UInt64;
+    {   - Paket B - touch poke accumulation (render thread, beside the
+      touch force field): FMouseOverAvatar is True while the cursor rests
+      inside the avatar's screen rect AND touch effects are active; the
+      unbroken duration is FTouchDurationSec, re-rolled per touch-in;
+      FNextTouchTriggerSec is the randomized threshold (2.0 + R * 3.5 s)
+      and FTouchCooldownUntilMS the >= 15 s cooldown after a fired event
+      so the AI never gets poked-spam. FMouseNormX/Y carry the cursor's
+      position relative to the control centre (-1..+1) for the eye-zone
+      classification. }
+    FMouseOverAvatar: Boolean;
+    FTouchDurationSec: Double;
+    FNextTouchTriggerSec: Double;
+    FTouchCooldownUntilMS: UInt64;
+    FMouseNormX: Single;
+    FMouseNormY: Single;
+    {   - Paket B - the main-thread hook the render thread's touch trigger
+      fires (TThread.Queue): the host form wires it to the AI client's
+      SendEvent. }
+    FOnAvatarTouched: TAvatarTouchedEvent;
+    {   - Paket B - pending Piper speaker id: stored for the NEXT pipeline
+      build (SetVoiceSpeakerId / VoiceSpeakerId); the live pipeline's own
+      SpeakerId property is the authoritative value while one exists. }
+    FPendingSpeakerId: Integer;
     { ---- Info / Debug live log ------------------------------------------------
       Ring-buffered, FDebugLogLock-guarded log lines the panel's Info / Debug
       tab shows. AppendDebugLog is called from the render thread (GPU init),
@@ -793,6 +925,17 @@ type
     procedure HandleAIThinking(Sender: TObject);
     procedure HandleAIActionTag(Sender: TObject; const ATag: string);
     procedure HandleAIResponse(Sender: TObject; const ASpokenText: string);
+    {   - Paket B: render-thread poll of the subsumption stack at its own
+      intervals: refreshes the AI client's SystemContext once per minute
+      and queues a reflex event (BATTERY_CRITICAL, HIGH_LOAD, ...) to the
+      main thread through SendAiEvent when a state change came back. }
+    procedure PollSystemSenses(ADeltaTime: Double);
+    {   - Paket B: touch poke accumulator (render thread): counts the
+      unbroken cursor-on-avatar duration, classifies the eye zone from the
+      normalised cursor position and queues OnAvatarTouched to the main
+      thread once the randomized trigger threshold is reached (cooldown
+      15-20 s). Reset on leaving the avatar. }
+    procedure UpdateTouchPoke(ADeltaTime: Double; const ALocal: TPointF; AInsideControl: Boolean);
     { Strips every bracketed action tag ([nod] ... [alert]) from anywhere in
       the text so the TTS never speaks them; ARemoved lists them for the log. }
     function StripActionTags(const AText: string; out ARemoved: string): string;
@@ -823,6 +966,30 @@ type
     procedure UpdateLipSync(ADeltaTime: Double);
     procedure UpdateGestureSprings(ADeltaTime: Double);
     procedure ApplyHeadGesture(const ATag: string);
+    {   v0.7 - gaze wander state machine (render thread): advances the
+      MouseFollow-off phases (slow wide swing / fast saccade series /
+      rest) and eases the cursor anchor FCursorLookX/Y toward the
+      wander target at the phase's own speed factor. }
+    procedure UpdateWanderGaze(ADeltaTime: Double);
+    {   - Webcam face-follow gaze layer (render thread): reads the webcam's
+      single-lock tracking snapshot once per frame and eases the cursor
+      ANCHOR toward the mirrored face position while FaceFollowEnabled,
+      a face is tracked and the mouse has rested for > 0.35 s - the
+      FaceNormX/Y values use exactly the normalized -1..1 units the
+      LookAtNormalized override understands, but ride in layer 1 so the
+      saccade / idle life keeps playing on top of the tracked face. The
+      4.5/s neck-pivot filter below plus the webcam's own EMA make the
+      head follow the user gently. }
+    procedure UpdateWebcamFaceGaze(DeltaTime: Double; AMouseIdle: Boolean);
+    {   v0.7 - re-rolls the next wander phase: ~40 % wide swings (target
+      in the opposite quadrant, 0.7..1.3x chase speed), ~35 % fast
+      2-4-look saccade series (0.35..0.85 s spacing, snappy chase),
+      ~25 % rest pauses. }
+    procedure RollNextWanderMode;
+    {   v0.7 - per-frame glitch decay (render thread): eases FGlitchAmount
+      linearly from 1.0 to 0 over FGlitchDuration; snaps to 0 below
+      0.01 so the shader gate reads exactly "off". }
+    procedure UpdateGlitch(ADeltaTime: Double);
     { ----   - AI autonomy: confirmation engine, look override, mood ---- }
     { Parks a critical action for confirmation, stamps the expiry tick and
       asks the question through the voice pipeline (main thread). }
@@ -860,6 +1027,13 @@ type
       engine per side), disabling stops feeding that side. }
     procedure SetVoiceTtsEnabled(const Value: Boolean);
     procedure SetVoiceSttEnabled(const Value: Boolean);
+    {   - Paket B - speaker id / count plumbing for the VoiceSpeakerId and
+      VoiceSpeakerCount properties: the id writes through to the live
+      pipeline (and the pending value for the next build), the count reads
+      the pipeline's num_speakers (1 while no pipeline exists). }
+    function GetVoiceSpeakerId: Integer;
+    procedure SetVoiceSpeakerId(const Value: Integer);
+    function GetVoiceSpeakerCount: Integer;
     procedure UploadTrigUniforms(ALocY, ALocX: Integer);
     procedure SetHoloStyle(const Value: THoloStyle);
     procedure SetStepFilter(const Value: Integer);
@@ -911,6 +1085,8 @@ type
     procedure SetParticleBudget(const Value: Cardinal);
     procedure SetNeckPivotRatio(const Value: Single);
     procedure SetMouseFollow(const Value: Boolean);
+    { Clamps the auto-cam-glance interval into the spec'd 15..300 s window. }
+    procedure SetAutoCamWatchIntervalSec(const Value: Integer);
     procedure SetStayOnTop(const Value: Boolean);
     procedure SetClickThrough(const Value: Boolean);
     { Drag session management: enabling drag drops click-through and takes
@@ -1098,8 +1274,22 @@ type
       the pipeline; otherwise the status returns to Idle after the
       gestures. }
     procedure AskAI(const AText: string);
+    {   - Webcam vision trigger detection ("schau mich an", "guck mich an",
+      "sieh mich an", "look at me", "who am i", "wie sehe ich aus", ...):
+      True for chat / voice turns that want the user SEEN. AskAI routes
+      exactly those turns through AskAIWithWebcam instead of the plain
+      text request. Public so the sidebar / panel could screen their own
+      text against the same phrase list. }
+    function WantsWebcamVision(const AText: string): Boolean;
+    {   - On-demand webcam vision turn: captures one webcam frame in the
+      background (the camera starts for the snapshot and stops right
+      after - pure on-demand blinks the LED only for the picture) and
+      sends text + image through the AI client's SendPromptWithScreenshot
+      on the MAIN thread. A failed capture ('') degrades to the plain
+      AskAsync request, so the question is still answered without eyes. }
+    procedure AskAIWithWebcam(const AText: string);
     { Live voice / AI state for the panel's status label (Idle / Listening /
-      Thinking / Speaking / Fallback: ...). }
+    Thinking / Speaking / Fallback: ...). }
     property VoiceStatusText: string read FVoiceStatusText;
     { ---- Info / Debug live log (panel's Info / Debug tab) ---------------
       Thread-safe append with a [HH:NN:SS] timestamp; the panel polls
@@ -1137,11 +1327,42 @@ type
     property VoiceSttEnabled: Boolean read FVoiceSttEnabled write SetVoiceSttEnabled;
     property VoicePipeline: TYutaniVoicePipeline read FVoicePipeline;
     property AIClient: TYutaniAIClient read FAIClient;
+    {   - The zero-dependency webcam module (local face tracking + on-demand
+      snapshots). Exposed for the controls panel (Face Follow checkbox,
+      Test Cam Snap button, auto-glance flags) and the host form (sidebar
+      Cam hook, auto-watch timer). The render thread only reads the
+      single-lock FaceSnapshot - all methods are thread-safe. }
+    property Webcam: TYutaniWebcam read FWebcam;
+    {   - Auto AI Cam Glance master switch + interval (seconds, clamped
+      15..300 on write, default 60): stored here so the panel and the
+      host timer share one truth; Unit1's one-second countdown timer
+      reads both and sends the webcam glance only on detected motion. }
+    property AutoCamWatchEnabled: Boolean read FAutoCamWatchEnabled write FAutoCamWatchEnabled;
+    property AutoCamWatchIntervalSec: Integer read FAutoCamWatchIntervalSec write SetAutoCamWatchIntervalSec;
+    {   - Paket B - Piper speaker selection, forwarded to the live voice
+      pipeline (multi-speaker VITS voices): writes are clamped to the
+      model's num_speakers and stored for the NEXT pipeline build, reads
+      fall back to the stored value while no pipeline exists. The panel's
+      Speaker ID spinner / the sidebar popup drive this live. }
+    property VoiceSpeakerId: Integer read GetVoiceSpeakerId write SetVoiceSpeakerId;
+    {   - Paket B - speaker count of the loaded piper voice (from its
+      .onnx.json sidecar, default 1) - the panel clamps its Speaker ID
+      spinner against this. }
+    property VoiceSpeakerCount: Integer read GetVoiceSpeakerCount;
     {   - LLM master switch: False makes AskAI ignore incoming chat
       requests (offline demos without HTTP-429 quota noise); voice /
       direct speak are unaffected. Mirrors the panel's "Enable AI (LLM
       Chat)" checkbox, persisted in ai.ini [AI] Enabled. }
     property AiEnabled: Boolean read FAiEnabled write FAiEnabled default True;
+    {   - Paket B - the subsumption stack (Layer 0-2 system senses).
+      Read-only for the host: polling happens automatically inside
+      RenderEffect; the host may call BuildAiContextSnapshot / read the
+      properties (IsUserInFullscreen, BatteryPercent, ...) any time. }
+    property SystemSenses: TYutaniSystemSenses read FSystemSenses;
+    {   - Paket B - main-thread hook fired when the cursor has been
+      resting on the avatar long enough (zone 'eye' or 'face', duration in
+      seconds). Wire to FAiClient.SendEvent; unassigned stays silent. }
+    property OnAvatarTouched: TAvatarTouchedEvent read FOnAvatarTouched write FOnAvatarTouched;
     { Explicit pipeline activation entry point for the panel: sets the
       pending flag and immediately tries SetupVoicePipeline with the given
       model paths (empty strings fall back to what the INI last stored),
@@ -1179,6 +1400,47 @@ type
       into the confirmation engine. Called from HandleAIActionTag (main
       thread, TThread.Queue context) and tolerant to unknown tags. }
     procedure HandleAICommandTag(const ATag: string);
+    {   - Paket 5 - [click: x, y] handler: parses the AI's normalized
+      0..1000 target, aims the gaze (LookAtNormalized) and launches the
+      human-Bezier cursor glide on a background thread. Main thread part
+      of the two-step click pipeline. }
+    procedure HandleClickCommand(const AArg: string);
+    {   - Paket 5 - background thread body for the cursor glide: moves
+      the mouse pointer along a slightly curved quadratic Bezier from the
+      current position to (ATargetX/ATargetY) over ~AMoveMs with micro
+      jitter and ease-out deceleration, then fires the physical left
+      click. Runs OUTSIDE the main thread - SetCursorPos / mouse_event
+      are plain WinAPI calls, safe without FMX. }
+    procedure RunBezierCursorGlide(ATargetX, ATargetY: Integer; AMoveMs: Integer = 500);
+    {   - Paket B - internal event sender (MAIN thread): forwards
+      AEventText to the AI client as SendEvent (the '[internal event] '
+      turn), gated on AiEnabled AND IsConfigured, and refreshes the senses
+      context first so the model sees the CURRENT snapshot. Public because
+      Unit1's OnAvatarTouched routes its poke text through this ONE gated
+      path (AI off -> the event is simply logged and dropped). }
+    procedure SendAiEvent(const AEventText: string; AWake: Boolean = False);
+    {   - Paket B - one-time startup greeting (2.5 s after the first
+      frame, once per PROCESS - FStartupGreeted latches): asks the AI for
+      a short in-character hello with a witty remark on the
+      [SYSTEM_SENSES] hardware / uptime / unusual time of day. Public so
+      the host could trigger it manually (e.g. a tray entry). }
+    procedure SendStartupGreeting;
+    {   v0.7 - visible glitch burst: arms the uGlitch shader uniform at
+      full strength; horizontal scanline slice jumps, accent-colour /
+      brightness strobe and single-particle spikes decay over
+      ADurationSec seconds. Pure uniform path - no rebuild, no forming
+      restart - and safe from the UI thread (the render thread owns the
+      decay, Single writes are assignment-atomic). The sidebar's Glitch
+      button routes here. }
+    procedure TriggerGlitch(ADurationSec: Single = 0.45);
+    {   v0.7 - AI gaze target: parks a normalized screen-area target
+      (Clamp -1.0 .. 1.0, mapped 1:1 into look units - unlike [look_*]
+      which pre-scales its directions to 2.2 / 1.5 so the gesture reads)
+      and holds it for ADurationSec seconds while the render thread's
+      FGazeOverrideActive crossfade eases it in / back out. The next AI
+      step will route a [look_at:x,y] tag straight into this entry
+      point. Callable from the UI thread like the command tags. }
+    procedure LookAtNormalized(AX, AY: Single; ADurationSec: Single = 2.5);
     property State: TChaosState read FState;
     property MouthState: TMouthState read FMouthState write SetMouthState;
     property EyeState: TEyeState read FEyeState write SetEyeState;
@@ -1285,7 +1547,11 @@ type
     { Custom core mesh placement and density. Scale shrinks the loaded
       points around the head centre, OffsetY shifts them vertically so a
       brain sits inside the cranium, Budget caps how many core points are
-      emitted. Each change rebuilds the combined cloud. }
+      emitted. Scale / OffsetY retarget the live core slice instantly
+      (UpdateInnerCoreTargets rewrites only TX/TY/TZ + flags the deferred
+      SSBO upload - no cloud rebuild, no forming restart; the procedural
+      inner layer ignores both knobs, its 0.55 shrink lives in the
+      shader), Budget still needs the re-parse rebuild. }
     property InnerCoreScale: Single read FInnerCoreScale write SetInnerCoreScale;
     property InnerCoreOffsetY: Single read FInnerCoreOffsetY write SetInnerCoreOffsetY;
     property InnerCoreBudget: Cardinal read FInnerCoreBudget write SetInnerCoreBudget;
@@ -1369,6 +1635,11 @@ type
       the AI asks for the settings panel; the host form (Unit1) wires
       this to create / show / foreground Form2. }
     property OnOpenControls: TNotifyEvent read FOnOpenControls write FOnOpenControls;
+    {   v0.7 - UI hook: fires on the main thread when the despawn
+      animation completed (the csFading -> csFinished transition), right
+      after the control hid itself. The sidebar's MoveAvatarTo sequences
+      Despawn -> move -> Spawn through it, non-blocking. }
+    property OnDespawnComplete: TNotifyEvent read FOnDespawnComplete write FOnDespawnComplete;
     { Auto-dim on mouseover: eases the avatar's alpha multiplier toward
       AUTO_DIM_ALPHA while the cursor is over the control's screen rect and
       back to full when it leaves. Works through GetCursorPos, so it also
@@ -1377,7 +1648,6 @@ type
   end;
 
 implementation
-
 { ---- Background voice-init serializer (unit-level, deliberately OUTSIDE
   TSkChaos) ---------------------------------------------------------------
   ActivatePendingVoiceAsync runs the piper ONNX load on a TTask thread while
@@ -1391,7 +1661,6 @@ implementation
 var
   VoiceInitLock: TObject = nil;
   VoiceInitShuttingDown: Boolean = False;
-
 { ----   - SHGetKnownFolderPath import ------------------------------------
   Shell32 exports it since Vista, but the older Winapi.ShellAPI translation
   units do not declare it (the newer ones gate the declaration behind
@@ -1403,16 +1672,15 @@ var
   on BOTH the success and the failure path. }
 
 function SHGetKnownFolderPath(const rfid: TGUID; dwFlags: DWORD; hToken: THandle; out ppszPath: PWideChar): HResult; stdcall; external 'Shell32.dll' name 'SHGetKnownFolderPath';
+
 procedure CoTaskMemFree(pv: Pointer); stdcall; external 'Ole32.dll' name 'CoTaskMemFree';
 
 const
   { PARTICLE_SRC: per-particle update + single-pixel premultiplied splat.
-
     Each invocation advances one particle (spring toward target, gravity
     fall while despawning) and splats a core+glow kernel into uOutput.
     Compositing keeps rgb <= a so the transparent desktop window never
     floods alpha.
-
     State machine mirrors the CPU build-up:
       uState=0 Forming:  particle visible only when tgt.y <= uBuildScanY.
       uState=1 Active:   hover drift around target.
@@ -1432,7 +1700,8 @@ const
     // project3D - rotate the head around the neck pivot (uPivotY) toward the
     // cursor with mild perspective; smoothstep fades rotation below the pivot
     // so the shoulders stay still.
-    'vec2 project3D(vec3 p) {'#10 + '  float pivotY = uPivotY;'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 + '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 + '  float z2 = py * sx + z1 * cx;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 + ''#10 +
+    'vec2 project3D(vec3 p) {'#10 + '  float pivotY = uPivotY;'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 +
+    '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 + '  float z2 = py * sx + z1 * cx;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 + ''#10 +
     // toScreenFloat - offset projected coords to pixel space (viewport-center origin).
     'vec2 toScreenFloat(vec2 p2) {'#10 + '  return vec2(p2.x + uResolution.x * 0.5,'#10 + '              p2.y + uResolution.y * 0.5);'#10 + '}'#10 + ''#10 +
     // rand - cheap deterministic hash for per-particle randomness.
@@ -1468,7 +1737,12 @@ const
     // Particle pool in a std430 SSBO; uOutput is the RGBA8 splat target.
     'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
     // CPU uniforms: timing, resolution, state machine, look/pivot, style, palette.
-    'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 + 'uniform vec4  uFaceColor;'#10 + 'uniform vec4  uAccentColor;'#10 +
+    'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 +
+    //   v0.7 - glitch burst strength (0 = off, 1 = full): while it decays
+    // the shader tears the cloud into horizontal scanline bands that jump
+    // sideways, rides an accent-colour / brightness strobe and spikes
+    // random particles; at 0 the gate below costs nothing.
+    'uniform float uGlitch;'#10 + 'uniform vec4  uFaceColor;'#10 + 'uniform vec4  uAccentColor;'#10 +
     // Touch force field: uMouseLocal is the cursor in buffer coordinates,
     // (-9999, -9999) while it is outside the control so the radius test
     // below never fires; uMouseVel is its smoothed velocity in buffer
@@ -1647,15 +1921,21 @@ const
 // edge at dist == radius; inside this branch dist < radius already
 // holds because the smoothstep envelope above is > 0.
     '            if (uTouchEffectStyle == 0) {'#10 + '              float falloff = pow(max(1.0 - dist / radius, 0.0), 1.5);'#10 + '              stiff *= (1.0 - 0.88 * falloff);'#10 + '              damp *= (1.0 - 0.55 * falloff);'#10 + '              vel.xy += touchDir * falloff * 1800.0 * dt;'#10 + '              vel.xy += uMouseVel * falloff * 3.5 * dt;'#10 + '              vel.z += falloff * 320.0 * dt;'#10 +
-// Style 3 (Ripple): a tuned harmonic sine wave around the cursor -
-// wider rings (freq 0.26), faster phase (7.5 rad/s) - displaces the
-// cloud clearly but stays a wave, never a push: the impulses are
-// purely harmonic, and the spring itself yields softly inside the
-// influence (stiff -65 %, damp -35 % at the centre) so the rings
-// travel through the cloud instead of fighting the return spring.
-// touchRippleGlow rides the same wave for the brightness shimmer
-// in the splat section below.
-    '            } else if (uTouchEffectStyle == 3) {'#10 + '              float wave = sin(dist * 0.26 - uTime * 7.5);'#10 + '              float ring = wave * touchInfluence;'#10 + '              stiff *= (1.0 - 0.65 * touchInfluence);'#10 + '              damp  *= (1.0 - 0.35 * touchInfluence);'#10 + '              vel.xy += touchDir * ring * 1150.0 * dt;'#10 + '              vel.z  += ring * 850.0 * dt;'#10 + '              touchRippleGlow = (0.5 + 0.5 * wave) * touchInfluence;'#10 + '            }'#10 + '          }'#10 +
+// Style 3 (Ripple): an organically warped harmonic wave around the
+// cursor - not a sterile circle anymore. The polar angle around the
+// cursor drives two counter-rotating harmonics (3rd and 5th order,
+// phase speeds +2.3 / -1.7 rad/s - no common period, so the pattern
+// never repeats visibly) whose sum modulates the effective radius by
+// up to +-7 px; the wave then reads dist + warp (freq eased 0.26 ->
+// 0.25, phase 7.5 -> 7.2 so the wobble stays smooth at the touch
+// border) and the wavefronts wobble irregularly while they travel
+// outward. The impulses stay purely harmonic (never a push), and the
+// spring itself yields softly inside the influence (stiff -65 %, damp
+// -35 % at the centre) so the rings travel through the cloud instead
+// of fighting the return spring. touchRippleGlow rides the same warped
+// wave for the brightness shimmer in the splat section below.
+    '            } else if (uTouchEffectStyle == 3) {'#10 + '              float angle = atan(diff.y, diff.x);'#10 + '              float warp = sin(angle * 3.0 + uTime * 2.3) * 4.5 + cos(angle * 5.0 - uTime * 1.7) * 2.5;'#10 + '              float wave = sin((dist + warp) * 0.25 - uTime * 7.2);'#10 + '              float ring = wave * touchInfluence;'#10 + '              stiff *= (1.0 - 0.65 * touchInfluence);'#10 + '              damp  *= (1.0 - 0.35 * touchInfluence);'#10 +
+    '              vel.xy += touchDir * ring * 1150.0 * dt;'#10 + '              vel.z  += ring * 850.0 * dt;'#10 + '              touchRippleGlow = (0.5 + 0.5 * wave) * touchInfluence;'#10 + '            }'#10 + '          }'#10 +
 // Styles 1 (Glow) and 2 (ColorFade) deliberately leave position and
 // velocity untouched - no displacement at all; they act purely on
 // brightness / colour in the splat section below via
@@ -1682,6 +1962,17 @@ const
     '      pos += hover * dt;'#10 + '    }'#10 + '    pos += vec3(rand(float(idx) + uTime) - 0.5,'#10 + '                rand(float(idx) * 1.7 + uTime) - 0.5,'#10 + '                rand(float(idx) * 2.3 + uTime) - 0.5) * uJitter;'#10 + '    if (uHoloStyle == 2) {'#10 + '      pos += vec3(rand(float(idx) * 0.5 + uTime * 0.7) - 0.5,'#10 + '                  rand(float(idx) * 0.9 + uTime * 0.5) - 0.5, 0.0) * 0.9;'#10 + '    }'#10 + '  }'#10 +
 // Write back position and velocity.
     '  P[idx].px = pos.x; P[idx].py = pos.y; P[idx].pz = pos.z;'#10 + '  P[idx].vx = vel.x; P[idx].vy = vel.y; P[idx].vz = vel.z;'#10 + '  if (!visible) return;'#10 + ''#10 +
+//   v0.7 - glitch burst: while uGlitch > 0.01 the cloud tears into
+// horizontal scanline bands. The band index
+// floor(tgt.y * 0.14 + floor(uTime * 28.0)) re-seeds every ~36 ms, and
+// two independent hashes give each band its jump direction and its
+// +-18..40 px amplitude (both scaled by uGlitch, so the tearing fades
+// out with the decay instead of snapping off). The fast brightness
+// strobe (glitchFlick) and the rare single-particle spikes
+// (glitchSpike, ~1.5 % of the cloud per re-seed) are consumed by the
+// colour section below. center.x shifts BEFORE the cull / splat below,
+// so the whole particle kernel jumps with its band.
+    '  float glitchFlick = 0.0;'#10 + '  float glitchSpike = 0.0;'#10 + '  if (uGlitch > 0.01) {'#10 + '    float band = floor(tgt.y * 0.14 + floor(uTime * 28.0));'#10 + '    center.x += (rand(band * 1.37 + 11.0) * 2.0 - 1.0) * mix(18.0, 40.0, rand(band * 2.91 + 7.0)) * uGlitch;'#10 + '    glitchFlick = 0.5 + 0.5 * sin(uTime * 47.0 + band * 3.1);'#10 + '    glitchSpike = step(0.985, rand(float(idx) * 3.7 + floor(uTime * 28.0)));'#10 + '  }'#10 + ''#10 +
 // Project to screen and cull particles outside the viewport.
     '  vec3 normal = decodeNormal(P[idx].pad0, P[idx].pad1);'#10 +
 // Project to screen and cull particles outside the viewport. p2/center
@@ -1709,7 +2000,7 @@ const
 // $FF with a non-white RGB; anything else falls back to uFaceColor.
 // Speaking mouth particles drift toward the accent colour in step with
 // the speech pulse.
-    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 +// '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
+    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 + // '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
 //   - subtile mood accents: ONLY the eye particles, the mouth-slit
 // speech wave and (further below) the rim light drift toward the mood
 // colour. The tint amount is capped at uMoodTintStrength (0 when no mood
@@ -1772,7 +2063,14 @@ const
 // already carries uRimLightStrength and may exceed 1). Eyes and speech
 // particles are excluded here - they already took their tint above, so
 // nothing double-blends.
-    '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
+    '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 +
+//   v0.7 - glitch colour ride: the accent-colour strobe and the
+// brightness surge scale with the decaying uGlitch, and the rare
+// glitchSpike particles get their own short glow burst (added AFTER the
+// style branches so every style glitches identically). At uGlitch <=
+// 0.01 both glitchFlick and glitchSpike are 0, so this block is an
+// exact no-op and costs nothing.
+    '  if (uGlitch > 0.01) {'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, 0.45 * uGlitch * glitchFlick);'#10 + '    baseIntensity *= 1.0 + 1.3 * uGlitch * glitchFlick;'#10 + '    baseIntensity += glitchSpike * 2.4 * uGlitch;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
 // Touch effects on brightness: Style 1 (Glow) lifts the luminance
 // softly inside the influence radius (1.0 + influence-scaled boost);
 // Style 3 (Ripple) adds the subtle shimmer riding its sine wave.
@@ -1785,8 +2083,6 @@ const
 // inner-core particles take theirs from uInnerAppearance.z.
     '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 +
     '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '      if (a <= 0.004) continue;'#10 + '      vec4 src = vec4(col.rgb * a, a);'#10 + '      vec4 dst = imageLoad(uOutput, px);'#10 + '      float outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '      vec3 outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
-
-
 
 //==============================================================================
 // Construct / Destroy
@@ -1824,10 +2120,21 @@ begin
     not fire on frame one; the blend starts at 0 so a forming avatar eases
     into its idle drift instead of snapping. The cursor seed is invalid, so
     the first real sample counts as fresh movement. Mouse force starts
-    disabled (outside), velocity at rest. }
+    disabled (outside), velocity at rest.
+      v0.7 - the gaze model's fresh fields start inert: no burst running,
+    the wander machine parks in a rest pause with a short timer (the
+    first free-scanning phase rolls within a second of MouseFollow going
+    off) and its target at the centre, the AI override holds nothing. }
   FSaccadeTimer := 1.0 + Random * 1.5;
-  FSaccadeOffsetX := 0;
-  FSaccadeOffsetY := 0;
+  FSaccadeTargetX := 0;
+  FSaccadeTargetY := 0;
+  FSaccadeBurstLeft := 0;
+  FWanderMode := 2;
+  FWanderModeTimer := 0.6 + Random * 0.8;
+  FWanderSaccadeLeft := 0;
+  FWanderSpeed := 1.0;
+  FWanderTargetX := 0;
+  FWanderTargetY := 0;
   FLastCursorPos := Point(-99999, -99999);
   FMouseStillTimer := 0;
   FIdleBlend := 0;
@@ -1975,6 +2282,17 @@ begin
   FVoiceSttEnabled := False;
   FPendingVoiceActivation := False;
   FVoiceStatusText := 'Idle';
+  {   - webcam: the module itself is cheap (locks + events, no device is
+    touched until Start) so it always exists; FaceFollowEnabled /
+    AutoCamWatch state arrive from ai.ini through ApplyAiSettingsToChaos /
+    the panel toggles. Face-follow blend starts detached (0). }
+  FWebcam := TYutaniWebcam.Create;
+  FAutoCamWatchEnabled := False;
+  FAutoCamWatchIntervalSec := 60;
+  FFaceFollowBlend := 0;
+  FFaceTargetX := 0;
+  FFaceTargetY := 0;
+  FWebcamShutdownIssued := False;
   FGestureVelX := 0;
   FGestureVelY := 0;
   FGestureOffsetX := 0;
@@ -1982,17 +2300,26 @@ begin
   FShakeOscAmp := 0;
   FShakeOscTime := 0;
   FShakeOscDur := 0;
-  {   - confirmation engine + look override + mood accents start inert:
+  {   v0.7 - organic shake character starts at the old fixed values
+    (2.5 Hz, +1 direction); the first real [shake] re-rolls both. }
+  FShakeOscFreq := 2.5;
+  FShakeOscDir := 1.0;
+  {   - confirmation engine + gaze override + mood accents start inert:
     no pending action, gaze fully on the normal tracking, tint strength 0
     keeps the preset colours untouched. }
   FPendingActionId := '';
   FPendingActionArg := '';
   FPendingExpireTick := 0;
   FCloseAfterSpeak := False;
-  FLookOverrideActive := 0;
-  FLookOverrideTimer := 0;
-  FLookOverrideX := 0;
-  FLookOverrideY := 0;
+  FGazeOverrideActive := 0;
+  FGazeOverrideTimer := 0;
+  FGazeTargetX := 0;
+  FGazeTargetY := 0;
+  {   v0.7 - glitch burst starts disarmed; the default duration matches
+    TriggerGlitch's parameter so a zero-length call can never divide by
+    zero in UpdateGlitch. }
+  FGlitchAmount := 0;
+  FGlitchDuration := 0.45;
   FMoodAccentTint := $FF00BFFF;
   FMoodTintStrength := 0;
   FMoodTintTimer := 0;
@@ -2001,8 +2328,10 @@ begin
   { Eye / hover state: eyes start centred, the hover alpha multiplier starts
     fully visible, both auto-dim and highlighter mouse-follow opt in from
     the UI / presets. }
-  FSaccadeSmoothX := 0;
-  FSaccadeSmoothY := 0;
+  FSaccadeX := 0;
+  FSaccadeY := 0;
+  FCursorLookX := 0;
+  FCursorLookY := 0;
   FCurrentHoverAlphaMul := 1.0;
   FAutoDimOnHover := False;
   FHighlightFollowMouse := False;
@@ -2017,6 +2346,23 @@ begin
   FGpuRecommendedParticles := 0;
   FActiveVoskModelDir := '';
   FActivePiperVoice := '';
+  {   - Paket B: system senses stack (created here, polled from the render
+    thread in RenderEffect; the object owns its interval timers and locks
+    itself), touch poke state starts cold (cursor outside, threshold
+    pre-rolled so the first touch-in counts toward a fresh random trigger)
+    and the pending speaker id starts at the first voice. }
+  FSystemSenses := TYutaniSystemSenses.Create;
+  FSensesContextSec := 0;
+  FStartupGreeted := False;
+  FStartupGreetAtMS := 0;
+  FMouseOverAvatar := False;
+  FTouchDurationSec := 0;
+  FNextTouchTriggerSec := 2.0 + Random * 3.5;
+  FTouchCooldownUntilMS := 0;
+  FMouseNormX := 0;
+  FMouseNormY := 0;
+  FOnAvatarTouched := nil;
+  FPendingSpeakerId := 0;
   AppendDebugLog('TSkChaos created - GL context + GPU detection pending');
   FDataLock := TCriticalSection.Create;
   try
@@ -2069,6 +2415,23 @@ begin
   end;
   FreeAndNil(FVoicePipeline);
   FreeAndNil(FAIClient);
+  {   - webcam first, before the locks below die: ShutdownAndWait flags the
+    module, waits for in-flight capture sessions (the background "look at
+    me" / auto-glance threads bracket themselves with BeginSession /
+    EndSession), Stop disconnects the driver and JOINS the worker thread.
+    After this no callback can reference the avatar's webcam any more. }
+  FWebcamShutdownIssued := True;
+  if FWebcam <> nil then
+  begin
+    FWebcam.ShutdownAndWait(4500);
+    FWebcam.Stop;
+  end;
+  FreeAndNil(FWebcam);
+  {   - Paket B: the senses stack is a plain TObject with no threads -
+    freeing it right after the pipeline / client is safe; a queued
+    TThread.Queue callback may still reference Self, but those guards
+    (csDestroying) ran before inherited destroyed the component. }
+  FreeAndNil(FSystemSenses);
   inherited;
   FreeAndNil(FDepthMap);
   FreeAndNil(FHighlighter);
@@ -2076,7 +2439,6 @@ begin
   FreeAndNil(FDebugLog);
   FreeAndNil(FDebugLogLock);
 end;
-
 {==============================================================================
   Info / Debug live log
 ==============================================================================}
@@ -2151,7 +2513,6 @@ begin
     TMonitor.Exit(FDebugLogLock);
   end;
 end;
-
 {==============================================================================
   AI client + voice pipeline integration
 ==============================================================================}
@@ -2197,10 +2558,95 @@ begin
     EnsureAIClient('', '', '', '');
   if FAIClient = nil then
     Exit;
+  {   - Webcam vision trigger (voice AND chat, one place): "schau mich an",
+    "guck mich an", "sieh mich an", "look at me", "who am i", "wie sehe
+    ich aus" ... route the turn through AskAIWithWebcam - the camera takes
+    exactly one snapshot (starting/stopping on demand, LED blinks for the
+    picture only) and the text goes out together with the image as a
+    multimodal SendPromptWithScreenshot request. A failed capture degrades
+    to the plain text path inside. }
+  if WantsWebcamVision(AText) then
+  begin
+    AskAIWithWebcam(AText);
+    Exit;
+  end;
   FVoiceStatusText := 'Thinking';
   AppendDebugLog('AI request: "' + Copy(Trim(AText), 1, 120) + '" (model: ' + FAIClient.Model + ')');
   FAIClient.AskAsync(AText);
   NotifyActivity;
+end;
+
+function TSkChaos.WantsWebcamVision(const AText: string): Boolean;
+const
+  {   - on-demand cam phrases (voice + chat trigger, spec list plus the
+    natural companions). Substring match on the lower-cased text, exactly
+    like the sidebar's screen-vision detector - STT output and typed chat
+    are plain prose and a word-boundary check would miss 'an?' or 'mir,'. }
+  PHRASES: array[0..9] of string = ('schau mich an', 'guck mich an', 'sieh mich an', 'schau in die kamera', 'guck in die kamera', 'siehst du mich', 'look at me', 'look at the camera', 'who am i', 'wie sehe ich aus');
+var
+  XLow: string;
+  I: Integer;
+begin
+  XLow := LowerCase(Trim(AText));
+  for I := Low(PHRASES) to High(PHRASES) do
+    if Pos(PHRASES[I], XLow) > 0 then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TSkChaos.AskAIWithWebcam(const AText: string);
+begin
+  {   - multimodal webcam turn. The capture (camera start -> one fresh
+    frame -> stop, up to ~3.5 s on a cold driver) must never block the
+    main thread, so it runs on an anonymous thread; the AI request itself
+    is marshalled back through TThread.Queue so the client sees exactly
+    the same (main-thread) calling convention as AskAsync turns. The
+    queue closure re-reads the GLOBAL avatar (GChaos, nil'ed early in the
+    host's FormDestroy) instead of the captured Self, so a shutdown can
+    never fire the request into a half-destroyed avatar. }
+  AppendDebugLog('AI request routed through webcam vision: "' + Copy(Trim(AText), 1, 90) + '"');
+  FVoiceStatusText := 'Cam glance...';
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Img: string;
+    begin
+      Img := '';
+      if (FWebcam <> nil) and (not FWebcamShutdownIssued) then
+        Img := FWebcam.CaptureFrameBase64(640);
+      TThread.Queue(nil,
+        procedure
+        begin
+          if FWebcamShutdownIssued or (csDestroying in ComponentState) or Application.Terminated then
+            Exit;
+          if FAIClient = nil then
+            EnsureAIClient('', '', '', '');
+          if (FAIClient = nil) or (not FAiEnabled) then
+            Exit;
+          if Img <> '' then
+          begin
+            if FSystemSenses <> nil then
+              FAIClient.SystemContext := FSystemSenses.BuildAiContextSnapshot(FGpuCaps);
+            FVoiceStatusText := 'Thinking';
+            FAIClient.SendPromptWithScreenshot(AText, Img);
+            NotifyActivity;
+          end
+          else
+          begin
+            AppendDebugLog('webcam snapshot failed - falling back to plain text request');
+            FVoiceStatusText := 'Thinking';
+            FAIClient.AskAsync(AText);
+            NotifyActivity;
+          end;
+        end);
+    end).Start;
+end;
+
+procedure TSkChaos.SetAutoCamWatchIntervalSec(const Value: Integer);
+begin
+  { Spec window 15..300 s (default 60); the host's countdown timer picks
+    the change up on its next one-second tick. }
+  FAutoCamWatchIntervalSec := EnsureRange(Value, 15, 300);
 end;
 
 procedure TSkChaos.SpeakVoice(const AText: string);
@@ -2244,6 +2690,213 @@ begin
   FMouthOpen := 0.0;
   FVoiceStatusText := 'Idle';
   NotifyActivity;
+end;
+{==============================================================================
+    - Paket B: system senses, startup greeting, avatar touch poke
+==============================================================================}
+
+procedure TSkChaos.SendAiEvent(const AEventText: string; AWake: Boolean);
+begin
+  {   - Paket B: internal event bridge (MAIN thread - the render thread
+    queues every call here through TThread.Queue). Refreshes the senses
+    context first so the model answers against the CURRENT snapshot, then
+    forwards the text through the client's SendEvent (the '[internal
+    event] ' prefix marks the turn as a sensor reading). Gated on the LLM
+    master switch and IsConfigured - an unconfigured / disabled setup
+    simply swallows the event (logged so a silent greeting is diagnosable).
+    AWake=True additionally flags the avatar as busy (thinking status) -
+    used by the startup greeting, which the user sees no other UI for. }
+  if Trim(AEventText) = '' then
+    Exit;
+  if (FAIClient = nil) or (not FAiEnabled) or (not FAIClient.IsConfigured) then
+  begin
+    AppendDebugLog('AI internal event skipped (disabled/unconfigured): "' + Copy(Trim(AEventText), 1, 90) + '"');
+    Exit;
+  end;
+  if FSystemSenses <> nil then
+    FAIClient.SystemContext := FSystemSenses.BuildAiContextSnapshot(FGpuCaps);
+  if AWake then
+    FVoiceStatusText := 'Thinking';
+  AppendDebugLog('AI internal event: "' + Copy(Trim(AEventText), 1, 140) + '"');
+  FAIClient.SendEvent(AEventText);
+end;
+
+procedure TSkChaos.SendStartupGreeting;
+begin
+  {   - Paket B: one-time startup greeting, 2.5 s after the first rendered
+    frame (the timer runs out on the render thread; this method is queued
+    to the MAIN thread). FStartupGreeted latches once per PROCESS - a
+    later Spawn (respawn after a despawn) never re-greets. The wording
+    explicitly invites a dry remark on the [SYSTEM_SENSES] hardware /
+    uptime AND on unusual times of day (mitten in der Nacht / 5 Uhr
+    morgens), exactly as the specification demands. }
+  if FStartupGreeted then
+    Exit;
+  FStartupGreeted := True;
+  SendAiEvent('Startup complete. Greet the user briefly in character and ' + 'make a witty, natural remark based on the current [SYSTEM_SENSES] ' + 'hardware specs or uptime. You may also playfully react to unusual ' + 'times of day if the clock shows one (middle of the night / very early ' + 'morning). Keep it short - one spoken sentence plus one witty remark.', True);
+end;
+
+procedure TSkChaos.PollSystemSenses(ADeltaTime: Double);
+var
+  Reflex: string;
+  GreetMS: UInt64;
+begin
+  {   - Paket B: render-thread cadence. The senses object owns its own
+    interval timers, so the call itself is cheap; this wrapper only (1)
+    refreshes the AI client's SystemContext once per minute, (2) drains
+    the reflex event queue (state changes) to the main thread and (3)
+    latches the one-shot startup greeting 2.5 s after the first frame.
+    Everything AI-facing is queued - no UI / client call happens here. }
+  if FSystemSenses = nil then
+    Exit;
+  FSensesContextSec := FSensesContextSec + ADeltaTime;
+  if (FAIClient <> nil) and (FSensesContextSec >= 60.0) then
+  begin
+    FSensesContextSec := 0;
+    FAIClient.SystemContext := FSystemSenses.BuildAiContextSnapshot(FGpuCaps);
+  end;
+  if FSystemSenses.Poll(FGpuCaps, Reflex) then
+  begin
+    AppendDebugLog('System sense reflex: ' + Reflex);
+    TThread.Queue(nil,
+      procedure
+      begin
+        if not (csDestroying in ComponentState) then
+          SendAiEvent('System sensor event: ' + Reflex + '. React briefly in character if it matters; a plain nod is fine for minor blips.');
+      end);
+  end;
+  { Startup greeting: 2.5 s after the first frame the GL init / forming
+    animation is done and the avatar is visible - queue the greeting to
+    the main thread exactly once. }
+  if (not FStartupGreeted) and (FStartupGreetAtMS = 0) then
+    FStartupGreetAtMS := UInt64(GetTickCount64) + 5500;
+  if (not FStartupGreeted) and (UInt64(GetTickCount64) >= FStartupGreetAtMS) then
+  begin
+    FStartupGreeted := True;
+    TThread.Queue(nil,
+      procedure
+      begin
+        if not (csDestroying in ComponentState) then
+          SendStartupGreeting;
+      end);
+  end;
+end;
+
+procedure TSkChaos.UpdateTouchPoke(ADeltaTime: Double; const ALocal: TPointF; AInsideControl: Boolean);
+var
+  OverAvatar: Boolean;
+  RelX, RelY: Double;
+  ZoneName: string;
+  Duration: Double;
+begin
+  {   - Paket B: touch poke accumulation (RENDER thread, right beside the
+    touch force field sample). "Over the avatar" = the cursor is inside
+    the control AND touch effects are active - the same availability the
+    shader's force field sees, so the poke feel and the AI trigger share
+    one truth. The unbroken duration counts up from the touch-in; leaving
+    the avatar resets it to 0 and re-rolls the next randomized trigger
+    (2.0 + R * 3.5 s). Once the threshold is reached - and outside the
+    >= 15 s cooldown - the zone is classified from the cursor position
+    relative to the control centre:
+      eye: |RelX| in 0.12..0.48 and RelY in -0.32..-0.05 (upper/middle
+           eye band, RelY negative = above the centre),
+      face: anything else on the hologram.
+    The event is queued to the MAIN thread (OnAvatarTouched), where the
+    host forwards it to the AI - never directly from this thread. }
+  OverAvatar := AInsideControl and FTouchEffectsEnabled and (FState in [csForming, csActive]);
+  if (FControlW > 0) and (FControlH > 0) then
+  begin
+    FMouseNormX := (ALocal.X - FControlW * 0.5) / (FControlW * 0.5);
+    FMouseNormY := (ALocal.Y - FControlH * 0.5) / (FControlH * 0.5);
+  end;
+  if OverAvatar then
+  begin
+    if not FMouseOverAvatar then
+    begin
+      { Fresh touch-in: duration starts at zero, the trigger threshold
+        re-rolls (2.0 + R * 3.5 s). }
+      FMouseOverAvatar := True;
+      FTouchDurationSec := 0;
+      FNextTouchTriggerSec := 2.0 + Random * 3.5;
+    end;
+    FTouchDurationSec := FTouchDurationSec + ADeltaTime;
+    if (FTouchDurationSec >= FNextTouchTriggerSec) and (UInt64(GetTickCount64) >= FTouchCooldownUntilMS) then
+    begin
+      { Classify the zone from the normalised cursor position. }
+      RelX := FMouseNormX;
+      RelY := FMouseNormY;
+      if (Abs(RelX) >= 0.12) and (Abs(RelX) <= 0.48) and (RelY >= -0.32) and (RelY <= -0.05) then
+        ZoneName := 'eye'
+      else
+        ZoneName := 'face';
+      Duration := FTouchDurationSec;
+      { Cooldown: 15 s + a random 0..5 s (spec: at least 15-20 s) so the
+        AI is never poked-spammed while the user plays with the field. }
+      FTouchCooldownUntilMS := UInt64(GetTickCount64) + 15000 + UInt64(Trunc(Random * 5.0) * 1000);
+      AppendDebugLog(Format('Avatar touched: zone %s, %.1f s', [ZoneName, Duration]));
+      TThread.Queue(nil,
+        procedure
+        begin
+          if (not (csDestroying in ComponentState)) and Assigned(FOnAvatarTouched) then
+            FOnAvatarTouched(Self, ZoneName, Duration);
+        end);
+      { The poke is reported: the duration keeps counting (a user who
+        keeps poking MAY trigger again after the cooldown), the threshold
+        re-rolls so the next trigger needs a fresh random duration. }
+      FTouchDurationSec := 0;
+      FNextTouchTriggerSec := 2.0 + Random * 3.5;
+    end;
+  end
+  else
+  begin
+    if FMouseOverAvatar then
+    begin
+      { Left the avatar: reset and re-roll the next trigger threshold. }
+      FMouseOverAvatar := False;
+      FTouchDurationSec := 0;
+      FNextTouchTriggerSec := 2.0 + Random * 3.5;
+    end;
+  end;
+end;
+
+function TSkChaos.GetVoiceSpeakerId: Integer;
+begin
+  {   - Paket B: live pipeline wins (the worker reads it per utterance);
+    the field keeps the last / pending value while no pipeline exists. }
+  if FVoicePipeline <> nil then
+    Result := FVoicePipeline.SpeakerId
+  else
+    Result := FPendingSpeakerId;
+end;
+
+procedure TSkChaos.SetVoiceSpeakerId(const Value: Integer);
+var
+  Clamped: Integer;
+begin
+  {   - Paket B: clamp into the loaded model's speaker range (a single-
+    speaker voice pins 0), store for the next pipeline build and forward
+    LIVE to a running pipeline - the panel spinner / sidebar popup take
+    effect with the next utterance, no rebuild needed. }
+  Clamped := Value;
+  if Clamped < 0 then
+    Clamped := 0;
+  if (FVoicePipeline <> nil) and (FVoicePipeline.NumSpeakers > 1) and (Clamped > FVoicePipeline.NumSpeakers - 1) then
+    Clamped := FVoicePipeline.NumSpeakers - 1;
+  FPendingSpeakerId := Clamped;
+  if FVoicePipeline <> nil then
+    FVoicePipeline.SpeakerId := Clamped;
+  AppendDebugLog(Format('Piper speaker id set to %d', [Clamped]));
+end;
+
+function TSkChaos.GetVoiceSpeakerCount: Integer;
+begin
+  {   - Paket B: the live pipeline's num_speakers (from the .onnx.json
+    sidecar); 1 while no pipeline exists so the panel's spinner stays
+    usable before the first voice load. }
+  if FVoicePipeline <> nil then
+    Result := FVoicePipeline.NumSpeakers
+  else
+    Result := 1;
 end;
 
 procedure TSkChaos.ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
@@ -2436,7 +3089,6 @@ end;
 procedure TSkChaos.ResolvePiperSidecars(const AOnnxPath, AOnnxFolder: string; out ATokens, AEspeak, ALexicon: string);
 var
   Base, Cand: string;
-
   { tokens.txt / espeak-ng-data / lexicon.txt in Base, else ''. }
 
   procedure CheckBase;
@@ -2616,10 +3268,7 @@ begin
     while Pos('  ', Low) > 0 do
       Delete(Low, Pos('  ', Low), 1);
     Low := Trim(Low);
-    if (Low = 'nein') or (Low = 'no') or (Low = 'nein danke') or (Low = 'no thanks') or
-       (Pos('abbrechen', Low) > 0) or (Pos('abbrech', Low) > 0) or (Pos('cancel', Low) > 0) or
-       (Pos('vergiss es', Low) > 0) or (Pos('lass es', Low) > 0) or (Pos('stop', Low) = 1) or
-       (Pos('[confirm_no]', Low) > 0) or (Pos('confirm_no', Low) > 0) then
+    if (Low = 'nein') or (Low = 'no') or (Low = 'nein danke') or (Low = 'no thanks') or (Pos('abbrechen', Low) > 0) or (Pos('abbrech', Low) > 0) or (Pos('cancel', Low) > 0) or (Pos('vergiss es', Low) > 0) or (Pos('lass es', Low) > 0) or (Pos('stop', Low) = 1) or (Pos('[confirm_no]', Low) > 0) or (Pos('confirm_no', Low) > 0) then
     begin
       CancelPendingAction('user rejection');
       SpeakVoice('Abgebrochen. Ich bleibe also.');
@@ -2805,14 +3454,24 @@ begin
   end
   else if LowTag = 'shake' then
   begin
-    FGestureVelX := FGestureVelX - 5.4;
     { v0.6.1 - the spring alone dies within one dip, so [shake] arms a
-      dedicated damped sinus on top: 1.1 s duration = 2.75 full cycles at
-      2.5 Hz (left-right-left-right with a soft landing) - the requested
-      2.5-3 complete swings. UpdateGestureSprings integrates it. }
-    FShakeOscAmp := 0.5;
+      dedicated damped sinus on top. UpdateGestureSprings integrates it.
+        v0.7 - organic shake: every start re-rolls the oscillator's whole
+      character so no two shakes look identical - frequency 2.1 + r * 0.8
+      Hz (2-3 swings either way), amplitude 0.42 + r * 0.22, duration
+      0.95 + r * 0.35 s, start direction +1 / -1 (the kick impulse AND
+      the sinus share it, so the first swing always matches the kick) -
+      plus a light vertical nick share on FGestureVelY (±0.35), because
+      a human "no" carries a bit of chin dip while swinging. }
+    FShakeOscDir := 1.0;
+    if Random < 0.5 then
+      FShakeOscDir := -1.0;
+    FGestureVelX := FGestureVelX - 5.4 * FShakeOscDir;
+    FGestureVelY := FGestureVelY + (Random * 2 - 1) * 0.35;
+    FShakeOscFreq := 2.1 + Random * 0.8;
+    FShakeOscAmp := 0.42 + Random * 0.22;
+    FShakeOscDur := 0.95 + Random * 0.35;
     FShakeOscTime := 0;
-    FShakeOscDur := 1.1;
    // EmotionMode := emNeutral;
   end
   else if LowTag = 'tilt' then
@@ -2833,7 +3492,6 @@ begin
   end;
   NotifyActivity;
 end;
-
 {==============================================================================
     - AI autonomy: confirmation engine, look overrides, desktop actions
 ==============================================================================}
@@ -2899,12 +3557,7 @@ begin
   while Pos('  ', Low) > 0 do
     Delete(Low, Pos('  ', Low), 1);
   Low := Trim(Low);
-  if (Pos('ja bestätigen', Low) > 0) or (Pos('ja bestaetigen', Low) > 0) or
-     (Pos('ja ausführen', Low) > 0) or (Pos('ja ausfuehren', Low) > 0) or
-     (Pos('ja bitte', Low) > 0) or (Pos('ja sicher', Low) > 0) or
-     (Pos('yes confirm', Low) > 0) or (Pos('yes execute', Low) > 0) or
-     (Pos('confirm action', Low) > 0) or (Pos('[confirm_yes]', Low) > 0) or
-     (Pos('confirm_yes', Low) > 0) then
+  if (Pos('ja bestätigen', Low) > 0) or (Pos('ja bestaetigen', Low) > 0) or (Pos('ja ausführen', Low) > 0) or (Pos('ja ausfuehren', Low) > 0) or (Pos('ja bitte', Low) > 0) or (Pos('ja sicher', Low) > 0) or (Pos('yes confirm', Low) > 0) or (Pos('yes execute', Low) > 0) or (Pos('confirm action', Low) > 0) or (Pos('[confirm_yes]', Low) > 0) or (Pos('confirm_yes', Low) > 0) then
   begin
     AppendDebugLog('Confirmation accepted: "' + FPendingActionId + '"');
     { Consume FIRST (ExecuteConfirmedAction may re-park a new request),
@@ -2987,53 +3640,192 @@ procedure TSkChaos.CommandLookDirection(const ADirection: string);
 var
   LowDir: string;
 begin
-  { [look_*] entry (main thread): arms the override direction and the
+  { [look_*] entry (main thread): arms the gaze override target and the
     3-second hold; 'look_user' cancels immediately so the crossfade eases
-    back into the mouse / user tracking. The render thread only ever
-    reads FLookOverrideX/Y/Timer/Active - writes here are plain Single /
-    assignment-atomic, and a torn frame would merely soften one blend. }
+    back into the mouse / user tracking. The directions are PRE-SCALED
+    into look units (X * 2.2, Y * 1.5) so the gesture reads beyond the
+    normal ±1.2 / ±0.9 tracking rail - same strength the old
+    look-override blend applied, now baked into the target so
+    LookAtNormalized's precise 1:1 mapping stays separate. The render
+    thread only ever reads FGazeTargetX/Y/Timer/Active - writes here are
+    plain Single / assignment-atomic, and a torn frame would merely
+    soften one blend. }
   LowDir := LowerCase(Trim(ADirection));
   if LowDir = 'look_user' then
   begin
-    FLookOverrideTimer := 0;
-    FLookOverrideX := 0;
-    FLookOverrideY := 0;
-    AppendDebugLog('Look override released - returning to user focus');
+    FGazeOverrideTimer := 0;
+    FGazeTargetX := 0;
+    FGazeTargetY := 0;
+    AppendDebugLog('Gaze override released - returning to user focus');
   end
   else
   begin
-    FLookOverrideTimer := 3.0;
+    FGazeOverrideTimer := 3.0;
     if LowDir = 'look_left' then
     begin
-      FLookOverrideX := -1;
-      FLookOverrideY := 0;
+      FGazeTargetX := -2.2;
+      FGazeTargetY := 0;
     end
     else if LowDir = 'look_right' then
     begin
-      FLookOverrideX := 1;
-      FLookOverrideY := 0;
+      FGazeTargetX := 2.2;
+      FGazeTargetY := 0;
     end
     else if LowDir = 'look_up' then
     begin
-      FLookOverrideX := 0;
-      FLookOverrideY := -1;
+      FGazeTargetX := 0;
+      FGazeTargetY := -1.5;
     end
     else if LowDir = 'look_down' then
     begin
-      FLookOverrideX := 0;
-      FLookOverrideY := 1;
+      FGazeTargetX := 0;
+      FGazeTargetY := 1.5;
     end
     else
       Exit;
-    AppendDebugLog('Look override: ' + LowDir + ' (3s)');
+    AppendDebugLog('Gaze override: ' + LowDir + ' (3s)');
   end;
   NotifyActivity;
+end;
+
+procedure TSkChaos.LookAtNormalized(AX, AY: Single; ADurationSec: Single);
+begin
+  {   v0.7 - AI gaze target (main thread): parks a normalized
+    screen-area coordinate as the override target, clamped into
+    -1.0 .. 1.0 exactly as specified, and holds it for ADurationSec
+    seconds (2.5 by default). Unlike the [look_*] directions this maps
+    1:1 into look units, so the gaze lands ON the requested screen area
+    instead of overshooting past it. The render thread's
+    FGazeOverrideActive crossfade eases the target in and (after the
+    timer) back out into the cursor / wander tracking; writes are plain
+    Single assignments on the main thread, atomic like every other
+    gaze-override field. The AI's future [look_at:x,y] tag will parse
+    its arguments straight into this entry point. }
+  FGazeTargetX := EnsureRange(AX, -1.0, 1.0);
+  FGazeTargetY := EnsureRange(AY, -1.0, 1.0);
+  FGazeOverrideTimer := Max(ADurationSec, 0.1);
+  NotifyActivity;
+end;
+
+procedure TSkChaos.HandleClickCommand(const AArg: string);
+var
+  CommaPos: Integer;
+  NormX, NormY, ScreenW, ScreenH: Integer;
+  S: string;
+  TargetX, TargetY: Integer;
+begin
+  {   - Paket 5: [click: x, y] target parser. The AI answers with
+    normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 =
+    bottom-right); this maps them onto the PRIMARY monitor's pixel space
+    (TargetX := Round((X / 1000) * Screen.Width)). The gaze locks onto
+    the point through LookAtNormalized (converting to its -1..1 range)
+    BEFORE the glide starts - the hologram watches the target while the
+    cursor travels. The Bezier glide runs on its own anonymous thread;
+    the AliveHighlighter picks the moving pointer up automatically and
+    paints its glow trail, no extra wiring. }
+  S := Trim(StringReplace(AArg, ',', ' ', [rfReplaceAll]));
+  CommaPos := Pos(' ', S);
+  if CommaPos <= 1 then
+  begin
+    AppendDebugLog('click: malformed coordinates "' + AArg + '"');
+    Exit;
+  end;
+  if not TryStrToInt(Trim(Copy(S, 1, CommaPos - 1)), NormX) then
+  begin
+    AppendDebugLog('click: unparsable X in "' + AArg + '"');
+    Exit;
+  end;
+  if not TryStrToInt(Trim(Copy(S, CommaPos + 1, MaxInt)), NormY) then
+  begin
+    AppendDebugLog('click: unparsable Y in "' + AArg + '"');
+    Exit;
+  end;
+  { Clamp into the 0..1000 model range - a hallucinated 1200 must land
+    on the screen edge, not wrap off-screen. }
+  NormX := EnsureRange(NormX, 0, 1000);
+  NormY := EnsureRange(NormY, 0, 1000);
+  ScreenW := GetSystemMetrics(SM_CXSCREEN);
+  ScreenH := GetSystemMetrics(SM_CYSCREEN);
+  if (ScreenW <= 0) or (ScreenH <= 0) then
+    Exit;
+  TargetX := Round((NormX / 1000.0) * ScreenW);
+  TargetY := Round((NormY / 1000.0) * ScreenH);
+  { Gaze first: -1..1 across the screen area, held ~4 s - the avatar
+    visibly looks WHERE it is about to click. }
+  LookAtNormalized((NormX / 500.0) - 1.0, (NormY / 500.0) - 1.0, 4.0);
+  AppendDebugLog(Format('click: norm (%d, %d) -> pixel (%d, %d), starting Bezier glide', [NormX, NormY, TargetX, TargetY]));
+  { The glide on a background thread: SetCursorPos / mouse_event are
+    plain WinAPI, safe without the FMX main thread. FreeOnTerminate keeps
+    the lifetime simple. }
+  TThread.CreateAnonymousThread(
+    procedure
+    begin
+      RunBezierCursorGlide(TargetX, TargetY, 500);
+    end).Start;
+end;
+
+procedure TSkChaos.RunBezierCursorGlide(ATargetX, ATargetY: Integer; AMoveMs: Integer);
+var
+  StartPt, CtrlPt: TPoint;
+  T01, Ease: Double;
+  JitterX, JitterY: Double;
+  Steps, I: Integer;
+  CurX, CurY: Integer;
+begin
+  {   - Paket 5: human cursor glide. Path = quadratic Bezier through the
+    current pointer position, a control point offset perpendicular to
+    the start-target line (a slight natural bow, ~12% of the distance)
+    and the target. Timing: AMoveMs total, ease-out (fast approach, slow
+    landing) plus micro jitter whose amplitude shrinks with the remaining
+    distance - the last ~10% look like a hand settling on the button.
+    SetCursorPos every step (~2-4 ms cadence at 240 steps) keeps the
+    AliveHighlighter fed so it paints its glow trail behind the pointer.
+    The click itself: mouse_event LEFTDOWN+LEFTUP at the landing spot. }
+  if not GetCursorPos(StartPt) then
+    Exit;
+  if AMoveMs < 60 then
+    AMoveMs := 60;
+  { Control point: midpoint of the line, pushed perpendicular by 12% of
+    the distance (sign from a fixed seed so the bow varies a bit between
+    clicks - 500 ms is too fast for a fancy arc, keep it subtle). }
+  CtrlPt.X := (StartPt.X + ATargetX) div 2;
+  CtrlPt.Y := (StartPt.Y + ATargetY) div 2;
+  JitterX := ATargetX - StartPt.X;
+  JitterY := ATargetY - StartPt.Y;
+  { Perpendicular offset (dy, -dx)/len * 0.12 * len = 0.12 * (dy, -dx):
+    sign flips through a cheap pseudo-random from the tick count. }
+  CtrlPt.X := CtrlPt.X + Round(0.12 * JitterY * IfThen((GetTickCount mod 2) = 0, 1.0, -1.0));
+  CtrlPt.Y := CtrlPt.Y - Round(0.12 * JitterX * IfThen((GetTickCount mod 2) = 0, 1.0, -1.0));
+
+  Steps := 240;
+  for I := 1 to Steps do
+  begin
+    T01 := I / Steps;
+    { Ease-out (quadratic): fast start, gentle landing. }
+    Ease := 1.0 - ((1.0 - T01) * (1.0 - T01));
+    { Quadratic Bezier: B(t) = (1-t)^2*P0 + 2t(1-t)*P1 + t^2*P2. }
+    CurX := Round((1 - Ease) * (1 - Ease) * StartPt.X + 2 * (1 - Ease) * Ease * CtrlPt.X + Ease * Ease * ATargetX);
+    CurY := Round((1 - Ease) * (1 - Ease) * StartPt.Y + 2 * (1 - Ease) * Ease * CtrlPt.Y + Ease * Ease * ATargetY);
+    { Micro jitter: +-1.5 px early on, shrinking to ~0 at the target -
+      a completely straight landing would read as robotic. }
+    JitterX := (Random * 3.0 - 1.5) * (1.0 - T01);
+    JitterY := (Random * 3.0 - 1.5) * (1.0 - T01);
+    SetCursorPos(CurX + Round(JitterX), CurY + Round(JitterY));
+    Sleep(AMoveMs div Steps);
+  end;
+  { Land EXACTLY on the target (the last jitter would otherwise offset
+    the click), tiny settle pause, then the physical click. }
+  SetCursorPos(ATargetX, ATargetY);
+  Sleep(30);
+  mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+  mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
 end;
 
 function TSkChaos.FindStartMenuShortcut(const ASearchTerm: string): string;
 var
   LowTerm: string;
   UserPrograms, CommonPrograms: PWideChar;
+
   function SearchFolder(const AFolder: string): string;
   var
     Files: TStringDynArray;
@@ -3055,6 +3847,7 @@ var
       if Pos(LowTerm, LowerCase(ExtractFileName(F))) > 0 then
         Exit(F);
   end;
+
 begin
   { Both known-folder roots are resolved live (never hard-coded paths -
     roaming profiles and localized installs move them); the per-user root
@@ -3103,9 +3896,7 @@ begin
     FVoiceStatusText := 'Idle';
     Exit;
   end;
-  RequestConfirmation('open_app', LnkPath,
-    'Ich habe "' + ChangeFileExt(ExtractFileName(LnkPath), '') + '" gefunden. Soll ich es starten?',
-    15);
+  RequestConfirmation('open_app', LnkPath, 'Ich habe "' + ChangeFileExt(ExtractFileName(LnkPath), '') + '" gefunden. Soll ich es starten?', 15);
 end;
 
 procedure TSkChaos.HandleAICommandTag(const ATag: string);
@@ -3135,14 +3926,12 @@ begin
   end;
   { Gesture tags (the mandatory opening family) keep their exact legacy
     semantics - ApplyHeadGesture ignores anything it does not know. }
-  if (LowTag = 'neutral') or (LowTag = 'nod') or (LowTag = 'shake') or
-     (LowTag = 'tilt') or (LowTag = 'think') or (LowTag = 'alert') then
+  if (LowTag = 'neutral') or (LowTag = 'nod') or (LowTag = 'shake') or (LowTag = 'tilt') or (LowTag = 'think') or (LowTag = 'alert') then
   begin
     ApplyHeadGesture(LowTag);
     Exit;
   end;
-  if (LowTag = 'look_left') or (LowTag = 'look_right') or (LowTag = 'look_up') or
-     (LowTag = 'look_down') or (LowTag = 'look_user') then
+  if (LowTag = 'look_left') or (LowTag = 'look_right') or (LowTag = 'look_up') or (LowTag = 'look_down') or (LowTag = 'look_user') then
   begin
     CommandLookDirection(LowTag);
     Exit;
@@ -3192,15 +3981,23 @@ begin
       which saves the preset, speaks the farewell and terminates cleanly
       after the despawn scanline / the TTS tail. }
     AppendDebugLog('AI command: close - requesting confirmation');
-    RequestConfirmation('close', '',
-      'Bist du sicher, dass du mich wirklich beenden willst? Ohne mich wird das Desktop hier schnell langweilig.',
-      15);
+    RequestConfirmation('close', '', 'Bist du sicher, dass du mich wirklich beenden willst? Ohne mich wird das Desktop hier schnell langweilig.', 15);
     Exit;
   end;
   if LowTag = 'open_app' then
   begin
     AppendDebugLog('AI command: open_app "' + Arg + '"');
     HandleOpenAppCommand(Arg);
+    Exit;
+  end;
+  if LowTag = 'click' then
+  begin
+    {   - Paket 5: [click: x, y] - the vision models' target coordinates
+      arrive in Arg ('x, y' normalized 0..1000). HandleClickCommand
+      parses, gazes and starts the Bezier glide; unknown / malformed
+      arguments log and vanish like every other unknown tag. }
+    AppendDebugLog('AI command: click "' + Arg + '"');
+    HandleClickCommand(Arg);
     Exit;
   end;
   if LowTag = 'confirm_yes' then
@@ -3231,11 +4028,16 @@ begin
   FGestureVelY := FGestureVelY - FGestureOffsetY * 26.0 * ADeltaTime - FGestureVelY * 7.5 * ADeltaTime;
   FGestureOffsetX := FGestureOffsetX + FGestureVelX * ADeltaTime;
   FGestureOffsetY := FGestureOffsetY + FGestureVelY * ADeltaTime;
-  { v0.6.1 - [shake] oscillator: a 2.5 Hz damped sinus riding on the X
-    offset. sin(2*pi*f*t) flips sign every half period; the envelope
+  { v0.6.1 - [shake] oscillator: a damped sinus riding on the X offset.
+    sin(2*pi*f*t) flips sign every half period; the envelope
     cos(pi*t/(2*dur))^2 eases the first and last quarter of the run so
-    the swing starts from rest and lands softly at exactly 2.75 cycles
-    (1.1 s * 2.5 Hz). Runs additive to the spring impulse above. }
+    the swing starts from rest and lands softly. Runs additive to the
+    spring impulse above.
+      v0.7 - organic: f, amplitude, duration and the start direction are
+    the per-shake re-rolls from ApplyHeadGesture (f = FShakeOscFreq
+    2.1..2.9 Hz, dir = FShakeOscDir ±1 flips which side the FIRST
+    half-swing opens to - matching the kick impulse), so every [shake]
+    reads as its own movement instead of a metronome. }
   if FShakeOscAmp > 0.001 then
   begin
     FShakeOscTime := FShakeOscTime + ADeltaTime;
@@ -3245,15 +4047,180 @@ begin
       FShakeOscTime := 0;
     end
     else
-      FGestureOffsetX := FGestureOffsetX + FShakeOscAmp *
-        Sin(2 * Pi * 2.5 * FShakeOscTime) *
-        Sqr(Cos(Pi * FShakeOscTime / (2 * FShakeOscDur)));
+      FGestureOffsetX := FGestureOffsetX + FShakeOscAmp * FShakeOscDir * Sin(2 * Pi * FShakeOscFreq * FShakeOscTime) * Sqr(Cos(Pi * FShakeOscTime / (2 * FShakeOscDur)));
   end;
   { v0.6.1 - clamp widened 0.6 -> 1.2: the 4x impulses would otherwise
     saturate at the old rail and flatten the motion. The ±2.5 / ±2.0 look
     clamp downstream still bounds the visible gaze. }
   FGestureOffsetX := EnsureRange(FGestureOffsetX, -1.2, 1.2);
   FGestureOffsetY := EnsureRange(FGestureOffsetY, -1.2, 1.2);
+end;
+
+procedure TSkChaos.RollNextWanderMode;
+var
+  R, MagX, MagY: Single;
+begin
+  {   v0.7 - re-rolls the next free-scanning phase (render thread,
+  called from UpdateWanderGaze when the current phase expired):
+  ~40 % slow wide swings, ~35 % fast saccade series, ~25 % rest pauses.
+  A swing's target lands in the OPPOSITE quadrant of the current one
+  (magnitude 0.35..0.90 in X / 0.25..0.65 in Y), so the avatar performs
+  real cross-screen sweeps like bottom-right -> top-left, at 0.7..1.3x
+  of the base 4.5/s anchor chase. A series fires 2..4 distinct looks
+  ("there, there and there") spaced 0.35..0.85 s at a snappy 2.6..4.0x
+  chase so each fixation lands within its spacing. A rest simply parks
+  the target for 0.8..2.5 s - the saccade / drift layers keep the eyes
+  alive on top. }
+  R := Random;
+  if R < 0.40 then
+  begin
+    FWanderMode := 0;
+    FWanderModeTimer := 1.2 + Random * 1.2;
+    FWanderSpeed := 0.7 + Random * 0.6;
+    MagX := 0.35 + Random * 0.55;
+    MagY := 0.25 + Random * 0.40;
+    if FWanderTargetX >= 0 then
+      FWanderTargetX := -MagX
+    else
+      FWanderTargetX := MagX;
+    if FWanderTargetY >= 0 then
+      FWanderTargetY := -MagY
+    else
+      FWanderTargetY := MagY;
+  end
+  else if R < 0.75 then
+  begin
+    FWanderMode := 1;
+    FWanderSaccadeLeft := 2 + Random(3);
+    { The first look gets the full 0.35..0.85 s dwell too, so an N-look
+      series really shows N distinct fixations. }
+    FWanderModeTimer := 0.35 + Random * 0.50;
+    FWanderSpeed := 2.6 + Random * 1.4;
+    FWanderTargetX := (Random * 2 - 1) * 0.9;
+    FWanderTargetY := (Random * 2 - 1) * 0.65;
+  end
+  else
+  begin
+    FWanderMode := 2;
+    FWanderModeTimer := 0.8 + Random * 1.7;
+    FWanderSpeed := 1.0;
+  end;
+end;
+
+procedure TSkChaos.UpdateWanderGaze(ADeltaTime: Double);
+begin
+  {   v0.7 - free scanning (render thread, MouseFollow = False): the
+  wander state machine owns the cursor ANCHOR while the pointer is not
+  the reference. Phases advance on their timers; a saccade series rolls
+  a fresh mid-range look per step (the anchor's fast chase rate turns
+  each step into a distinct "look over there"), swings chase their far
+  target slowly, rests hold position. The anchor eases toward
+  FWanderTarget at (4.5 * FWanderSpeed)/s - the same 4.5/s filter the
+  final FLookX chase uses, so speed 0.7..1.3 reads exactly as
+  0.7..1.3x head speed. SetMouseFollow seeds FWanderTarget with the
+  live anchor on hand-over, so switching modes never snaps the gaze. }
+  if FWanderModeTimer > 0 then
+    FWanderModeTimer := FWanderModeTimer - ADeltaTime;
+  if FWanderModeTimer <= 0 then
+  begin
+    if FWanderMode = 1 then
+    begin
+      { Series step: one look less; while looks remain, roll the next
+        fixation and its 0.35..0.85 s spacing, then let the phase timer
+        re-fire; the last look hands the mix back to RollNextWanderMode. }
+      Dec(FWanderSaccadeLeft);
+      if FWanderSaccadeLeft > 0 then
+      begin
+        FWanderModeTimer := 0.35 + Random * 0.50;
+        FWanderTargetX := (Random * 2 - 1) * 0.9;
+        FWanderTargetY := (Random * 2 - 1) * 0.65;
+      end
+      else
+        RollNextWanderMode;
+    end
+    else
+      RollNextWanderMode;
+  end;
+  FCursorLookX := FCursorLookX + (FWanderTargetX - FCursorLookX) * EnsureRange(4.5 * FWanderSpeed * ADeltaTime, 0, 1);
+  FCursorLookY := FCursorLookY + (FWanderTargetY - FCursorLookY) * EnsureRange(4.5 * FWanderSpeed * ADeltaTime, 0, 1);
+  { Keep the anchor inside the full-screen radius whatever a rounded
+    chase step produced. }
+  FCursorLookX := EnsureRange(FCursorLookX, -0.90, 0.90);
+  FCursorLookY := EnsureRange(FCursorLookY, -0.65, 0.65);
+end;
+
+procedure TSkChaos.UpdateWebcamFaceGaze(DeltaTime: Double; AMouseIdle: Boolean);
+var
+  HasFace, FollowOn: Boolean;
+  NX, NY, Motion: Single;
+  Want: Single;
+begin
+  {   - webcam face-follow blend (render thread). One single-lock snapshot
+  read per frame (the webcam's callback thread updates the state under the
+  same lock, each hold < 1 ms - no measurable contention at 60 fps). The
+  weight rises only while ALL of: camera running, FaceFollowEnabled, face
+  tracked, cursor rested > 0.35 s; attack and release both run at 2.2/s,
+  so taking and releasing the face anchor read as soft head glides -
+  exactly the crossfade behaviour of the AI gaze override, but anchored
+  in layer 1 (the saccade life keeps riding on top of the tracked face,
+  and an explicit LookAtNormalized/[look_*] override still beats it).
+  Mapping: FaceNormX is MIRRORED (mirror semantics - the user's own left
+  is negative), which maps 1:1 onto the look rail's left; FaceNormY has
+  +1 at the TOP frame edge while positive look-Y aims DOWN, so Y flips.
+  Slight amplification (1.1 / 0.85) pushes the gaze visibly toward the
+  face edges of the frame; the webcam's own EMA plus the 4.5/s neck-pivot
+  filter below keep the motion gentle ("sanft").
+  Blend mechanics: the cursor / wander section recomputes the anchor
+  EVERY frame before this runs, so the face target is lerp-applied with
+  the eased weight BOTH on attack and release (FFaceTarget* keep the last
+  valid face aim): at weight 1 the anchor sits on the face, while a
+  release (face lost / mouse moved / follow off) fades the mix back to
+  the fresh cursor / wander value over ~0.45 s - no snap in either
+  direction. MotionDelta rides along in the snapshot read; the auto-watch
+  timer polls it through the webcam directly. }
+  if (FWebcam = nil) or (not FWebcam.FaceSnapshot(HasFace, FollowOn, NX, NY, Motion)) then
+    Want := 0
+  else if FollowOn and HasFace and AMouseIdle then
+    Want := 1
+  else
+    Want := 0;
+  FFaceFollowBlend := FFaceFollowBlend + (Want - FFaceFollowBlend) * EnsureRange(2.2 * DeltaTime, 0, 1);
+  if FFaceFollowBlend < 0.002 then
+  begin
+    FFaceFollowBlend := 0;
+    Exit;
+  end;
+  if FFaceFollowBlend > 0.998 then
+    FFaceFollowBlend := 1;
+  if Want = 1 then
+  begin
+    { A live face refreshes the aim; during the release the stored target
+      from the last tracked frame carries the fade-out. }
+    FFaceTargetX := EnsureRange(NX * 1.1, -1.2, 1.2);
+    FFaceTargetY := EnsureRange(-NY * 0.85, -0.9, 0.9);
+  end;
+  FCursorLookX := FCursorLookX + (FFaceTargetX - FCursorLookX) * FFaceFollowBlend;
+  FCursorLookY := FCursorLookY + (FFaceTargetY - FCursorLookY) * FFaceFollowBlend;
+end;
+
+procedure TSkChaos.UpdateGlitch(ADeltaTime: Double);
+begin
+  {   v0.7 - glitch decay (render thread): FGlitchAmount runs linearly
+  from 1.0 to 0 across FGlitchDuration (the value TriggerGlitch armed),
+  so the shader tearing / strobe / spikes fade with the effect instead
+  of snapping off. A duration guard keeps the division safe (the
+  constructor stamps 0.45 as the default), and below 0.01 the amount
+  snaps to exact 0 so the shader's > 0.01 gate reads clean "off". }
+  if FGlitchAmount <= 0.0 then
+    Exit;
+  if FGlitchDuration > 0.01 then
+    FGlitchAmount := FGlitchAmount - ADeltaTime / FGlitchDuration
+  else
+    FGlitchAmount := 0.0;
+  if FGlitchAmount < 0.01 then
+    FGlitchAmount := 0.0
+  else if FGlitchAmount > 1.0 then
+    FGlitchAmount := 1.0;
 end;
 
 procedure TSkChaos.UpdateLipSync(ADeltaTime: Double);
@@ -3588,6 +4555,8 @@ begin
   FLocH_RimLightStrength := FnGetUniformLocation(FHoloProgram, 'uRimLightStrength');
   FLocH_Alpha := FnGetUniformLocation(FHoloProgram, 'uAlpha');
   FLocH_Jitter := FnGetUniformLocation(FHoloProgram, 'uJitter');
+  {   v0.7 - glitch burst strength. }
+  FLocH_Glitch := FnGetUniformLocation(FHoloProgram, 'uGlitch');
   FLocH_FaceColor := FnGetUniformLocation(FHoloProgram, 'uFaceColor');
   FLocH_AccentColor := FnGetUniformLocation(FHoloProgram, 'uAccentColor');
   { Facial animation: eyelid / jaw deformation and the head-local frame. }
@@ -3904,7 +4873,6 @@ begin
   B := (C and $FF) / 255;
   A := (C shr 24 and $FF) / 255;
 end;
-
 { Computes the head-rotation trig endpoint vectors and uploads them as the
   uTrigY / uTrigX uniforms. project3D in the shader mixes between these
   endpoints per particle (linear in the smoothstep weight w), which replaces
@@ -4070,6 +5038,10 @@ var
   IdleTarget: Single;
   IdleHeadX, IdleHeadY: Single;
   NewLocalX, NewLocalY: Single;
+  {   v0.7 - saccade weight for the look model below (full 1.0 while
+    tracking the cursor so the ±0.18 bursts read as glancing around the
+    pointer; the old 0.35 + 0.65 * idle blend while scanning). }
+  SaccWeight: Single;
 begin
   if not Active then
   begin
@@ -4221,8 +5193,14 @@ begin
     IdleTarget := 0.0;
   FIdleBlend := FIdleBlend + (IdleTarget - FIdleBlend) * EnsureRange(2.0 * DeltaTime, 0, 1);
 
-  { Mouse-follow: smoothly steer the look direction toward the cursor,
-    or ease back to centre when the option is off. }
+  {   v0.7 - gaze anchor (layer 1): MouseFollow ON keeps the cursor the
+    main anchor - the pointer position in look units (±1.2 / ±0.9 around
+    the head centre) exactly as before, no easing here (the 4.5/s filter
+    below smooths). MouseFollow OFF hands the anchor to the wander state
+    machine: wide quadrant swings, fast 2-4-look saccade series and rest
+    pauses inside the full-screen radius (-0.90..+0.90 X, -0.65..+0.65 Y)
+    replace the old dead "ease back to centre" so the avatar keeps
+    scanning the screen on its own. }
   if FMouseFollow then
   begin
     if CurValid and (FControlW > 0) then
@@ -4230,45 +5208,63 @@ begin
       { Head centre from the cached screen rect - no LocalToScreen here,
         the scene tree is off-limits on the render thread. }
       C := PointF(FScreenOrigin.X + FControlW * 0.5, FScreenOrigin.Y + FControlH * 0.5);
-      FLookTargetX := EnsureRange((Cur.X - C.X) / 300, -1.2, 1.2);
-      FLookTargetY := EnsureRange((Cur.Y - C.Y) / 300, -0.9, 0.9);
+      FCursorLookX := EnsureRange((Cur.X - C.X) / 300, -1.2, 1.2);
+      FCursorLookY := EnsureRange((Cur.Y - C.Y) / 300, -0.9, 0.9);
     end;
   end
   else
-  begin
-    FLookTargetX := 0;
-    FLookTargetY := 0;
-  end;
+    UpdateWanderGaze(DeltaTime);
 
-  { Idle life: saccades - irregular eye jumps every 0.55-2.65 s. 70 % are
-    micro-saccades (barely perceptible freshening of the fixation), 30 %
-    are distinct sideways / thinking glances. The offsets persist between
-    jumps and are scaled by the idle blend below, so they ebb away while
-    the avatar actively tracks the cursor. IdleLifeMotion = False skips
-    the re-roll entirely and zeroes the offsets, so the smoothed head
-    pose glides back to the plain look target. }
+  {   - Webcam face-follow (still layer 1): while the local tracker has a
+    face AND the cursor has rested, the mirrored FaceNorm* values blend the
+    anchor toward the user - the avatar watches the person in front of the
+    camera instead of the pointer. The mouse keeps priority: the weight
+    only rises while FMouseStillTimer > 0.35 ("Maus nicht gerade aktiv
+    bewegt"), so a moving cursor instantly fades the face anchor out and
+    the tracking above takes over again. See UpdateWebcamFaceGaze. }
+  UpdateWebcamFaceGaze(DeltaTime, FMouseStillTimer > 0.35);
+
+  {   v0.7 - saccade OFFSET layer (layer 2). MouseFollow ON: lively
+    mini-BURSTS around the cursor anchor - 2-3 quick fixations inside the
+    ±0.18 radius (±0.12 in Y) spaced 0.10-0.22 s, then a 0.6-1.6 s pause.
+    The avatar tracks the pointer but looks alive around it instead of
+    sticking to it like a laser dot. MouseFollow OFF: small micro-jolts
+    only (the wander anchor owns the big travel); the old 30 % "big
+    thinking glance" moved into the wander series. IdleLifeMotion =
+    False skips the re-roll entirely and zeroes the targets, so the
+    smoothed head pose glides back to the plain anchor. }
   if FIdleLifeMotion then
   begin
     FSaccadeTimer := FSaccadeTimer - DeltaTime;
     if FSaccadeTimer <= 0 then
     begin
-      FSaccadeTimer := 0.55 + Random * 2.1;
-      if Random < 0.7 then
+      if FMouseFollow then
       begin
-        FSaccadeOffsetX := (Random * 2 - 1) * 0.16;
-        FSaccadeOffsetY := (Random * 2 - 1) * 0.12;
+        { Burst pacing: a spent burst re-arms with 2-3 looks, each look
+          rolls a fresh fixation inside the small radius; the short
+          spacing chains the looks, the long pause separates bursts. }
+        if FSaccadeBurstLeft <= 0 then
+          FSaccadeBurstLeft := 2 + Random(2);
+        Dec(FSaccadeBurstLeft);
+        FSaccadeTargetX := (Random * 2 - 1) * 0.18;
+        FSaccadeTargetY := (Random * 2 - 1) * 0.12;
+        if FSaccadeBurstLeft > 0 then
+          FSaccadeTimer := 0.10 + Random * 0.12
+        else
+          FSaccadeTimer := 0.6 + Random * 1.0;
       end
       else
       begin
-        FSaccadeOffsetX := (Random * 2 - 1) * 0.55;
-        FSaccadeOffsetY := (Random * 2 - 1) * 0.35;
+        FSaccadeTargetX := (Random * 2 - 1) * 0.16;
+        FSaccadeTargetY := (Random * 2 - 1) * 0.12;
+        FSaccadeTimer := 0.55 + Random * 2.1;
       end;
     end;
   end
   else
   begin
-    FSaccadeOffsetX := 0;
-    FSaccadeOffsetY := 0;
+    FSaccadeTargetX := 0;
+    FSaccadeTargetY := 0;
   end;
 
   { Idle head drift: a multi-sinus breathing / floating pattern (two
@@ -4287,60 +5283,70 @@ begin
     IdleHeadY := 0;
   end;
 
-  { Saccade smoothing: the rolled offsets are targets, not instant jumps -
-    FSaccadeSmooth* eases toward them at 10/s, so a new fixation glides in
-    over roughly a tenth of a second instead of snapping the head within a
-    single frame. }
-  FSaccadeSmoothX := FSaccadeSmoothX + (FSaccadeOffsetX - FSaccadeSmoothX) * EnsureRange(10.0 * DeltaTime, 0, 1);
-  FSaccadeSmoothY := FSaccadeSmoothY + (FSaccadeOffsetY - FSaccadeSmoothY) * EnsureRange(10.0 * DeltaTime, 0, 1);
+  { Saccade smoothing: the rolled targets are chased, not instant jumps -
+    FSaccadeX/Y ease toward FSaccadeTarget* at 10/s, so a new fixation
+    glides in over roughly a tenth of a second instead of snapping the
+    head within a single frame. }
+  FSaccadeX := FSaccadeX + (FSaccadeTargetX - FSaccadeX) * EnsureRange(10.0 * DeltaTime, 0, 1);
+  FSaccadeY := FSaccadeY + (FSaccadeTargetY - FSaccadeY) * EnsureRange(10.0 * DeltaTime, 0, 1);
 
-  {   - KI-gesteuerte Blickrichtungen: while a [look_*] override is
-    engaged the commanded direction oversteers the gaze target for its
-    remaining hold (~3 s); [look_user] zeroed the command and timer, so
-    the crossfade FLookOverrideActive eases back to 0 and the normal
-    mouse / idle tracking resumes without a snap. The blend rides ON TOP
-    of FLookTarget below via the eased weight - attack AND release both
-    run at 2.5/s, so entering and leaving the override both read as a
-    soft head/gaze glide. The override is deliberately stronger than the
-    usual tracking range (2.2 / 1.5 vs. 1.2 / 0.9) so an offended look
-    away or an eye-roll up is clearly readable. }
-  if FLookOverrideTimer > 0 then
-    FLookOverrideTimer := FLookOverrideTimer - DeltaTime;
-  if (FLookOverrideTimer > 0) and ((FLookOverrideX <> 0) or (FLookOverrideY <> 0)) then
-    FLookOverrideActive := FLookOverrideActive + (1.0 - FLookOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1)
+  {   v0.7 - AI gaze override (layer 3): while a [look_*] direction or a
+    LookAtNormalized target is parked (FGazeOverrideTimer > 0) the
+    override owns the gaze for its remaining hold; the timer running out
+    (or [look_user]) lets the crossfade FGazeOverrideActive ease back to
+    0 and the normal cursor / wander tracking resumes without a snap.
+    Attack AND release both run at 2.5/s, so entering and leaving the
+    override read as a soft head/gaze glide. The targets already carry
+    their final look units ([look_*]: ±2.2 / ±1.5 beyond the tracking
+    rail so the gesture reads; LookAtNormalized: clamped -1..1, 1:1), so
+    the blend below needs no per-axis scaling. }
+  if FGazeOverrideTimer > 0 then
+    FGazeOverrideTimer := FGazeOverrideTimer - DeltaTime;
+  if FGazeOverrideTimer > 0 then
+    FGazeOverrideActive := FGazeOverrideActive + (1.0 - FGazeOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1)
   else
-    FLookOverrideActive := FLookOverrideActive + (0.0 - FLookOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1);
-  if FLookOverrideActive < 0.001 then
+    FGazeOverrideActive := FGazeOverrideActive + (0.0 - FGazeOverrideActive) * EnsureRange(2.5 * DeltaTime, 0, 1);
+  if FGazeOverrideActive < 0.001 then
   begin
-    FLookOverrideActive := 0;
-    FLookOverrideX := 0;
-    FLookOverrideY := 0;
+    FGazeOverrideActive := 0;
+    FGazeTargetX := 0;
+    FGazeTargetY := 0;
   end;
 
   {   - mood accent fade: advance the ~4-second tint window (render
-    thread side; SetEmotionMode only arms it). }
+    thread side; SetEmotionMode only arms it). The glitch decay rides
+    along - same render-thread cadence, pure field update. }
   UpdateMoodAccentTint(DeltaTime);
+  UpdateGlitch(DeltaTime);
 
   { Look model: the whole head - eyes rigidly included - rotates toward the
-    look target on the 4.5/s neck-pivot filter (uLookX/uLookY), carrying the
-    idle drift and the smoothed saccade offsets. There is no separate eye
+    gaze anchor on the 4.5/s neck-pivot filter (uLookX/uLookY), carrying
+    the idle drift and the eased saccade offsets. There is no separate eye
     offset any more: the eye particles used to slide out of their sockets
     when pushed sideways, so they now rotate with the skull and isEye is
-    purely the dim-blink flag. }
-  FLookX := FLookX + ((FLookTargetX + IdleHeadX + FSaccadeSmoothX * (0.35 + 0.65 * FIdleBlend)) - FLookX) * EnsureRange(4.5 * DeltaTime, 0, 1);
-  FLookY := FLookY + ((FLookTargetY + IdleHeadY + FSaccadeSmoothY * (0.35 + 0.65 * FIdleBlend)) - FLookY) * EnsureRange(4.5 * DeltaTime, 0, 1);
+    purely the dim-blink flag.
+      v0.7 - saccade weight: 1.0 while the cursor is tracked (the small
+    ±0.18 bursts are MEANT to read as glancing around the pointer - the
+    old 0.35 base would swallow them) and the classic
+    0.35 + 0.65 * FIdleBlend blend while resting / scanning. }
+  if FMouseFollow then
+    SaccWeight := 1.0
+  else
+    SaccWeight := 0.35 + 0.65 * FIdleBlend;
+  FLookX := FLookX + ((FCursorLookX + IdleHeadX + FSaccadeX * SaccWeight) - FLookX) * EnsureRange(4.5 * DeltaTime, 0, 1);
+  FLookY := FLookY + ((FCursorLookY + IdleHeadY + FSaccadeY * SaccWeight) - FLookY) * EnsureRange(4.5 * DeltaTime, 0, 1);
 
-  {   - look override blend: the AI-commanded direction (scaled 2.2 /
-    1.5, stronger than the tracking range so the gesture reads) replaces
-    the tracking result proportionally to the eased FLookOverrideActive
-    weight. At weight 0 the line is an exact no-op (the original look
-    model survives untouched); at weight 1 the gaze fully follows the
-    [look_*] command. The final mix stays inside the ±2.5 / ±2.0 clamp
-    the gesture springs already apply below. }
-  if FLookOverrideActive > 0.001 then
+  {   - gaze override blend: the AI-commanded target ([look_*] directions
+    at ±2.2 / ±1.5, LookAtNormalized's precise screen areas at 1:1)
+    replaces the tracking result proportionally to the eased
+    FGazeOverrideActive weight. At weight 0 the line is an exact no-op
+    (the look model above survives untouched); at weight 1 the gaze
+    fully follows the commanded target. The final mix stays inside the
+    ±2.5 / ±2.0 clamp the gesture springs already apply below. }
+  if FGazeOverrideActive > 0.001 then
   begin
-    FLookX := FLookX + (FLookOverrideX * 2.2 - FLookX) * FLookOverrideActive;
-    FLookY := FLookY + (FLookOverrideY * 1.5 - FLookY) * FLookOverrideActive;
+    FLookX := FLookX + (FGazeTargetX - FLookX) * FGazeOverrideActive;
+    FLookY := FLookY + (FGazeTargetY - FLookY) * FGazeOverrideActive;
   end;
 
   { AI head gestures: the gesture springs (impulsed by the AI action tags)
@@ -4432,6 +5438,16 @@ begin
   else
     FCurrentHoverAlphaMul := 1.0;
 
+  {   - Paket B - system senses poll + avatar touch poke accumulation
+    (render thread cadence, both essentially free per frame: the senses
+    object's own interval timers gate every expensive sample - process
+    snapshot, power status, CPU deltas - while the touch poke only
+    compares fields it already computed above). UpdateTouchPoke consumes
+    the same cursor sample (CurValid / local) the force field used, so
+    pokes and force feel share one truth about "cursor on avatar". }
+  PollSystemSenses(DeltaTime);
+  UpdateTouchPoke(DeltaTime, local, CurValid and (local.X >= 0) and (local.Y >= 0) and (local.X < FControlW) and (local.Y < FControlH));
+
   FGlobalTime := ATime;
 
   { Procedural auto-blink with a natural rhythm: FBlinkTimer counts up
@@ -4501,6 +5517,19 @@ begin
     if FDespawnScanY >= FMaxY + 200 then
     begin
       FState := csFinished;
+      {   v0.7 - notify the host on the MAIN thread right after the
+        scanline completed: the sidebar's Despawn -> move -> Spawn
+        relocation waits on this instead of polling. Queued like every
+        other render-thread -> UI hop; the re-checks inside guard both
+        a Spawn that re-started the avatar between queueing and delivery
+        and a form already tearing down. }
+      if Assigned(FOnDespawnComplete) then
+        TThread.Queue(nil,
+          procedure
+          begin
+            if (not (csDestroying in ComponentState)) and (FState = csFinished) and Assigned(FOnDespawnComplete) then
+              FOnDespawnComplete(Self);
+          end);
       if FQuitAfterDespawn then
         TThread.Queue(nil,
           procedure
@@ -4637,7 +5666,6 @@ begin
   if FMoodTintStrength < 0.001 then
     FMoodTintStrength := 0;
 end;
-
 {==============================================================================
   Multi-source loaders + holographic style dispatch
 ==============================================================================}
@@ -4648,7 +5676,6 @@ begin
     so it packs into the unused Pad0/Pad1 cardinals of TParticleCPU. }
   Result := Word(Round((EnsureRange(V, -1, 1) * 0.5 + 0.5) * 65535));
 end;
-
 { True when a sub-mesh name refers to eye geometry: it contains "eye"
   (Eye_Eye_0, EyeScleraReflect, MeniscusEyeSpec, Eye_L, Eye_R, ...) but
   neither "lash" nor "brow", so eyelashes and eyebrows keep their normal
@@ -4951,6 +5978,9 @@ begin
     keeps every style's fade behaviour working unchanged. }
   FnUniform1f(FLocH_Alpha, FHoloAlpha * FCurrentHoverAlphaMul);
   FnUniform1f(FLocH_Jitter, FJitterAmount);
+  {   v0.7 - glitch burst strength (0 = off); UpdateGlitch on the render
+    thread keeps FGlitchAmount decaying toward 0 after TriggerGlitch. }
+  FnUniform1f(FLocH_Glitch, FGlitchAmount);
   ColorToVec4(FFaceColor, R, G, B, A);
   FnUniform4f(FLocH_FaceColor, R, G, B, A);
   ColorToVec4(FAccentColor, R, G, B, A);
@@ -5520,6 +6550,24 @@ begin
     FJitterAmount := EnsureRange(Value, 0.0, 2.0);
 end;
 
+procedure TSkChaos.TriggerGlitch(ADurationSec: Single = 0.45);
+begin
+  {   v0.7 - visible glitch burst: arms FGlitchAmount at full strength
+  and stamps the decay window (clamped to a sane minimum so UpdateGlitch
+  can never divide by a near-zero duration). The render thread decays
+  the value linearly to 0 and ApplyHoloUniforms feeds it to the shader
+  as uGlitch every frame - bandwise scanline slice jumps, accent-colour
+  / brightness strobe and single-particle spikes, all fading with the
+  decay. Pure uniform path: no cloud rebuild, no forming restart, no
+  particle bookkeeping. Callable from the UI thread (sidebar button,
+  future AI [glitch] tag): FGlitchAmount / FGlitchDuration are plain
+  Single fields whose UI-thread writes are assignment-atomic, and the
+  worst interleave is one frame at the old decay rate. }
+  FGlitchDuration := Max(ADurationSec, 0.10);
+  FGlitchAmount := 1.0;
+  NotifyActivity;
+end;
+
 procedure TSkChaos.SetSoftness(const Value: Single);
 begin
   if FSoftness <> Value then
@@ -5703,7 +6751,6 @@ begin
   end;
   UploadSSBO;
 end;
-
 {------------------------------------------------------------------------------
   Package D - 3D mesh rotation (live, no reload)
 ------------------------------------------------------------------------------}
@@ -5713,8 +6760,14 @@ var
   I, J: Integer;
   P: ^TParticleCPU;
   RX, RY, RZ: Single;
-  CX, CY, CZ, SX, SY, SZ: Single;
+  { Head euler trig (rotation around FHeadCenter) - shared by the outer
+    cloud AND the inner core's co-rotation below. }
+  HCX, HCY, HCZ, HSX, HSY, HSZ: Single;
+  { Core euler trig (the brain's own spin around its placed centre). }
+  CCX, CCY, CCZ, CSX, CSY, CSZ: Single;
   OX, OY, OZ, TX, TY, TZ, WX, WY, WZ: Single;
+  { The custom core's placed centre C0 = head centre + core offset Y. }
+  C0X, C0Y, C0Z: Single;
 begin
   { Live retarget of both rotation groups in one SSBO pass. The outer
     cloud's targets rotate around the head centre, the custom inner
@@ -5729,18 +6782,45 @@ begin
     reload, no forming scanline. Runs under the data lock like every
     other retarget; UploadSSBO flags the deferred upload for the render
     thread. Guard: with no mesh source (photo / depth map) there is
-    nothing to rotate. }
+    nothing to rotate.
+      v0.7 - the core rotates TWICE, in the right order: first its own
+    CoreRot* euler around its placed centre C0 (the old behaviour,
+    scale / offset stay intact), then the HEAD euler around FHeadCenter
+    carries the already-self-rotated core rigidly with the skull.
+    Before, HeadRot* left the core untouched, so turning the head left
+    the brain floating behind the face; now a 90-degree head turn
+    orbits the core 90 degrees too and the brain stays inside the
+    cranium.
+      v0.7 - euler fix: the final Z write stores TZ (the Y-step's z
+    component - the Z axis rotation does not modify z) instead of the
+    stale X-step WZ. The old write silently dropped the Y rotation's
+    depth share, so a pure HeadRotY / CoreRotY turn skewed the cloud
+    instead of rotating it. Both groups run the identical corrected
+    math, so head and core stay perfectly rigid relative to each other. }
   if Length(FMeshResult.Points) = 0 then
     Exit;
+  { Head euler trig - computed once, used by the outer cloud and the
+    core's co-rotation pass. }
   RX := DegToRad(FHeadRotX);
   RY := DegToRad(FHeadRotY);
   RZ := DegToRad(FHeadRotZ);
-  CX := Cos(RX);
-  SX := Sin(RX);
-  CY := Cos(RY);
-  SY := Sin(RY);
-  CZ := Cos(RZ);
-  SZ := Sin(RZ);
+  HCX := Cos(RX);
+  HSX := Sin(RX);
+  HCY := Cos(RY);
+  HSY := Sin(RY);
+  HCZ := Cos(RZ);
+  HSZ := Sin(RZ);
+  { Core euler trig - computed once as well; the old inline re-roll
+    clobbered the head trig the core now also needs. }
+  RX := DegToRad(FCoreRotX);
+  RY := DegToRad(FCoreRotY);
+  RZ := DegToRad(FCoreRotZ);
+  CCX := Cos(RX);
+  CSX := Sin(RX);
+  CCY := Cos(RY);
+  CSY := Sin(RY);
+  CCZ := Cos(RZ);
+  CSZ := Sin(RZ);
   FDataLock.Enter;
   try
     { Outer cloud: exactly the range [0 .. FInnerCoreStartIdx - 1]
@@ -5751,7 +6831,10 @@ begin
       from the same loop counter, so index I of the cloud maps to
       FMeshResult.Points[I] whenever that array still holds the point
       (budget clipping can stop the walk earlier - then the cloud is
-      shorter and the loop bound J already respects it). }
+      shorter and the loop bound J already respects it). The
+      procedural inner-core particles (every third head particle) live
+      inside this range too and rotate with the head exactly like the
+      shell - nothing extra needed for them. }
     J := FInnerCoreStartIdx;
     if J < 0 then
       J := Integer(FParticleCount);
@@ -5771,62 +6854,73 @@ begin
       TZ := FMeshResult.Points[I].Position.Z - OZ;
       { X axis }
       WX := TX;
-      WY := TY * CX - TZ * SX;
-      WZ := TY * SX + TZ * CX;
+      WY := TY * HCX - TZ * HSX;
+      WZ := TY * HSX + TZ * HCX;
       { Y axis }
-      TX := WX * CY + WZ * SY;
+      TX := WX * HCY + WZ * HSY;
       TY := WY;
-      TZ := -WX * SY + WZ * CY;
+      TZ := -WX * HSY + WZ * HCY;
       { Z axis }
-      WX := TX * CZ - TY * SZ;
-      WY := TX * SZ + TY * CZ;
+      WX := TX * HCZ - TY * HSZ;
+      WY := TX * HSZ + TY * HCZ;
       P^.TX := WX + OX;
       P^.TY := WY + OY;
-      P^.TZ := WZ + OZ;
+      P^.TZ := TZ + OZ;
     end;
-    { Custom inner core slice: same euler order around the core's own
-      placed centre (head centre + the core offset Y), applied to the
-      core's own placement formula (scale * source point + centre +
-      offset), so scale / offset stay intact while the core spins
-      independently of the skull. }
+    { Custom inner core slice: two stacked rotations. First the core's
+      own euler (CoreRot*) around its placed centre C0 = head centre +
+      the core offset Y, applied to the placement formula (scale *
+      source point + centre + offset) so scale / offset stay intact
+      while the brain spins independently of the skull. Then the HEAD
+      euler (HeadRot*) around FHeadCenter - the same trig, the same
+      origin as the outer cloud above - carries the self-rotated core
+      with the skull, so the brain orbits the head centre exactly like
+      the shell particles and stays inside the cranium while the head
+      turns. OX / OY / OZ still hold FHeadCenter from the outer loop. }
     if (FInnerCoreCount > 0) and (FInnerCoreStartIdx >= 0) and (FInnerCoreStartIdx + FInnerCoreCount <= Integer(FParticleCount)) then
     begin
-      RX := DegToRad(FCoreRotX);
-      RY := DegToRad(FCoreRotY);
-      RZ := DegToRad(FCoreRotZ);
-      CX := Cos(RX);
-      SX := Sin(RX);
-      CY := Cos(RY);
-      SY := Sin(RY);
-      CZ := Cos(RZ);
-      SZ := Sin(RZ);
-      OX := FHeadCenter.X;
-      OY := FHeadCenter.Y + FInnerCoreOffsetY;
-      OZ := FHeadCenter.Z;
+      C0X := FHeadCenter.X;
+      C0Y := FHeadCenter.Y + FInnerCoreOffsetY;
+      C0Z := FHeadCenter.Z;
       for I := 0 to FInnerCoreCount - 1 do
       begin
         if I > High(FInnerMeshResult.Points) then
           Break;
         J := FInnerCoreStartIdx + I;
         P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
-        { Scaled source point relative to the core centre. }
+        { 1) Scaled source point, still relative to the core centre. }
         TX := FInnerMeshResult.Points[I].Position.X * FInnerCoreScale;
         TY := FInnerMeshResult.Points[I].Position.Y * FInnerCoreScale;
         TZ := FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale;
-        { X axis }
+        { 2) Core's own euler around C0 (X -> Y -> Z). }
         WX := TX;
-        WY := TY * CX - TZ * SX;
-        WZ := TY * SX + TZ * CX;
-        { Y axis }
-        TX := WX * CY + WZ * SY;
+        WY := TY * CCX - TZ * CSX;
+        WZ := TY * CSX + TZ * CCX;
+        TX := WX * CCY + WZ * CSY;
         TY := WY;
-        TZ := -WX * SY + WZ * CY;
-        { Z axis }
-        WX := TX * CZ - TY * SZ;
-        WY := TX * SZ + TY * CZ;
+        TZ := -WX * CSY + WZ * CCY;
+        WX := TX * CCZ - TY * CSZ;
+        WY := TX * CSZ + TY * CCZ;
+        TX := WX + C0X;
+        TY := WY + C0Y;
+        TZ := TZ + C0Z;
+        { 3) Head euler around FHeadCenter (X -> Y -> Z) - identical
+          math to the outer cloud, applied to the placed + self-rotated
+          point. }
+        TX := TX - OX;
+        TY := TY - OY;
+        TZ := TZ - OZ;
+        WX := TX;
+        WY := TY * HCX - TZ * HSX;
+        WZ := TY * HSX + TZ * HCX;
+        TX := WX * HCY + WZ * HSY;
+        TY := WY;
+        TZ := -WX * HSY + WZ * HCY;
+        WX := TX * HCZ - TY * HSZ;
+        WY := TX * HSZ + TY * HCZ;
         P^.TX := WX + OX;
         P^.TY := WY + OY;
-        P^.TZ := WZ + OZ;
+        P^.TZ := TZ + OZ;
       end;
     end;
   finally
@@ -5840,15 +6934,17 @@ begin
   if FInnerCoreScale <> Value then
   begin
     FInnerCoreScale := EnsureRange(Value, 0.10, 1.20);
-    { Instant path: with a custom core mesh loaded the core slice is
-      rewritten in place (the placement formula only depends on scale,
-      offset and the head centre), so dragging the slider morphs the
-      brain live. Only the procedural-core / no-mesh cases still need
-      the full rebuild, and those have no core slice to retarget anyway. }
-    if (Length(FInnerMeshResult.Points) > 0) and FInnerCore and (FInnerCoreCount > 0) then
-      UpdateInnerCoreTargets
-    else
-      RebuildTargetCloud;
+    {   v0.7 - NEVER a rebuild: the placement formula only touches the
+      custom core slice's TX/TY/TZ, so UpdateInnerCoreTargets rewrites
+      them live under the data lock and flags the deferred upload -
+      dragging the slider morphs the brain in place, no forming restart.
+      It no-ops safely for every other configuration (procedural inner
+      layer, no core at all, photo / depth-map sources): the procedural
+      layer's 0.55 shrink lives in the shader and never read these
+      knobs, so those cases simply store the value - the old
+      RebuildTargetCloud fallback restarted the whole spawn animation
+      for a purely visual no-op. }
+    UpdateInnerCoreTargets;
     NotifyActivity;
   end;
 end;
@@ -5861,14 +6957,10 @@ begin
     { Same instant path as SetInnerCoreScale: rewrite the core slice's
       targets instead of rebuilding the cloud and restarting the forming
       animation. }
-    if (Length(FInnerMeshResult.Points) > 0) and FInnerCore and (FInnerCoreCount > 0) then
-      UpdateInnerCoreTargets
-    else
-      RebuildTargetCloud;
+    UpdateInnerCoreTargets;
     NotifyActivity;
   end;
 end;
-
 { Package D - rotation setters: clamp -180..+180 degrees, then retarget
   the live SSBO (UpdateRotatedTargets). No mesh reload, no forming
   animation restart - the spring physics eases the visible swing. }
@@ -6168,8 +7260,17 @@ begin
     FMouseFollow := Value;
     if not FMouseFollow then
     begin
-      FLookTargetX := 0;
-      FLookTargetY := 0;
+      {   v0.7 - handing the anchor to the wander state machine: start
+        the first free-scanning phase FROM the current gaze position (no
+        snap) and roll a fresh phase immediately; UpdateWanderGaze then
+        eases FCursorLook toward whatever the roll picks. The old code
+        zeroed the look target here, which parked the head dead-centre -
+        the wander machine replaces that with living screen scanning. }
+      FWanderTargetX := EnsureRange(FCursorLookX, -0.90, 0.90);
+      FWanderTargetY := EnsureRange(FCursorLookY, -0.65, 0.65);
+      FCursorLookX := FWanderTargetX;
+      FCursorLookY := FWanderTargetY;
+      FWanderModeTimer := 0;
     end;
     NotifyActivity;
   end;
@@ -6206,7 +7307,6 @@ begin
     Obj := Obj.Parent;
   end;
 end;
-
 { Monitor enumeration imports: EnumDisplayMonitors / GetMonitorInfoW
   live in Winapi.MultiMon, which the uses clause does not pull in. Same
   pattern as the GL entry points above - declared here, resolved by the
@@ -6215,7 +7315,6 @@ end;
 function EnumDisplayMonitors(hdc: hdc; lprcClip: PRect; lpfnEnum: TMonitorEnumProc; dwData: NativeInt): LongBool; stdcall; external user32 name 'EnumDisplayMonitors';
 
 function GetMonitorInfoW(hMonitor: THandle; lpmi: PMonitorInfoEx): LongBool; stdcall; external user32 name 'GetMonitorInfoW';
-
 { Fills one TChaosDisplayInfo slot from the MONITORINFOEX the callback
   received. Keeps the physical rcMonitor bounds - the very coordinates
   SetWindowPos expects, so no logical / physical conversion (and no
@@ -6230,7 +7329,6 @@ begin
   FDisplays[N].Bounds := AInfo.rcMonitor;
   FDisplays[N].Primary := (AInfo.dwFlags and MONITORINFOF_PRIMARY) <> 0;
 end;
-
 { EnumDisplayMonitors callback: appends every attached monitor to
   FDisplays via dwData = Self. The WinAPI contract guarantees the
   callback only runs while EnumDisplayMonitors itself is on the stack,

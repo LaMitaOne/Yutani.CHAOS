@@ -41,7 +41,7 @@ uses
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
   FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
   FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo, FMX.Layouts,
-  Yutani.Chaos.Skia.GPU, Yutani.AI.Client;
+  Yutani.Chaos.Skia.GPU, Yutani.AI.Client, Yutani.Webcam;
 
 type
   { Where the sidebar sits: free-floating or docked to one of the four edges
@@ -111,6 +111,32 @@ type
       Top-Left / Top-Right) that snaps the C.H.A.O.S. host window - and
       with it the avatar - to the named spot of its monitor. }
     FPosBtn: TRectangle;
+    {   - webcam face-follow toggle, DIRECTLY beside the Speaker button:
+    'Follow: Off' / 'Follow: On' - flips the avatar's
+    Webcam.FaceFollowEnabled, opens/closes the camera and persists the
+    state to the SAME ai.ini [Webcam] FaceFollow key the settings panel's
+    checkbox uses. Caption + teal SetBtnActive look sync through
+    RefreshFollowCaption / UpdateToggleBoxes (poll-driven, so a panel-side
+    toggle shows up here within 400 ms too). }
+    FFollowBtn: TRectangle;
+    {   - Paket B - Piper speaker selection for multi-speaker voices: one
+      compact button whose popup lists every speaker id the loaded .onnx
+      offers (VoiceSpeakerCount, capped at 20 rows) and routes the pick
+      straight into Ch.VoiceSpeakerId. Caption shows the live id. }
+    FSpeakerBtn: TRectangle;
+    {   - Paket 5 - screen vision trigger: compact button next to Send -
+    sends the current input (or the default "describe my screen" prompt)
+    together with a FRESH screenshot to the AI (multimodal request through
+    the host's vision hook). }
+    FVisionBtn: TRectangle;
+    {   - Webcam vision trigger: compact button DIRECTLY beside Screen -
+    sends the current input (or the default "look into the webcam" prompt)
+    together with one fresh WEBCAM snapshot to the AI. The camera is opened
+    for exactly that picture (on-demand start/stop inside the host's
+    webcam module), so this never keeps the LED lit. Routes through the
+    OnDirectorSideBarCam hook - same cycle-free pattern as the Screen
+    button's vision hook. }
+    FCamBtn: TRectangle;
     { Own dark popup selector shared by Dock / Screen / Mode / Emotion /
       AI Preset. FPopupKind routes the row click, FPopupActiveTag marks the
       currently selected row with the teal accent. }
@@ -161,9 +187,18 @@ type
     { Single-shot buffer so the "done" callback can nil FAnimDone BEFORE
       invoking it (the callback may start the next slide immediately). }
     FAnimCallback: TProc;
-    { Glitch button: spikes JitterAmount for ~350 ms, then restores. }
-    FGlitchTimer: TTimer;
-    FGlitchSavedJitter: Single;
+    {   v0.7 - avatar relocation bookkeeping (Despawn -> move ->
+      Respawn): while the avatar plays its despawn scanline the pending
+      target sits in FMoveX / FMoveY (FMoveSpot mirrors the popup row
+      for logging). The avatar's OnDespawnComplete event drains the
+      flag the moment csFinished lands; the 400 ms poll is the fallback
+      (event unwired externally, avatar replaced mid-despawn) and
+      FMoveSince (GetTickCount) feeds the 5 s safety timeout so a stuck
+      request can never linger forever. }
+    FMovePending: Boolean;
+    FMoveSpot: Integer;
+    FMoveX, FMoveY: Single;
+    FMoveSince: Cardinal;
     { Auto-hide state (docked + FPinned = False only). }
     FAutoHidden: Boolean;
     FSuppressClick: Boolean;
@@ -232,18 +267,59 @@ type
     procedure DoStop;
     procedure ToggleMic;
     procedure ToggleVoice;
+    {   - Paket 5 - vision send: routes the Screen button's text through
+      the OnDirectorSideBarVision hook (fresh screenshot + multimodal AI
+      request, all host-side); DoSend falls back to plain AskAI when no
+      host hooked up. The keyword detector (WantsScreenVision) runs in
+      DoSend, so BOTH entry points (button + typed/spoken keywords) land
+      here. }
+    procedure DoVisionSend(const AText: string);
+    {   - Webcam vision send: routes the Cam button's text through the
+      OnDirectorSideBarCam hook (one on-demand webcam snapshot + multimodal
+      AI request, all host-side); falls back to the plain AskAI path when
+      no host is wired. The cam-phrase keywords ("schau mich an", ...)
+      are detected centrally inside TSkChaos.AskAI, so the typed/spoken
+      path needs no detector of its own here. }
+    procedure DoCamSend(const AText: string);
+    {   - webcam face-follow toggle (Follow button, beside Speaker): flips
+      Webcam.FaceFollowEnabled on the avatar, opens/closes the camera
+      (async on ON - a cold driver open takes 0.5-2 s and must not freeze
+      the sidebar) and persists the state to ai.ini [Webcam] FaceFollow -
+      the exact key the settings panel's checkbox reads, so both UIs stay
+      in sync. }
+    procedure DoToggleFollow;
+    {   - caption sync for the Follow button ('Follow: Off' / 'Follow: On')
+      from the avatar's live Webcam.FaceFollowEnabled; called from the
+      poll and after the toggle so panel-side changes land here too. }
+    procedure RefreshFollowCaption;
+    {   - Paket 5 - True when the text asks for a look at the screen
+      ('schau mal', 'look at my screen', 'what's on my screen', 'klick
+      auf', 'click on' ...) - DoSend attaches a screenshot to exactly
+      those chat turns. }
+    function WantsScreenVision(const AText: string): Boolean;
     { Syncs the AI / STT / TTS toggle buttons from the live avatar
       (poll / show): on = teal outline + bright surface. }
     procedure UpdateToggleBoxes;
-    procedure TriggerGlitch;
-    procedure GlitchTimerTick(Sender: TObject);
+    {   v0.7 - avatar relocation (Despawn -> move -> Respawn): the
+      OnDespawnComplete handler the avatar calls on the main thread, and
+      the shared executor that sets the parked position and re-Spawns
+      (also used by the poll fallback). }
+    procedure AvatarDespawnComplete(Sender: TObject);
+    procedure ExecutePendingAvatarMove(Ch: TSkChaos);
     {   snaps the avatar control to one of the six standard spots
       of its host window (which spans the whole monitor): bottom-left /
       bottom-center / bottom-right / screen center / top-left / top-right.
-      Tag 0..5, matching PosItems. }
+      Tag 0..5, matching PosItems. A visible avatar dissolves first and
+      re-forms at the new spot; an already-dissolved one moves + spawns
+      directly. }
     procedure MoveAvatarTo(ASpot: Integer);
     procedure RefreshPresetCaption;
     procedure RefreshSpawnCaption;
+    procedure RefreshEmotionCaption;
+    {   - Paket B: syncs the Speaker button caption with the avatar's live
+      VoiceSpeakerId / VoiceSpeakerCount ('Speaker 0/1' for single-speaker
+      voices, 'Speaker 2/5' for multi-speaker ones). }
+    procedure RefreshSpeakerCaption;
     { Chat history mirror: appends one line (AI or user), trims to 60. }
     procedure AppendChat(const ALine: string; AIsAI: Boolean);
     { True when the current window aspect is portrait (narrow). }
@@ -278,6 +354,23 @@ var
     already uses uSidebar for its Director Sidebar button - the reverse
     reference would be a uses cycle), so the host installs this hook. }
   OnDirectorSideBarSettings: TNotifyEvent = nil;
+  {   - Paket 5 - vision hook, wired by Unit1: hands the sidebar's
+    Screen button / keyword-triggered chat turns to the host, which
+    captures the primary monitor (CaptureScreenBase64) and pushes the
+    text + image into the AI client's SendPromptWithScreenshot. Same
+    cycle-avoidance reason as the settings hook: the capture helper
+    lives on TForm1, and uSidebar must not reference Unit1. Signature:
+    (const AUserText: string) - the host builds the screenshot itself
+    (FRESH pixels at send time, never a cached one). }
+  OnDirectorSideBarVision: procedure(const AUserText: string) of object = nil;
+  {   - Webcam vision hook, wired by Unit1: hands the sidebar's Cam button
+    turns to the host, which takes ONE on-demand webcam snapshot (the
+    module starts the camera for the picture and stops right after - the
+    LED only blinks) and pushes text + image into the AI client's
+    SendPromptWithScreenshot. Same cycle-avoidance reason as the hooks
+    above: the capture lives on the avatar's webcam module, and uSidebar
+    must not reference Unit1. Signature mirrors OnDirectorSideBarVision. }
+  OnDirectorSideBarCam: procedure(const AUserText: string) of object = nil;
 
 { Creates (first call) and shows the Director Sidebar; persists Open = 1. }
 procedure ShowDirectorSideBar;
@@ -305,6 +398,12 @@ const
   CL_PIN_GREY = $FF7E8276;
   CL_CLOSE_RED = $FFE04F5F;
   CL_CLOSE_RED_HOT = $FF5E6E;
+  {   v0.7 - text-selection highlight for FChatMemo / FInputEdit: the
+    stock FMX SelectionFill is tuned for the light style and vanishes on
+    the dark surfaces; this translucent blue reads clearly on both
+    #262721 button surfaces and the dark backdrops (TAlphaColor layout
+    is $AABBGGRR). }
+  CL_SELECT = $6618B8FF;
   {   settings mini button (round, top right): blue #3897F0, hover
     #58ACFF (TAlphaColor layout is $AABBGGRR). }
   CL_SETTINGS_BLUE = $FFF09738;
@@ -317,7 +416,7 @@ const
   AUTOHIDE_STRIP = 4;
   MIN_W = 260;
   MIN_H = 170;
-  ANIM_MS = 280;
+  ANIM_MS = 800;
   DEF_W = 320;
   {   portrait budget (all controls stacked): top bar 44 + status
     row 30 + toggle row 32 + preset 32 + memo + fixed tail 238 = H, so the
@@ -373,6 +472,17 @@ const
   TAG_GLITCH = 17;
   TAG_LOOKUSER = 18;
   TAG_LOOKSCREEN = 19;
+  {   - Paket B - Piper speaker selector button. }
+  TAG_SPEAKER = 24;
+  {   - Paket 5 - Screen-vision send button (Screen/Vision row): fires
+    DoVisionSend with the input text or the default describe prompt. }
+  TAG_VISION = 25;
+  {   - webcam vision button (Cam, directly beside Screen): fires
+    DoCamSend with the input text or the default webcam prompt. }
+  TAG_CAM = 26;
+  {   - webcam face-follow toggle (Follow, directly beside Speaker):
+    fires DoToggleFollow. }
+  TAG_FOLLOW = 27;
 
   { Popup kinds. }
   PK_DOCK = 0;
@@ -382,6 +492,8 @@ const
   PK_PRESET = 4;
   {   avatar quick positioning rows. }
   PK_POS = 5;
+  {   - Paket B - Piper speaker rows (Tag = speaker id). }
+  PK_SPEAKER = 6;
 
   { ai.ini section + key names (persistent sidebar configuration). }
   SB_SECTION = 'Sidebar';
@@ -393,6 +505,14 @@ const
   KB_HEIGHT = 'SidebarHeight';
   KB_PINNED = 'SidebarPinned';
   KB_OPEN = 'SidebarOpen';
+
+  {   - webcam face-follow persistence: the SAME section + key the settings
+    panel's SaveAiSettings/LoadAiSettings use (uControls), so the sidebar's
+    Follow button and the panel's checkbox are two views of one stored
+    truth. DoToggleFollow writes it directly (TMemIniFile + UpdateFile,
+    exactly like SaveState below). }
+  WB_SECTION = 'Webcam';
+  WB_FACEFOLLOW = 'FaceFollow';
 
 { ---------------------------------------------------------------------------- }
 { Helpers                                                                       }
@@ -1129,11 +1249,15 @@ var
   Ch: TSkChaos;
 begin
   { Mirrors the live avatar into the three toggle buttons (nil avatar =
-    all off - they re-sync on the next poll once the avatar exists). }
+    all off - they re-sync on the next poll once the avatar exists).
+    The Follow button joins the same cadence: teal = face-follow on, so a
+    panel-side checkbox toggle (or the ai.ini restore at startup) shows up
+    here within one poll tick even though it was flipped elsewhere. }
   Ch := Chaos;
   SetBtnActive(FAiBtn, (Ch <> nil) and Ch.AiEnabled);
   SetBtnActive(FSttBtn, (Ch <> nil) and Ch.VoiceSttEnabled);
   SetBtnActive(FTtsBtn, (Ch <> nil) and Ch.VoiceTtsEnabled);
+  SetBtnActive(FFollowBtn, (Ch <> nil) and (Ch.Webcam <> nil) and Ch.Webcam.FaceFollowEnabled);
 end;
 
 procedure TDirectorSideBarForm.BtnMouseEnter(Sender: TObject);
@@ -1225,13 +1349,32 @@ end;
 
 procedure TDirectorSideBarForm.DarkenOneStyledControl(AControl: TControl);
 
+  {   v0.7 - memo selection guard: True for style objects whose name
+    (component name OR StyleName) marks them as part of the
+    text-selection visuals ('selection', 'SelectionRect', ...).
+    HideTree keeps those VISIBLE (only the white surfaces die) so the
+    bright SelectionFill actually shows through instead of being
+    opacity-0'd together with the backgrounds. A match that never
+    occurs is simply a no-op - nothing else in the memo / edit styles
+    is named / styled 'select*'. }
+  function IsSelectionObject(ARes: TFmxObject): Boolean;
+  var
+    N: string;
+  begin
+    Result := False;
+    if ARes = nil then
+      Exit;
+    N := LowerCase(ARes.Name + ' ' + ARes.StyleName);
+    Result := Pos('select', N) > 0;
+  end;
+
   procedure HideTree(ARes: TFmxObject);
   var
     J: Integer;
   begin
     if ARes = nil then
       Exit;
-    if ARes is TControl then
+    if (ARes is TControl) and (not IsSelectionObject(ARes)) then
     begin
       TControl(ARes).Opacity := 0;
       TControl(ARes).Visible := False;
@@ -1299,6 +1442,22 @@ begin
   begin
     TextSett.StyledSettings := [];
     TextSett.TextSettings.FontColor := CL_TEXT;
+  end;
+
+  { 4)   v0.7 - selection fill: FMX (re)applies the stock style on every
+    style lookup / resize / DPI change and drags the memo / edit
+    selection colour back to its light-style default (near-invisible on
+    the dark backdrop) - re-stamp the bright blue here so the text
+    selection survives every style round-trip. }
+  if AControl = FChatMemo then
+  begin
+    FChatMemo.SelectionFill.Kind := TBrushKind.Solid;
+    FChatMemo.SelectionFill.Color := CL_SELECT;
+  end
+  else if AControl = FInputEdit then
+  begin
+    FInputEdit.SelectionFill.Kind := TBrushKind.Solid;
+    FInputEdit.SelectionFill.Color := CL_SELECT;
   end;
 
 end;
@@ -1453,6 +1612,15 @@ begin
   FInputEdit.TextSettings.Font.Size := 11;
   FInputEdit.TextPrompt := 'Message C.H.A.O.S...';
   FInputEdit.OnKeyDown := InputKeyDown;
+  {   v0.7 - visible text selection: both text controls get an explicit
+    bright SelectionFill - the stock colour is calibrated for the light
+    style and a selection over the darkened memo / edit is practically
+    invisible. DarkenOneStyledControl re-stamps this after every style
+    (re)apply so FMX can never drag it back to the washed-out default. }
+  FChatMemo.SelectionFill.Kind := TBrushKind.Solid;
+  FChatMemo.SelectionFill.Color := CL_SELECT;
+  FInputEdit.SelectionFill.Kind := TBrushKind.Solid;
+  FInputEdit.SelectionFill.Color := CL_SELECT;
   {   re-darken the moment FMX (re)applies the stock style: the
     white 'background' / 'content' objects return on every style apply,
     and this hook hides them again in the same breath. }
@@ -1461,6 +1629,13 @@ begin
   FModeBtn := MakeBtn(AskModeCaption(FAskMode), TAG_MODE, ButtonClick);
   FSendBtn := MakeBtn('Send', TAG_SEND, ButtonClick);
   FStopBtn := MakeBtn('Stop', TAG_STOP, ButtonClick);
+  {   - Paket 5 - screen vision trigger right of Stop: sends the current
+    input (or the default describe prompt) WITH a fresh screenshot. }
+  FVisionBtn := MakeBtn('Screen', TAG_VISION, ButtonClick);
+  {   - webcam vision trigger DIRECTLY beside Screen: one compact 'Cam'
+    button; the row splits four ways in Relayout (Send / Screen / Cam /
+    Stop). }
+  FCamBtn := MakeBtn('Cam', TAG_CAM, ButtonClick);
   FStatusLbl := TLabel.Create(Self);
   FStatusLbl.Parent := FBackRect;
   FStatusLbl.Text := 'Status: Idle';
@@ -1488,6 +1663,16 @@ begin
   {   quick avatar positioning (bottom of the mimic block): popup
     with the six standard spots of the avatar's monitor. }
   FPosBtn := MakeBtn('Avatar Pos', TAG_POS, ButtonClick);
+  {   - Paket B - Piper speaker selection (bottom of the mimic block,
+    under Avatar Pos): popup with the loaded voice's speaker ids, the
+    pick routes into Ch.VoiceSpeakerId live. Caption syncs through the
+    poll (RefreshSpeakerCaption). }
+  FSpeakerBtn := MakeBtn('Speaker 0', TAG_SPEAKER, ButtonClick);
+  {   - webcam face-follow toggle DIRECTLY beside the Speaker button:
+  'Follow: Off' / 'Follow: On' caption (RefreshFollowCaption) plus the
+  teal SetBtnActive look (UpdateToggleBoxes); the row splits in half in
+  Relayout. }
+  FFollowBtn := MakeBtn('Follow: Off', TAG_FOLLOW, ButtonClick);
 
   { ---- dark popup selector --------------------------------------------- }
   FPopup := TRectangle.Create(Self);
@@ -1512,10 +1697,10 @@ begin
   FAnimTimer.OnTimer := AnimTick;
   FAnimTimer.Enabled := False;
 
-  FGlitchTimer := TTimer.Create(Self);
-  FGlitchTimer.Interval := 350;
-  FGlitchTimer.OnTimer := GlitchTimerTick;
-  FGlitchTimer.Enabled := False;
+  {   v0.7 - the old FGlitchTimer (JitterAmount spike / restore) is
+    retired: the Glitch button now drives TSkChaos.TriggerGlitch, whose
+    uGlitch shader uniform decays on the avatar's own render thread -
+    no main-thread timer juggling left. }
 
   { Dark backdrops for memo + edit (behind them, same rounded dark look),
     repositioned by Relayout through FitBackdrop. }
@@ -1524,6 +1709,12 @@ begin
 
   RefreshSpawnCaption;
   RefreshPresetCaption;
+  RefreshSpeakerCaption;
+  {   - webcam Follow caption starts consistent with the avatar's restored
+  ai.ini state (CreateSideBar runs after Unit1 created the avatar, so the
+  first pass already reads 'Follow: On' when face follow was persisted).
+  The teal SetBtnActive look joins through UpdateToggleBoxes below. }
+  RefreshFollowCaption;
   SetBtnCaption(FDockBtn, ModeCaption(FMode));
   SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
   SetBtnCaption(FEmotionBtn, EmotionCaption(0));
@@ -1662,6 +1853,19 @@ begin
     PK_POS:
       if (Item.Tag >= 0) and (Item.Tag <= 5) then
         MoveAvatarTo(Item.Tag);
+    {   - Paket B - Piper speaker pick: Tag IS the speaker id; the write
+      through Ch.VoiceSpeakerId forwards live to the running pipeline, so
+      the next utterance speaks with the new persona (no rebuild). }
+    PK_SPEAKER:
+      begin
+        Ch := Chaos;
+        if (Ch <> nil) and (Item.Tag >= 0) then
+        begin
+          Ch.VoiceSpeakerId := Item.Tag;
+          AppendChat(Format('Piper speaker -> %d', [Item.Tag]), False);
+          RefreshSpeakerCaption;
+        end;
+      end;
     PK_PRESET:
       begin
         Ch := Chaos;
@@ -1799,8 +2003,53 @@ begin
       ShowPopup(PK_MODE, ModeItems, FAskMode, FModeBtn);
     TAG_SEND: DoSend;
     TAG_STOP: DoStop;
+    TAG_VISION:
+      begin
+        {   - Paket 5: Screen button - the input edit's text (or the
+          default describe prompt when empty) goes out WITH a fresh
+          screenshot. The chat mirror + input clearing happen inside
+          DoVisionSend so both paths (button + keyword) behave alike. }
+        if Trim(FInputEdit.Text) <> '' then
+          DoVisionSend(Trim(FInputEdit.Text))
+        else
+          DoVisionSend('Describe what is on my screen right now.');
+      end;
+    TAG_CAM:
+      begin
+        {   - Cam button: the input edit's text (or the default webcam
+          prompt when empty) goes out WITH one fresh webcam snapshot. The
+          chat mirror + input clearing happen inside DoCamSend so button
+          and future keyword paths behave alike. }
+        if Trim(FInputEdit.Text) <> '' then
+          DoCamSend(Trim(FInputEdit.Text))
+        else
+          DoCamSend('Look into the webcam and tell me what you see.');
+      end;
     TAG_POS:
       ShowPopup(PK_POS, PosItems, -1, FPosBtn);
+    {   - Paket B - Piper speaker selection: popup rows 0..
+      VoiceSpeakerCount-1 (capped at 20 so the popup fits), Tag carries
+      the speaker id; the pick routes into Ch.VoiceSpeakerId live. }
+    TAG_SPEAKER:
+      begin
+        if Ch <> nil then
+        begin
+          SetLength(Items, Min(Ch.VoiceSpeakerCount, 20));
+          Cnt := 0;
+          for I := 0 to Min(Ch.VoiceSpeakerCount, 20) - 1 do
+          begin
+            if I = Ch.VoiceSpeakerId then
+              Items[Cnt] := Item(Format('Speaker %d (active)', [I]), I)
+            else
+              Items[Cnt] := Item(Format('Speaker %d', [I]), I);
+            Inc(Cnt);
+          end;
+          if Cnt > 1 then
+            ShowPopup(PK_SPEAKER, Items, Ch.VoiceSpeakerId, FSpeakerBtn)
+          else if Cnt = 1 then
+            AppendChat('Voice has only 1 speaker (id 0)', True);
+        end;
+      end;
     TAG_AI:
       begin
         if Ch <> nil then
@@ -1823,7 +2072,14 @@ begin
     TAG_NOD: if Ch <> nil then Ch.HandleAICommandTag('nod');
     TAG_SHAKE: if Ch <> nil then Ch.HandleAICommandTag('shake');
     TAG_TILT: if Ch <> nil then Ch.HandleAICommandTag('tilt');
-    TAG_GLITCH: TriggerGlitch;
+    {   v0.7 - the REAL glitch: the avatar's TriggerGlitch arms the
+      uGlitch shader uniform (horizontal scanline slice jumps, accent
+      flicker, particle spikes) which decays over 0.45 s on the render
+      thread. Pure uniform path - no JitterAmount spike, no
+      main-thread timer anymore. }
+    TAG_GLITCH:
+      if Ch <> nil then
+        Ch.TriggerGlitch(0.45);
     TAG_LOOKUSER:
       if Ch <> nil then
       begin
@@ -1835,12 +2091,22 @@ begin
     TAG_LOOKSCREEN:
       if Ch <> nil then
       begin
-        { Look Screen = a calm, straight-ahead stare into the screen plane:
-          the gaze override releases (look_user clears any armed direction)
-          and mouse tracking pauses, so the head rests forward instead of
-          chasing the cursor. Look User re-enables tracking. }
+        { Look Screen: mouse tracking pauses and the avatar's own free
+          scanning takes over (v0.7): the gaze wanders the full screen
+          radius - wide swings, quick "there, there and there" saccade
+          series and calm rest pauses - instead of chasing the cursor.
+          SetMouseFollow hands over from the current gaze position
+          without a snap. Look User re-enables the cursor tracking. }
         Ch.HandleAICommandTag('look_user');
         Ch.MouseFollow := False;
+      end;
+    TAG_FOLLOW:
+      begin
+        {   - webcam face-follow toggle: everything (flag, camera, ai.ini,
+          caption + active look) lives in DoToggleFollow - the visual sync
+          runs there too, so the button arm stays one line like the other
+          toggles. }
+        DoToggleFollow;
       end;
   end;
 end;
@@ -1868,6 +2134,18 @@ begin
   if Ch = nil then
     Exit;
   AppendChat('You: ' + Txt, False);
+  {   - Paket 5: keyword trigger - phrases like 'schau mal', 'look at my
+    screen', 'what's on my screen', 'klick auf' / 'click on' automatically
+    get a FRESH screenshot attached, exactly like the Screen button but
+    without pressing it. Detection BEFORE the ask-mode branch so every
+    mode (voice / silent / speak) benefits. Falls back to the plain path
+    when no host hook is wired (or the capture failed - the hook decides
+    and reports through the status line). }
+  if WantsScreenVision(Txt) then
+  begin
+    DoVisionSend(Txt);
+    Exit;
+  end;
   case FAskMode of
     0: Ch.SpeakVoice(Txt);
   else
@@ -1885,6 +2163,85 @@ begin
       end;
       Ch.AskAI(Txt);
     end;
+  end;
+end;
+
+procedure TDirectorSideBarForm.DoVisionSend(const AText: string);
+var
+  Txt: string;
+begin
+  {   - Paket 5: chat turn WITH a screenshot. The input edit is consumed
+    here (both the Screen button and the keyword path in DoSend land
+    here), the turn lands in the chat mirror, then the OnDirectorSideBar
+    vision hook hands text to the HOST: Unit1 captures the primary
+    monitor right now (CaptureScreenBase64 - pixels are at most a few
+    hundred ms old) and pushes text + image into the AI client's
+    SendPromptWithScreenshot. No hook (Unit1 not wired / hostless run):
+    fall back to the plain AskAI path so the question is at least
+    answered, with a hint in the chat mirror. }
+  Txt := Trim(AText);
+  if Txt = '' then
+    Txt := 'Describe what is on my screen right now.';
+  if Trim(FInputEdit.Text) = Txt then
+    FInputEdit.Text := '';
+  AppendChat('You: ' + Txt, False);
+  if Assigned(OnDirectorSideBarVision) then
+    OnDirectorSideBarVision(Txt)
+  else
+  begin
+    AppendChat('Vision not available (host not wired) - sending text only.', True);
+    if Chaos <> nil then
+      Chaos.AskAI(Txt);
+  end;
+end;
+
+function TDirectorSideBarForm.WantsScreenVision(const AText: string): Boolean;
+const
+  {   - Paket 5: screen-vision keyword list. Kept as a const array (not
+    inline Pos chains) so the next phrase is one line. Substring match on
+    the lower-cased text - STT output and typed chat are both plain
+    prose, and a word-boundary check would miss 'screen?' or 'mal,...'. }
+  KEYWORDS: array[0..8] of string = (
+    'schau mal', 'guck mal', 'sieh dir das an',
+    'look at my screen', 'look at the screen', 'what''s on my screen', 'what is on my screen',
+    'klick auf', 'click on');
+var
+  XLow: string;
+  I: Integer;
+begin
+  XLow := LowerCase(AText);
+  for I := Low(KEYWORDS) to High(KEYWORDS) do
+    if Pos(KEYWORDS[I], XLow) > 0 then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TDirectorSideBarForm.DoCamSend(const AText: string);
+var
+  Txt: string;
+begin
+  {   - webcam vision turn: mirrors DoVisionSend one-to-one, only the
+  camera differs. The input edit is consumed here, the turn lands in the
+  chat mirror, then the OnDirectorSideBarCam hook hands the text to the
+  HOST: the avatar's zero-dependency webcam module takes exactly one
+  snapshot (on-demand start -> frame -> stop, the LED blinks for the
+  picture only) and the host pushes text + image into the AI client's
+  SendPromptWithScreenshot. No hook (hostless run / Unit1 not wired):
+  fall back to the plain AskAI path so the question is at least answered,
+  with a hint in the chat mirror. }
+  Txt := Trim(AText);
+  if Txt = '' then
+    Txt := 'Look into the webcam and tell me what you see.';
+  if Trim(FInputEdit.Text) = Txt then
+    FInputEdit.Text := '';
+  AppendChat('You: ' + Txt, False);
+  if Assigned(OnDirectorSideBarCam) then
+    OnDirectorSideBarCam(Txt)
+  else
+  begin
+    AppendChat('Webcam not available (host not wired) - sending text only.', True);
+    if Chaos <> nil then
+      Chaos.AskAI(Txt);
   end;
 end;
 
@@ -1929,6 +2286,100 @@ begin
   UpdateToggleBoxes;
 end;
 
+procedure TDirectorSideBarForm.DoToggleFollow;
+var
+  Ch: TSkChaos;
+  Cam: TYutaniWebcam;
+  NewState: Boolean;
+  Ini: TMemIniFile;
+begin
+  {   - webcam face-follow master switch, sidebar-side. Mirrors the settings
+  panel's 'Webcam Face Follow (Local)' checkbox exactly: the flag lands on
+  the avatar FIRST (the render thread's gaze layer reads it through the
+  tracking snapshot every frame), then the camera - ON opens the device on
+  a background thread (a cold driver open takes 0.5-2 s, the sidebar must
+  not freeze; the BeginSession bracket lets the avatar's destructor wait
+  for the open), OFF stops it right here so the webcam LED goes dark the
+  moment the button flips back. Finally the state persists to the SAME
+  ai.ini [Webcam] FaceFollow key the panel uses, so both UIs show one
+  truth on the next panel open (the panel's open checkbox follows through
+  its 400 ms status-poll sync - see uControls.OnFpsTimer). }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  Cam := Ch.Webcam;
+  if Cam = nil then
+    Exit;
+  NewState := not Cam.FaceFollowEnabled;
+  Cam.FaceFollowEnabled := NewState;
+
+  {   ai.ini FIRST: a crash right after the toggle must still restore the
+  chosen state on the next start. TMemIniFile + UpdateFile, exactly like
+  SaveState - the panel's LoadAiSettings reads the same key. All writes
+  run on the main thread (click here, panel handlers there), so the
+  read-modify-write cycles never interleave. }
+  Ini := TMemIniFile.Create(SideBarIniPath);
+  try
+    Ini.WriteBool(WB_SECTION, WB_FACEFOLLOW, NewState);
+    Ini.UpdateFile;
+  finally
+    Ini.Free;
+  end;
+
+  if NewState then
+  begin
+    Ch.AppendDebugLog('Sidebar Follow ON - webcam face follow enabled');
+    {   async camera open: a start failure (camera busy / absent) only
+      lands in the debug log - the button stays ON and a retry is one
+      click, exactly like the panel's checkbox behaviour. }
+    if not Cam.Running then
+      TThread.CreateAnonymousThread(
+        procedure
+        begin
+          if not Cam.BeginSession then
+            Exit;
+          try
+            if (not Cam.Running) and Cam.FaceFollowEnabled then
+            begin
+              if Cam.Start(0) then
+                Ch.AppendDebugLog('Sidebar Follow: camera started, tracking at 160x120')
+              else
+                Ch.AppendDebugLog('Sidebar Follow: camera start failed - ' + Cam.LastStatus);
+            end;
+          finally
+            Cam.EndSession;
+          end;
+        end).Start;
+  end
+  else
+  begin
+    {   OFF stops synchronously: Stop is a fast handshake (preview off,
+      driver disconnect, window destroy, worker join - the event waits
+      only guard pathological driver hangs), and the LED must be visibly
+      dark when the caption flips. The auto-glance timer re-opens the
+      camera on demand at its next interval. }
+    Cam.Stop;
+    Ch.AppendDebugLog('Sidebar Follow OFF - camera stopped');
+  end;
+  UpdateToggleBoxes;
+  RefreshFollowCaption;
+end;
+
+procedure TDirectorSideBarForm.RefreshFollowCaption;
+var
+  Ch: TSkChaos;
+begin
+  {   - 'Follow: On' / 'Follow: Off' from the avatar's live
+  Webcam.FaceFollowEnabled. Called from the poll (so a panel-side checkbox
+  toggle shows up here within one 400 ms tick) and right after the button
+  flip; the teal active look rides along through UpdateToggleBoxes. }
+  Ch := Chaos;
+  if (Ch <> nil) and (Ch.Webcam <> nil) and Ch.Webcam.FaceFollowEnabled then
+    SetBtnCaption(FFollowBtn, 'Follow: On')
+  else
+    SetBtnCaption(FFollowBtn, 'Follow: Off');
+end;
+
 procedure TDirectorSideBarForm.MoveAvatarTo(ASpot: Integer);
 var
   Ch: TSkChaos;
@@ -1942,7 +2393,16 @@ begin
     Unit1's startup placement uses keeps the figure clear of the edges,
     and ClampIntoParent-style EnsureRange math makes the result safe on any
     monitor size. Runs on the main thread (ButtonClick), so FMX property
-    writes are fine. }
+    writes are fine.
+      v0.7 - Despawn -> move -> Respawn: a VISIBLE avatar (csActive /
+    csForming) dissolves first via its scanline animation; the target is
+    parked (FMove*) and the avatar's OnDespawnComplete event - fired on
+    the main thread by the csFinished transition - sets the position and
+    re-Spawns at the new spot. An ALREADY dissolved avatar (csFinished)
+    moves + spawns directly; csFading (a despawn already running, e.g.
+    from the Spawn/Despawn button) just re-targets the parked move and
+    lets the running animation finish (Despawn no-ops in that state).
+    All non-blocking: no wait loop, the poll carries a fallback. }
   Ch := Chaos;
   if Ch = nil then
     Exit;
@@ -1966,33 +2426,61 @@ begin
   end;
   NewX := EnsureRange(NewX, 0, Max(Host.ClientWidth - Ch.Width, 0));
   NewY := EnsureRange(NewY, 0, Max(Host.ClientHeight - Ch.Height, 0));
-  Ch.Position.X := NewX;
-  Ch.Position.Y := NewY;
+  if Ch.State = csFinished then
+  begin
+    { Already dissolved: place + re-form immediately - the same direct
+      path the old code took for every state. }
+    Ch.Position.X := NewX;
+    Ch.Position.Y := NewY;
+    Ch.Spawn;
+    RefreshSpawnCaption;
+  end
+  else
+  begin
+    { csActive / csForming / csFading: park the target, wire the event
+      and dissolve (a no-op while already fading). The handler unwires
+      itself after the move so a later manual Despawn cannot re-fire a
+      stale relocation. }
+    FMovePending := True;
+    FMoveSpot := ASpot;
+    FMoveX := NewX;
+    FMoveY := NewY;
+    FMoveSince := GetTickCount;
+    Ch.OnDespawnComplete := AvatarDespawnComplete;
+    Ch.Despawn;
+    RefreshSpawnCaption;
+  end;
 end;
 
-procedure TDirectorSideBarForm.TriggerGlitch;
+procedure TDirectorSideBarForm.AvatarDespawnComplete(Sender: TObject);
 var
   Ch: TSkChaos;
 begin
-  { Glitch = a short JitterAmount spike (visual static), restored after
-    350 ms. JitterAmount is a live uniform - no rebuild involved. }
-  Ch := Chaos;
-  if Ch = nil then
+  {   v0.7 - the avatar finished its despawn scanline (the event fires
+  on the main thread, queued by the render thread's csFinished
+  transition): run the parked move + respawn, then unwire the handler so
+  a later manual Despawn never re-fires a stale relocation. Guard
+  against a torn-down form / avatar the same way the poll does. }
+  if (csDestroying in ComponentState) or (not (Sender is TSkChaos)) then
     Exit;
-  FGlitchSavedJitter := Ch.JitterAmount;
-  Ch.JitterAmount := 2.0;
-  FGlitchTimer.Enabled := False;
-  FGlitchTimer.Enabled := True;
+  Ch := TSkChaos(Sender);
+  Ch.OnDespawnComplete := nil;
+  ExecutePendingAvatarMove(Ch);
 end;
 
-procedure TDirectorSideBarForm.GlitchTimerTick(Sender: TObject);
-var
-  Ch: TSkChaos;
+procedure TDirectorSideBarForm.ExecutePendingAvatarMove(Ch: TSkChaos);
 begin
-  FGlitchTimer.Enabled := False;
-  Ch := Chaos;
-  if Ch <> nil then
-    Ch.JitterAmount := FGlitchSavedJitter;
+  {   v0.7 - shared executor (event + poll fallback): sets the parked
+  position and re-Spawns the avatar. Position writes and Spawn run on
+  the main thread exactly like MoveAvatarTo's direct path; the spawn
+  caption follows so the smart Spawn/Despawn toggle stays truthful. }
+  if (not FMovePending) or (Ch = nil) then
+    Exit;
+  Ch.Position.X := FMoveX;
+  Ch.Position.Y := FMoveY;
+  Ch.Spawn;
+  FMovePending := False;
+  RefreshSpawnCaption;
 end;
 
 procedure TDirectorSideBarForm.Relayout;
@@ -2066,13 +2554,20 @@ begin
       Y := Y + 32;
       { Fixed tail below the memo: 6 (gap) + 30 (input) + 6 + 26
         (send/stop) + 6 + 26 + 6 + 26 + 6 + 26 + 6 + 26 (four mimic rows)
-        + 6 + 26 (Avatar Pos) + 10 (bottom) = 238. }
-      FChatMemo.SetBounds(X, Y, W - 20, Max(H - Y - 238, 60));
+        + 6 + 26 (Avatar Pos) + 6 + 26 (Speaker) + 10 (bottom) = 270. }
+      FChatMemo.SetBounds(X, Y, W - 20, Max(H - Y - 270, 60));
       Y := Y + FChatMemo.Height + 6;
       FInputEdit.SetBounds(X, Y, W - 20, 30);
       Y := Y + 36;
-      FSendBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
-      FStopBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      {   - Paket 5: portrait send row gets the Screen button as the
+        second (narrow) button and the Cam button DIRECTLY beside it; the
+        38% / 22% / 15% / 25% split keeps 'Send' and 'Stop' readable on
+        narrow panels while 'Screen' and 'Cam' stay wide enough for their
+        captions. }
+      FSendBtn.SetBounds(X, Y, (W - 26) * 0.38, 26);
+      FVisionBtn.SetBounds(X + (W - 26) * 0.38 + 3, Y, (W - 26) * 0.22 - 4, 26);
+      FCamBtn.SetBounds(X + (W - 26) * 0.60 + 3, Y, (W - 26) * 0.15 - 4, 26);
+      FStopBtn.SetBounds(X + (W - 26) * 0.75 + 3, Y, (W - 26) * 0.25 - 3, 26);
       Y := Y + 32;
       { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10. }
       FEmotionBtn.SetBounds(X, Y, W - 20, 26);
@@ -2087,23 +2582,44 @@ begin
       FLookScreenBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
       Y := Y + 32;
       FPosBtn.SetBounds(X, Y, W - 20, 26);
+      Y := Y + 32;
+      {   - Paket B - Piper speaker row closes the portrait stack flush at
+        H - 10; the memo formula above reserves the tail through its 238.
+        The webcam Follow toggle sits DIRECTLY beside it - the row splits
+        in half exactly like the mimic two-button rows. }
+      FSpeakerBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FFollowBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
     end
     else
     begin
       { ---- landscape: chat left, everything else right -----------------
-        Left column: preset, FLEXIBLE memo, input, Send / Stop ending
-        flush at H - 10. Right column: the toggle bar, the mimic block and
-        the status label filling the rest - also flush at H - 10. }
+        Left column: preset, FLEXIBLE memo, input, Send / Screen / Stop
+        ending flush at H - 10. Right column, TOP FIRST: the status label
+        (Fix 6 - it used to fall into the empty bottom right corner and
+        was effectively invisible; now it sits directly ABOVE the toggle
+        bar exactly like in portrait), then the toggle bar, the mimic
+        block, and the speaker row. }
       FPresetBtn.SetBounds(X, Y, W * 0.55 - 14, 26);
       { Memo bottom edge lands at H - 78 (6 gap + 30 input + 6 + 26 send
-        row + 10 bottom margin = 78), so Send / Stop close the window
-        flush at H - 10. }
+        row + 10 bottom margin = 78), so Send / Screen / Stop close the
+        window flush at H - 10. }
       FChatMemo.SetBounds(X, Y + 32, W * 0.55 - 14, Max(H - Y - 110, 60));
       FInputEdit.SetBounds(X, H - 72, W * 0.55 - 14, 30);
-      FSendBtn.SetBounds(X, H - 36, (W * 0.55 - 20) * 0.5, 26);
-      FStopBtn.SetBounds(X + (W * 0.55 - 20) * 0.5 + 6, H - 36, (W * 0.55 - 20) * 0.5 - 6, 26);
+      {   - Paket 5 + webcam: the Screen button squeezes between Send and
+        Stop, the compact Cam button DIRECTLY beside Screen - the send row
+        splits 38% / 22% / 15% / 25% so 'Send' and 'Stop' stay readable. }
+      FSendBtn.SetBounds(X, H - 36, (W * 0.55 - 26) * 0.38, 26);
+      FVisionBtn.SetBounds(X + (W * 0.55 - 26) * 0.38 + 3, H - 36, (W * 0.55 - 26) * 0.22 - 4, 26);
+      FCamBtn.SetBounds(X + (W * 0.55 - 26) * 0.60 + 3, H - 36, (W * 0.55 - 26) * 0.15 - 4, 26);
+      FStopBtn.SetBounds(X + (W * 0.55 - 26) * 0.75 + 6, H - 36, (W * 0.55 - 26) * 0.25 - 6, 26);
       X := W * 0.55 + 6;
-      { Toggle bar row (row 2/3 equivalent on the right column). }
+      {   - Fix 6: status label at the TOP of the right column, full
+        column width, ~22 px - same prominent spot as the portrait
+        layout's row 2, one glance for the live voice / AI state. }
+      FStatusLbl.SetBounds(X, Y, W - X - 10, 22);
+      FStatusLbl.WordWrap := False;
+      Y := Y + 28;
+      { Toggle bar row right below the status label. }
       FAiBtn.SetBounds(X, Y, (W - X - 16) * 0.2, 26);
       FSttBtn.SetBounds(X + (W - X - 16) * 0.2 + 2, Y, (W - X - 16) * 0.2, 26);
       FTtsBtn.SetBounds(X + (W - X - 16) * 0.4 + 4, Y, (W - X - 16) * 0.2, 26);
@@ -2116,9 +2632,11 @@ begin
       FLookUserBtn.SetBounds(X, Y + 128, (W - X - 16) * 0.5, 26);
       FLookScreenBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 128, (W - X - 16) * 0.5, 26);
       FPosBtn.SetBounds(X, Y + 160, W - X - 10, 26);
-      { Status label fills the remaining right column down to H - 10. }
-      FStatusLbl.SetBounds(X, Y + 192, W - X - 10, Max(H - 10 - (Y + 192), 18));
-      FStatusLbl.WordWrap := True;
+      {   - Paket B - Piper speaker row right below Avatar Pos in the
+        landscape right column; the webcam Follow toggle fills the second
+        half of that row, matching the mimic two-button split. }
+      FSpeakerBtn.SetBounds(X, Y + 192, (W - X - 16) * 0.5, 26);
+      FFollowBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 192, (W - X - 16) * 0.5, 26);
     end;
     { Dark backdrops follow their controls (NO z-order work - see
       FitBackdrop). }
@@ -2161,6 +2679,18 @@ begin
   end;
 end;
 
+procedure TDirectorSideBarForm.RefreshEmotionCaption;
+var
+  Ch: TSkChaos;
+begin
+  Ch := Chaos;
+  if Ch <> nil then
+    SetBtnCaption(FEmotionBtn, EmotionCaption(Ord(Ch.EmotionMode)))
+  else
+    SetBtnCaption(FEmotionBtn, EmotionCaption(0));
+end;
+
+
 procedure TDirectorSideBarForm.RefreshSpawnCaption;
 var
   Ch: TSkChaos;
@@ -2171,6 +2701,24 @@ begin
     SetBtnCaption(FSpawnBtn, 'Spawn')
   else
     SetBtnCaption(FSpawnBtn, 'Despawn');
+end;
+
+procedure TDirectorSideBarForm.RefreshSpeakerCaption;
+var
+  Ch: TSkChaos;
+begin
+  {   - Paket B: mirrors the avatar's live Piper speaker selection into
+    the button caption - 'Speaker 0/1' for the single-speaker default,
+    'Speaker 2/5' style once a multi-speaker voice is loaded. Called from
+    the poll (a later voice load / live pick lands here) and right after
+    the popup pick. }
+  Ch := Chaos;
+  if (Ch <> nil) and (Ch.VoiceSpeakerCount > 1) then
+    SetBtnCaption(FSpeakerBtn, Format('Speaker %d/%d', [Ch.VoiceSpeakerId, Ch.VoiceSpeakerCount]))
+  else if Ch <> nil then
+    SetBtnCaption(FSpeakerBtn, Format('Speaker %d', [Ch.VoiceSpeakerId]))
+  else
+    SetBtnCaption(FSpeakerBtn, 'Speaker 0');
 end;
 
 procedure TDirectorSideBarForm.RefreshPresetCaption;
@@ -2213,6 +2761,24 @@ begin
   if csDestroying in ComponentState then
     Exit;
   Ch := Chaos;
+  { 0)   v0.7 - pending avatar move (Despawn -> move -> Respawn): the
+     poll is the FALLBACK next to the avatar's OnDespawnComplete event -
+     it catches a completed despawn whose event was unwired externally
+     and drains the request once csFinished is visible. A nil avatar
+     (shut down mid-despawn) or a 5 s timeout (stuck state machine)
+     simply drops the pending flag. }
+  if FMovePending then
+  begin
+    if Ch = nil then
+      FMovePending := False
+    else if Ch.State = csFinished then
+    begin
+      Ch.OnDespawnComplete := nil;
+      ExecutePendingAvatarMove(Ch);
+    end
+    else if GetTickCount - FMoveSince > 5000 then
+      FMovePending := False;
+  end;
   { 1) Monitor self-healing: WM_DISPLAYCHANGE may be missed (no hooked
      wndproc here), so the poll re-validates the stored monitor + position
      against the LIVE Screen.Displays every tick. A healed floating
@@ -2245,6 +2811,13 @@ begin
   { 3) Spawn caption + toggle checkboxes follow the live avatar. }
   RefreshSpawnCaption;
   UpdateToggleBoxes;
+  {   - Paket B: speaker caption tracks the live id / count (a voice load
+    finishing in the background or a pick made elsewhere shows up here). }
+  RefreshSpeakerCaption;
+  {   - webcam Follow caption tracks the live face-follow flag (the button
+    was flipped here, in the settings panel, or restored from ai.ini at
+    startup - all three land in the same caption + SetBtnActive look). }
+  RefreshFollowCaption;
   { 4) Status label + chat mirror: the avatar publishes every state change
      through VoiceStatusText; AI answers arrive there as 'AI: ...'. }
   if Ch <> nil then
@@ -2369,17 +2942,25 @@ begin
   DarkenStyledControls;
   RefreshSpawnCaption;
   RefreshPresetCaption;
+  RefreshEmotionCaption;
   UpdateToggleBoxes;
 end;
 
 procedure TDirectorSideBarForm.DoDestroy(Sender: TObject);
+var
+  Ch: TSkChaos;
 begin
   if FPollTimer <> nil then
     FPollTimer.Enabled := False;
   if FAnimTimer <> nil then
     FAnimTimer.Enabled := False;
-  if FGlitchTimer <> nil then
-    FGlitchTimer.Enabled := False;
+  {   v0.7 - unwire the despawn hook while BOTH sides still live: the
+    avatar may outlive this form (Unit1 frees it after
+    ShutDownDirectorSideBar), and its queued OnDespawnComplete would
+    otherwise call into freed memory. }
+  Ch := Chaos;
+  if (Ch <> nil) and (not (csDestroying in Ch.ComponentState)) then
+    Ch.OnDespawnComplete := nil;
   if GDirectorSideBar = Self then
     GDirectorSideBar := nil;
 end;

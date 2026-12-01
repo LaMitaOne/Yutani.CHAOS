@@ -15,7 +15,9 @@ uses
   Yutani.Audio.PiperTTS in 'Yutani.Audio.PiperTTS.pas',
   Yutani.Audio.Vosk in 'Yutani.Audio.Vosk.pas',
   Yutani.AI.Client in 'Yutani.AI.Client.pas',
-  uSidebar in 'uSidebar.pas';
+  uSidebar in 'uSidebar.pas',
+  Yutani.Webcam in 'Yutani.Webcam.pas',
+  Yutani.SystemSenses in 'Yutani.SystemSenses.pas';
 
 {$R *.res}
 

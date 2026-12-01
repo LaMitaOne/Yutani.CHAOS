@@ -1,5 +1,4 @@
 unit Yutani.Audio.Pipeline;
-
 {$POINTERMATH ON}
 
 {==============================================================================*
@@ -47,8 +46,8 @@ unit Yutani.Audio.Pipeline;
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Math, Winapi.Windows, MiniAudio4Delphi,
-  Yutani.Audio.Vosk, Yutani.Audio.PiperTTS;
+  System.SysUtils, System.Classes, System.Math, System.IOUtils, Winapi.Windows,
+  MiniAudio4Delphi, Yutani.Audio.Vosk, Yutani.Audio.PiperTTS;
 
 const
   // ma_device_config field offsets on Win64 (see miniaudio.h, struct
@@ -67,12 +66,10 @@ const
 type
   // matches: void (* ma_device_data_proc)(ma_device*, void*, const void*, ma_uint32)
   TMaDeviceDataProc = procedure(pDevice: Pointer; pOutput: Pointer; pInput: Pointer; frameCount: Cardinal); cdecl;
-
   { Event signatures re-exported for convenience (same as in the units). }
   TVoicePipelineHeard = procedure(Sender: TObject; const AText: string; AIsFinal: Boolean) of object;
 
   TVoicePipelineMessage = procedure(Sender: TObject; const AMsg: string) of object;
-
   { TYutaniVoicePipeline - microphone -> Vosk STT -> (your logic) ->
     Piper TTS -> MiniAudio playback + mouth amplitude. }
   TYutaniVoicePipeline = class(TObject)
@@ -97,6 +94,17 @@ type
     FOnTtsEnd: TVoicePipelineMessage;
     FOnError: TVoicePipelineMessage;
     FOnFallback: TVoicePipelineMessage;
+    {   - Piper speaker selection: the .onnx voice's speaker id handed to
+      SherpaBridge_Generate (multi-speaker voices switch their persona
+      through it). 0 = the first / default speaker; the value is written
+      straight through to the TTS instance BEFORE the first generation and
+      live at any time afterwards (the worker reads it per utterance). }
+    FSpeakerId: Integer;
+    {   - speaker count read from the voice's sidecar .onnx.json
+      (num_speakers, default 1 when the file or the key is absent). Kept
+      beside the id so the panel can clamp its Speaker ID spinner /
+      popup to Max(0, NumSpeakers - 1). }
+    FNumSpeakers: Integer;
 
     procedure HandlePartial(Sender: TObject; const AText: string);
     procedure HandleFinal(Sender: TObject; const AText: string);
@@ -120,6 +128,17 @@ type
     procedure SetMicLipSyncOnly(const Value: Boolean);
     function GetMicMuted: Boolean;
     procedure SetMicMuted(const Value: Boolean);
+    {   - SpeakerId write-through: forwards to the live TTS instance (the
+      worker reads FSpeakerId per utterance) and clamps into 0..
+      Max(0, NumSpeakers - 1) so an out-of-range spinner value can never
+      hand the bridge an invalid speaker id. }
+    function GetSpeakerId: Integer;
+    procedure SetSpeakerId(const Value: Integer);
+    function GetNumSpeakers: Integer;
+    {   - reads the .onnx.json sidecar beside the piper model and extracts
+      'num_speakers' (default 1 when absent); called from Setup with the
+      RESOLVED model path so multi-speaker voices open their full id range. }
+    function NumSpeakersFromOnnxJson(const AModelPath: string): Integer;
   public
     constructor Create;
     destructor Destroy; override;
@@ -175,9 +194,21 @@ type
 
     { Error / fallback notifications (worker thread). }
     property OnError: TVoicePipelineMessage read FOnError write FOnError;
-    property OnFallback: TVoicePipelineMessage read FOnFallback write FOnFallback;
-  end;
 
+    { Error / fallback notifications (worker thread). }
+    property OnFallback: TVoicePipelineMessage read FOnFallback write FOnFallback;
+
+    {   - Piper speaker selection (multi-speaker VITS voices): the id the
+      TTS worker hands to SherpaBridge_Generate. Writes are clamped to
+      0..Max(0, NumSpeakers - 1) and forward live to the TTS instance, so
+      the panel's Speaker ID spinner takes effect on the NEXT utterance
+      without any rebuild. }
+    property SpeakerId: Integer read GetSpeakerId write SetSpeakerId;
+    {   - number of voices the loaded .onnx model offers (from its sidecar
+      .onnx.json 'num_speakers', default 1). The panel clamps its Speaker
+      ID spinner / popup against this; 1 keeps the single-speaker default. }
+    property NumSpeakers: Integer read GetNumSpeakers;
+  end;
   { The capture callback handed to miniaudio. pUserData is the pipeline. }
 procedure YutaniCaptureCallback(pDevice: Pointer; pOutput: Pointer; pInput: Pointer; frameCount: Cardinal); cdecl;
 
@@ -188,7 +219,6 @@ var
   // pointer, so the (single) active pipeline registers itself here.
   // (Initialized in the initialization section below.)
   YutaniActivePipeline: TYutaniVoicePipeline;
-
 {------------------------------------------------------------------------------}
 { Helpers to fill the ma_device_config byte buffer                             }
 {------------------------------------------------------------------------------}
@@ -202,7 +232,6 @@ procedure PutPointer(var Buf: TArray<Byte>; Offset: Integer; Value: Pointer);
 begin
   Move(Value, Buf[Offset], 8);
 end;
-
 {------------------------------------------------------------------------------}
 { Capture callback (runs on the miniaudio device thread!)                      }
 {------------------------------------------------------------------------------}
@@ -223,7 +252,6 @@ begin
       Pipeline.FStt.FeedPCM16(pInput, frameCount * 2); // s16 mono: 2 bytes/frame
   end;
 end;
-
 {------------------------------------------------------------------------------}
 { TYutaniVoicePipeline                                                         }
 {------------------------------------------------------------------------------}
@@ -238,6 +266,11 @@ begin
   FAutoReply := True;
   FMicLipSyncOnly := False;
   FMicAmplitude := 0.0;
+  {   - speaker selection starts at the first voice; the count stays at
+    the conservative 1 until the piper model load found a sidecar
+    .onnx.json that says otherwise (Setup / NumSpeakersFromOnnxJson). }
+  FSpeakerId := 0;
+  FNumSpeakers := 1;
 end;
 
 destructor TYutaniVoicePipeline.Destroy;
@@ -387,6 +420,16 @@ begin
   FTts.OnSpeakEnd := HandleTtsEnd;
   FTts.OnError := HandleTtsError;
   FTts.OnFallback := HandleFallback;
+  {   - Piper speaker selection: apply the configured id BEFORE the model
+    load (SherpaBridge_Generate reads it per utterance) and resolve the
+    sidecar .onnx.json beside the model so the panel knows the valid id
+    range (num_speakers, default 1). The clamp afterwards guarantees the
+    stored id fits a voice that was exchanged for a single-speaker one. }
+  FTts.SpeakerId := FSpeakerId;
+  FNumSpeakers := NumSpeakersFromOnnxJson(APiperModelPath);
+  if FSpeakerId > Max(0, FNumSpeakers - 1) then
+    FSpeakerId := Max(0, FNumSpeakers - 1);
+  FTts.SpeakerId := FSpeakerId;
   FTts.SetupPiperVoice(APiperModelPath, APiperTokensPath, AEspeakDataDir);
   { Engine status AFTER SetupPiperVoice: the SAPI fallback decisions inside
     (missing DLL / model files / espeak data) all funnel into EngineKind.
@@ -487,20 +530,17 @@ var
   FS: TFileStream;
   I: Integer;
   Sample: SmallInt;
-
   { little-endian 32-bit write helper: WriteBuffer(@value, 4) on a local }
 
   procedure W32(const V: Integer);
   begin
     FS.WriteBuffer(V, 4);
   end;
-
   { little-endian 16-bit write helper }
   procedure W16(const V: SmallInt);
   begin
     FS.WriteBuffer(V, 2);
   end;
-
   { 4-char file tag helper: takes an AnsiString - a plain 'RIFF' literal
     would arrive as UTF-16 and write NUL-padded garbage into the header. }
   procedure WTag(const S: AnsiString);
@@ -643,6 +683,88 @@ end;
 function TYutaniVoicePipeline.GetIsSpeaking: Boolean;
 begin
   Result := (FTts <> nil) and FTts.IsSpeaking;
+end;
+
+function TYutaniVoicePipeline.NumSpeakersFromOnnxJson(const AModelPath: string): Integer;
+{   - reads the piper voice's sidecar .onnx.json (the file the piper export
+  writes next to the model) and extracts 'num_speakers'. Returns 1 when the
+  file or the key is absent / malformed - the single-speaker default that
+  keeps every existing voice working unchanged. Parsing stays deliberately
+  textual (Pos / TryStrToInt over the number directly after the key) so the
+  pipeline needs no JSON unit here; the sidecar's flat layout makes this
+  robust against every piper version's field order. }
+var
+  JsonPath, S: string;
+  KeyPos, NumStart, I: Integer;
+  NumTxt: string;
+  Parsed: Integer;
+begin
+  Result := 1;
+  if (Trim(AModelPath) = '') or (not FileExists(AModelPath)) then
+    Exit;
+  { APiperModelPath is already resolved to a concrete .onnx file by the
+    caller (Setup receives the resolved PiperModel from the avatar side);
+    a folder form gets the .json beside it probed too, harmless when absent. }
+  JsonPath := ChangeFileExt(AModelPath, '.onnx.json');
+  if not FileExists(JsonPath) then
+    JsonPath := AModelPath + '.json';
+  if not FileExists(JsonPath) then
+    Exit;
+  try
+    S := TFile.ReadAllText(JsonPath, TEncoding.UTF8);
+  except
+    Exit; // unreadable sidecar (locked / encoding trouble) -> default 1
+  end;
+  KeyPos := Pos('"num_speakers"', S);
+  if KeyPos = 0 then
+    Exit;
+  { Skip the key, the colon and any whitespace; then collect the digits. }
+  NumStart := KeyPos + Length('"num_speakers"');
+  while (NumStart <= Length(S)) and (S[NumStart] <> ':') do
+    Inc(NumStart);
+  Inc(NumStart);
+  while (NumStart <= Length(S)) and (CharInSet(S[NumStart], [' ', #9, #10, #13])) do
+    Inc(NumStart);
+  NumTxt := '';
+  I := NumStart;
+  while (I <= Length(S)) and (CharInSet(S[I], ['0'..'9'])) do
+  begin
+    NumTxt := NumTxt + S[I];
+    Inc(I);
+  end;
+  if (NumTxt <> '') and TryStrToInt(NumTxt, Parsed) and (Parsed >= 1) then
+    Result := Parsed;
+end;
+
+function TYutaniVoicePipeline.GetSpeakerId: Integer;
+begin
+  if FTts <> nil then
+    Result := FTts.SpeakerId
+  else
+    Result := FSpeakerId;
+end;
+
+procedure TYutaniVoicePipeline.SetSpeakerId(const Value: Integer);
+var
+  Clamped: Integer;
+begin
+  { Clamp into 0..Max(0, NumSpeakers - 1) - an out-of-range id would make
+    the bridge generation fail and the avatar fall back to SAPI mid-speech.
+    The value is stored (pre-pipeline setup) AND forwarded live to the TTS
+    instance, so the panel spinner takes effect with the next utterance. }
+  Clamped := Value;
+  if Clamped < 0 then
+    Clamped := 0;
+  if (FNumSpeakers > 1) and (Clamped > FNumSpeakers - 1) then
+    Clamped := FNumSpeakers - 1;
+  FSpeakerId := Clamped;
+  if FTts <> nil then
+    FTts.SpeakerId := Clamped;
+end;
+
+function TYutaniVoicePipeline.GetNumSpeakers: Integer;
+begin
+  Result := FNumSpeakers;
 end;
 
 initialization

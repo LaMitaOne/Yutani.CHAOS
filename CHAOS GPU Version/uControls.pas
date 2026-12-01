@@ -37,20 +37,23 @@ uses
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.ShellAPI,
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls, FMX.ListBox,
   FMX.Colors, FMX.Layouts, FMX.TabControl, FMX.Menus, FMX.Edit, FMX.Memo,
-  FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader, Yutani.AI.Client,
-  uSidebar;
+  FMX.SpinBox, FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader,
+  Yutani.AI.Client, Yutani.Webcam, uSidebar;
 
 type
   TForm2 = class(TForm)
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
     procedure FormClose(Sender: TObject; var Action: TCloseAction);
+    procedure OnFormShow(Sender: TObject);
   private
     FTabs: TTabControl;
     FCurrentTab: TTabItem;
     FTimer: TTimer;
     FFpsLabel: TLabel;
     FIdleLabel: TLabel;
+    FLastTrackTick: UInt64;
+    FLastTrackTag: Integer;
     { Trackbar value labels indexed by the track's Tag (see tgXXX
       constants); 32 slots cover the eye-brightness, mouth-Y, the six
       package-D rotation tracks and the   mouth force / width pair. }
@@ -132,6 +135,12 @@ type
       load can refresh them from the avatar state. }
     FStyleCombo: TComboBox;
     FAutoCheck: TCheckBox;
+    {   - Fix 4: emotion combo (Face / Animation tab) kept as a reference
+      so SyncControlsFromChaos can mirror the live start state - the AI's
+      [alert]/[think] tags and preset loads switch EmotionMode behind the
+      panel's back, and the combo used to keep showing a stale entry until
+      the user reopened the tab and guessed. }
+    FEmotionCombo: TComboBox;
     { System / Performance tab track + check references so a preset load
       can refresh the FPS tiers and the neck pivot from the avatar state. }
     FTbActiveFPS: TTrackBar;
@@ -171,6 +180,12 @@ type
     FDownloadPiperBtn: TButton;
     FPiperCombo: TComboBox;
     FPiperBrowseBtn: TButton;
+    {   - Paket B - Piper speaker selection: spin box beside the piper
+      voice combo. Min 0, Max 99 while no / a JSON-less voice is loaded,
+      synced down to Max(0, NumSpeakers - 1) after every voice (re)load;
+      every change pushes GChaos.VoiceSpeakerId live (no rebuild) and
+      persists to ai.ini [AI] PiperSpeakerId. }
+    FSpeakerSpin: TSpinBox;
     FBaseUrlEdit: TEdit;
     FModelEdit: TEdit;
     FApiKeyEdit: TEdit;
@@ -191,7 +206,30 @@ type
     FAskEdit: TEdit;
     FSendBtn: TButton;
     FTestTtsBtn: TButton;
-    FVoiceStatusLbl: TLabel;
+    {   - Fix 4: the former combined tab 'AI & Voice' is SPLIT into 'AI'
+      and 'Voice' so every control keeps comfortable room. Both tabs carry
+      their own status label: the AI tab's FStatusLabel mirrors the shared
+      VoiceStatusText (AI answers 'AI: ...' land there in text-only mode),
+      the Voice tab's FVoiceOnlyStatusLbl shows the pipeline states
+      (Listening / Speaking / Fallback) - both fed from the SAME
+      GChaos.VoiceStatusText in OnFpsTimer, the 400 ms status cadence
+      keeps both fresh without per-event wiring. }
+    FStatusLabel: TLabel;
+    FVoiceOnlyStatusLbl: TLabel;
+    { ---- Webcam section (AI tab) --------------------------------------------
+      Local face tracking + auto glance settings for the avatar's
+      zero-dependency webcam module (Yutani.Webcam). Face Follow switches
+      FaceFollowEnabled + starts/stops the camera; Auto AI Cam Glance arms
+      the host's periodic glance timer (gated on detected motion); the
+      spin sets its interval (15..300 s, default 60); Test Cam Snap takes
+      one on-demand snapshot and reports the result in FCamStatusLbl /
+      the debug log. All three values round-trip through ai.ini
+      [Webcam] FaceFollow / AutoWatch / AutoWatchSec. }
+    FCamFaceFollowCheck: TCheckBox;
+    FCamAutoWatchCheck: TCheckBox;
+    FCamIntervalSpin: TSpinBox;
+    FTestCamBtn: TButton;
+    FCamStatusLbl: TLabel;
     { ---- Direct Speak (Bypass LLM) ------------------------------------------
       Package D moved this from a cramped group at the AI & Voice tab's
       bottom into its OWN tab so every control is fully visible without
@@ -239,6 +277,19 @@ type
       fire DURING the load and call SaveAiSettings with the still-empty /
       default control state, instantly overwriting ai.ini with defaults. }
     FLoadingAiSettings: Boolean;
+    { Range sync after a voice (re)load / panel show: clamps Max (and the
+      value) to the loaded model's speaker count. }
+    procedure SyncSpeakerRange;
+    { Spin OnChange: live write-through to GChaos.VoiceSpeakerId + INI
+      save (guard-aware: skipped while LoadAiSettings fills controls). }
+    procedure OnSpeakerSpinChange(Sender: TObject);
+    { Webcam toggle handlers (guard-aware, INI-persisting). }
+    procedure OnCamFaceFollowToggle(Sender: TObject);
+    procedure OnCamAutoWatchToggle(Sender: TObject);
+    procedure OnCamIntervalSpinChange(Sender: TObject);
+    { One-shot on-demand snapshot test on a background thread (a cold
+      driver open takes 1-3 s); the result lands in FCamStatusLbl. }
+    procedure OnTestCamSnap(Sender: TObject);
     { Adds a full model path to a combo + its parallel array (displaying the
       short name), selecting it; returns True when the entry was new. }
     function SelectModelEntry(ACombo: TComboBox; APaths: TStringList; const AFullPath: string): Boolean;
@@ -397,7 +448,6 @@ type
     { Form lifecycle: hide keeps drag mode active (presets round-trip it
       and the tray menu can restore click-through), show refreshes the
       overlay controls from the live avatar. }
-    procedure OnFormShow(Sender: TObject);
     procedure OnFormHide(Sender: TObject);
     procedure SyncOverlayControls;
     { Desktop Overlay tab: per-mesh preset save / load. }
@@ -564,15 +614,9 @@ const
   tgNaturalBlink = 11;
 
 const
-  { Layout constants - wider-than-tall window sized for a normal HD screen.
-      widened the panel 900 -> 1000 so the Mesh tab's mouth row
-    (three trackbars + Test TTS side by side) fits without crowding.
-      grew the height 920 -> 940: the AI & Voice tab gained the preset
-    combo row + the auto-failover checkbox (+84 px), which pushed the live
-    status label past the old 890-px tab area. +20 px headroom keeps every
-    row visible on a normal 1080p screen. }
+  { Layout constants }
   PANEL_W = 1000;
-  PANEL_H = 940;
+  PANEL_H = 820;
   CTRL_X = 24;
   CTRL_W = 560;
   BTN_W = 260;
@@ -927,7 +971,7 @@ begin
     { ---- Tab 5: Face / Animation ---- }
     FCurrentTab := NewTab('Face / Animation');
     AddSection('EMOTION');
-    AddCombo(tgEmotion, 'Emotion', ['Neutral', 'Thinking', 'Happy', 'Alert'], Ord(GChaos.EmotionMode));
+    FEmotionCombo := AddCombo(tgEmotion, 'Emotion', ['Neutral', 'Thinking', 'Happy', 'Alert'], Ord(GChaos.EmotionMode));
     AddSection('FACE');
     AddLabel('Mouth and eyes drive the holo shader (jaw hinge, dim-blink).');
     AddTrack(tgMouthOpen, 'Mouth open', 0.0, 1.0, 0.02, GChaos.MouthOpen);
@@ -1057,8 +1101,8 @@ begin
     AddButton('Director Sidebar', OnToggleSideBar);
 
     { ---- Tab 8: AI & Voice ---- }
-    FCurrentTab := NewTab('AI & Voice');
-    AddSection('VOICE AI');
+    FCurrentTab := NewTab('Voice');
+    AddSection('VOICE');
     { Two INDEPENDENT toggles instead of one coupled master switch:
       TTS-only starts just ma_engine + TYutaniPiperTTS (no capture device,
       no libvosk.dll), STT-only starts just ma_device capture + Vosk (AI
@@ -1072,13 +1116,6 @@ begin
       recognized text is never sent to the AI. }
     FMicLipSyncCheck := AddCheck(62, 'Mic Lip-Sync Only (OBS Mode)', False);
     FMicLipSyncCheck.OnChange := OnMicLipSyncToggle;
-    {   - LLM master switch: False drops chat requests before the
-      HTTP client fires (offline demos never surface HTTP-429 quota
-      errors); voice / direct speak stay fully functional. Persisted in
-      ai.ini [AI] Enabled; applied to the avatar in ApplyAiSettingsToChaos
-      and on every toggle here. Default ON. }
-    FAiEnableCheck := AddCheck(63, 'Enable AI (LLM Chat)', True);
-    FAiEnableCheck.OnChange := OnAiEnableToggle;
     {   - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
       (Mouth Y / Mouth force / Mouth width + Test TTS row): this tab stays
       about the pipeline / models, the mouth geometry tuning lives with
@@ -1140,7 +1177,50 @@ begin
     FPiperBrowseBtn.Text := 'Browse...';
     FPiperBrowseBtn.OnClick := OnBrowsePiper;
     FNextY := FNextY + 44;
+    {   - Paket B - Piper speaker ID: multi-speaker voices (num_speakers >
+      1 in the .onnx.json) switch their persona through this id. The spin
+      row sits right under the voice combo; Max starts wide (99) and is
+      clamped to the loaded voice's real range by SyncSpeakerRange on
+      every panel show / after a voice (re)load - single-speaker voices
+      pin 0. The live avatar's VoiceSpeakerCount drives the clamp, so the
+      .onnx.json sidecar is the single source of truth. }
+    AddLabel('Speaker ID (multi-voice .onnx):');
+    FSpeakerSpin := TSpinBox.Create(Self);
+    FSpeakerSpin.Parent := FCurrentTab;
+    FSpeakerSpin.Position.X := CTRL_X;
+    FSpeakerSpin.Position.Y := FNextY;
+    FSpeakerSpin.Width := 120;
+    FSpeakerSpin.Min := 0;
+    FSpeakerSpin.Max := 99;
+    FSpeakerSpin.Value := 0;
+    FSpeakerSpin.CanFocus := True;
+    FSpeakerSpin.OnChange := OnSpeakerSpinChange;
+    FNextY := FNextY + 44;
+    {   - Fix 4: the Voice tab's OWN status label - pipeline states
+      (Listening / Speaking / Fallback) belong to the voice stack, not to
+      the AI endpoint config. Same multi-line treatment as the old
+      combined label: WordWrap + ~52 px so long fallback reasons wrap
+      instead of being cut off. }
+    FVoiceOnlyStatusLbl := AddLabel('Status: Idle');
+    FVoiceOnlyStatusLbl.WordWrap := True;
+    FVoiceOnlyStatusLbl.Height := 52;
+    FNextY := FNextY + 40;
+
+    { ---- Tab: AI (endpoint / presets / live test) ----------------------
+      Fix 4: the former 'AI ENDPOINT' + 'LIVE TEST' sections moved off the
+      crowded combined tab into their OWN 'AI' tab - preset ring, endpoint
+      edits, system prompt and the live test all get full-width room, and
+      the voice stack (toggles / models / speaker spin) stays on 'Voice'
+      where it belongs. }
+    FCurrentTab := NewTab('AI');
     AddSection('AI ENDPOINT');
+    {   - LLM master switch: False drops chat requests before the
+      HTTP client fires (offline demos never surface HTTP-429 quota
+      errors); voice / direct speak stay fully functional. Persisted in
+      ai.ini [AI] Enabled; applied to the avatar in ApplyAiSettingsToChaos
+      and on every toggle here. Default ON. }
+    FAiEnableCheck := AddCheck(63, 'Enable AI (LLM Chat)', True);
+    FAiEnableCheck.OnChange := OnAiEnableToggle;
     {   - provider preset ring (ai.ini [Preset_x]): the combo lists
       every stored preset ('Name - Model' for readability), Save Preset
       overwrites the selected entry with the endpoint edits below, New
@@ -1263,11 +1343,52 @@ begin
     FNextY := FNextY + 44;
     { Status label: multi-line capable - word wrap on and ~52 px height so
       AI answers in text-only mode ('AI: ...') and long fallback reasons
-      wrap instead of being cut off after the first line. }
-    FVoiceStatusLbl := AddLabel('Status: Idle');
-    FVoiceStatusLbl.WordWrap := True;
-    FVoiceStatusLbl.Height := 52;
+      wrap instead of being cut off after the first line. This is the AI
+      tab's status label (the Voice tab got its own FVoiceOnlyStatusLbl
+      when the combined tab was split). }
+    FStatusLabel := AddLabel('Status: Idle');
+    FStatusLabel.WordWrap := True;
+    FStatusLabel.Height := 52;
     FNextY := FNextY + 40;
+
+    { ---- Webcam section -----------------------------------------------------
+      Local face tracking + auto glance, all on the avatar's zero-dependency
+      webcam module: Face Follow runs the pure-Delphi YCbCr skin tracker at
+      160x120 and steers the avatar's gaze (mouse has priority while it
+      moves); Auto AI Cam Glance sends a periodic webcam snapshot to the AI
+      ONLY on detected room motion (quota saver); Test Cam Snap proves the
+      camera works with one on-demand snapshot (LED blinks for the picture
+      only). Persistence: ai.ini [Webcam] below in Load/SaveAiSettings. }
+    AddSection('WEBCAM');
+    FCamFaceFollowCheck := AddCheck(66, 'Webcam Face Follow (Local)', False);
+    FCamFaceFollowCheck.OnChange := OnCamFaceFollowToggle;
+    FCamAutoWatchCheck := AddCheck(67, 'Auto AI Cam Glance', False);
+    FCamAutoWatchCheck.OnChange := OnCamAutoWatchToggle;
+    AddLabel('Auto Glance Interval (15..300 s):');
+    FCamIntervalSpin := TSpinBox.Create(Self);
+    FCamIntervalSpin.Parent := FCurrentTab;
+    FCamIntervalSpin.Position.X := CTRL_X;
+    FCamIntervalSpin.Position.Y := FNextY;
+    FCamIntervalSpin.Width := 140;
+    FCamIntervalSpin.Min := 15;
+    FCamIntervalSpin.Max := 300;
+    FCamIntervalSpin.Value := 60;
+    FCamIntervalSpin.CanFocus := True;
+    FCamIntervalSpin.OnChange := OnCamIntervalSpinChange;
+    FTestCamBtn := TButton.Create(Self);
+    FTestCamBtn.Parent := FCurrentTab;
+    FTestCamBtn.Position.X := CTRL_X + 160;
+    FTestCamBtn.Position.Y := FNextY;
+    FTestCamBtn.Width := 130;
+    FTestCamBtn.Text := 'Test Cam Snap';
+    FTestCamBtn.OnClick := OnTestCamSnap;
+    FNextY := FNextY + 34;
+    { Live camera state (off / streaming / face + motion), refreshed from
+      OnFpsTimer like the status labels above. }
+    FCamStatusLbl := AddLabel('Webcam: off');
+    FCamStatusLbl.WordWrap := True;
+    FCamStatusLbl.Height := 34;
+    FNextY := FNextY + 26;
 
     { ---- Direct Speak (Bypass LLM) --------------------------------------
       Package D moved this into its OWN tab (built further below, after
@@ -2047,6 +2168,12 @@ begin
     Exit;
   tb := Sender as TTrackBar;
   v := tb.Value;
+  { Throttle high-polling-rate desktop mice (1000 Hz -> max ~60 Hz UI/GPU updates) }
+  if (GetTickCount64 - FLastTrackTick < 16) and (tb.Tag = FLastTrackTag) then
+    Exit;
+  FLastTrackTick := GetTickCount64;
+  FLastTrackTag := tb.Tag;
+
   case tb.Tag of
     tgParticleSize:
       begin
@@ -2309,8 +2436,57 @@ begin
     FIdleLabel.Text := 'Idle: no (active pacing)';
   { Live voice status on the AI & Voice tab (Idle / Listening / Thinking /
     Speaking / Fallback: ...). }
-  if FVoiceStatusLbl <> nil then
-    FVoiceStatusLbl.Text := 'Status: ' + GChaos.VoiceStatusText;
+  {   - Fix 4: the shared status text feeds BOTH labels now - the AI tab's
+    FStatusLabel (text answers / fallback reasons) and the Voice tab's
+    FVoiceOnlyStatusLbl (pipeline states); whichever tab is open shows the
+    live state. }
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Status: ' + GChaos.VoiceStatusText;
+  if FVoiceOnlyStatusLbl <> nil then
+    FVoiceOnlyStatusLbl.Text := 'Status: ' + GChaos.VoiceStatusText;
+  {   - Paket B: the async piper voice load lands in the background (no
+    callback into this panel), so the Speaker ID spin range re-clamps
+    here - cheap: SyncSpeakerRange writes only when the value moved, and
+    the 400 ms cadence catches a finished load within half a second. }
+  if FSpeakerSpin <> nil then
+    SyncSpeakerRange;
+  {   - Webcam live state (AI tab): off / streaming / tracking summary
+    from the avatar's webcam module - one guarded read each of Running /
+    HasFace / MotionDelta, cheap on the 400 ms cadence. }
+  if (FCamStatusLbl <> nil) and Assigned(GChaos) and (GChaos.Webcam <> nil) then
+  begin
+    if not GChaos.Webcam.Running then
+    begin
+      if FCamStatusLbl.Text <> 'Webcam: off' then
+        FCamStatusLbl.Text := 'Webcam: off';
+    end
+    else if GChaos.Webcam.HasFace then
+      FCamStatusLbl.Text := Format('Webcam: tracking face (norm %.2f / %.2f, motion %.3f)',
+        [GChaos.Webcam.FaceNormX, GChaos.Webcam.FaceNormY, GChaos.Webcam.MotionDelta])
+    else
+      FCamStatusLbl.Text := Format('Webcam: streaming, no face (motion %.3f)',
+        [GChaos.Webcam.MotionDelta]);
+  end;
+  {   - Sidebar Follow sync: the sidebar's Follow button flips the avatar's
+  Webcam.FaceFollowEnabled (and writes ai.ini) directly; this checkbox
+  mirrors that state within one 400 ms tick while the panel is built, so
+  both UIs always show the same truth. The FLoadingAiSettings guard
+  suppresses the OnChange echo - the programmatic IsChecked write must
+  NOT re-run OnCamFaceFollowToggle (it would re-save the INI and re-start
+  a camera the sidebar just opened). A panel-side USER click still takes
+  the normal handler path and owns its INI write. }
+  if (FCamFaceFollowCheck <> nil) and Assigned(GChaos) and (GChaos.Webcam <> nil) then
+  begin
+    if FCamFaceFollowCheck.IsChecked <> GChaos.Webcam.FaceFollowEnabled then
+    begin
+      FLoadingAiSettings := True;
+      try
+        FCamFaceFollowCheck.IsChecked := GChaos.Webcam.FaceFollowEnabled;
+      finally
+        FLoadingAiSettings := False;
+      end;
+    end;
+  end;
   { Info / Debug tab: GPU info once the lazy GL detection landed, and the
     debug log mirror ONLY when new lines arrived (serial changed) - a
     constant rebuild would stomp the user's scroll position / selection
@@ -2575,6 +2751,7 @@ begin
     LoadAiSettings fills the edits from the persisted endpoint. }
   if Assigned(GChaos) and (GChaos.AIClient <> nil) then
     RefreshAiPresetCombo;
+  if Assigned(GChaos) and (FAiEnableCheck <> nil) then FAiEnableCheck.IsChecked := GChaos.AiEnabled;
   LoadAiSettings;
   ApplyAiSettingsToChaos;
 end;
@@ -2753,6 +2930,16 @@ begin
       FStyleCombo.ItemIndex := StyleIdx;
       FStyleCombo.OnChange := OnComboChange;
     end;
+  end;
+  {   - Fix 4: emotion combo mirrors the live start state - the AI's
+    [alert]/[think] tags and preset loads switch EmotionMode behind the
+    panel's back; the guarded write keeps OnComboChange quiet so the sync
+    cannot push the fresh value back into the avatar. }
+  if Assigned(FEmotionCombo) and (FEmotionCombo.Items.Count > Ord(GChaos.EmotionMode)) then
+  begin
+    FEmotionCombo.OnChange := nil;
+    FEmotionCombo.ItemIndex := Ord(GChaos.EmotionMode);
+    FEmotionCombo.OnChange := OnComboChange;
   end;
   { Parts mode: a preset applies an explicit per-part setup, so the panel
     mirrors the manual / automatic state of the include list. }
@@ -2972,23 +3159,58 @@ begin
       S := Ini.ReadString('Models', 'PiperVoice', '');
       if (S <> '') and ((DirectoryExists(S)) or FileExists(S)) and (FPiperCombo <> nil) then
         SelectModelEntry(FPiperCombo, FPiperPaths, S);
-      FBaseUrlEdit.Text := Ini.ReadString('AI', 'BaseUrl', 'http://localhost:11434/v1/chat/completions');
-      FModelEdit.Text := Ini.ReadString('AI', 'Model', 'llama3.2');
-      FApiKeyEdit.Text := Ini.ReadString('AI', 'ApiKey', '');
+      if Assigned(GChaos) and (GChaos.AIClient <> nil) and (GChaos.AIClient.BaseURL <> '') then
+      begin
+        FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+        FModelEdit.Text := GChaos.AIClient.Model;
+        FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+      end
+      else
+      begin
+        FBaseUrlEdit.Text := Ini.ReadString('AI', 'BaseUrl', 'http://localhost:11434/v1/chat/completions');
+        FModelEdit.Text := Ini.ReadString('AI', 'Model', 'llama3.2');
+        FApiKeyEdit.Text := Ini.ReadString('AI', 'ApiKey', '');
+      end;
+      {   - Paket B: stored Piper speaker id (multi-speaker voices) - set
+        into the spin (Max still 99 at this point, the range sync follows
+        after the pipeline went live; the guard keeps this fill from
+        firing OnSpeakerSpinChange / a premature INI write). }
+      if FSpeakerSpin <> nil then
+        FSpeakerSpin.Value := Ini.ReadInteger('AI', 'PiperSpeakerId', 0);
       {   - LLM master switch: default True (older ai.ini files without
         the key keep chat on); pushed onto the avatar right here so the
         AskAI guard is in effect before the first chat send. }
       if FAiEnableCheck <> nil then
         FAiEnableCheck.IsChecked := Ini.ReadBool('AI', 'Enabled', True);
+      {   - webcam section (face follow / auto glance): the checkboxes + the
+        interval spin mirror ai.ini [Webcam]; the GUARD keeps this fill from
+        firing the toggle handlers (they would stop/start the camera while
+        the panel is still building). Defaults: both off, 60 s interval.
+        ApplyAiSettingsToChaos pushes the values onto the avatar (and starts
+        the camera when face follow was on) right after the load pass. }
+      if FCamFaceFollowCheck <> nil then
+        FCamFaceFollowCheck.IsChecked := Ini.ReadBool('Webcam', 'FaceFollow', False);
+      if FCamAutoWatchCheck <> nil then
+        FCamAutoWatchCheck.IsChecked := Ini.ReadBool('Webcam', 'AutoWatch', False);
+      if FCamIntervalSpin <> nil then
+        FCamIntervalSpin.Value := Ini.ReadInteger('Webcam', 'AutoWatchSec', 60);
       { '\n' -> real line break: the INI stores the prompt with escaped
         breaks (see SaveAiSettings) so a multi-line prompt round-trips. }
-      FSystemPromptEdit.Text := StringReplace(Ini.ReadString('AI', 'SystemPrompt', 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis).'), '\n', sLineBreak, [rfReplaceAll]);
+      S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
+      if Trim(S) = '' then
+        S := 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' +
+             'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' +
+             '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' +
+             '(max 2 sentences, no markdown or emojis). ' +
+             'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right).';
+      FSystemPromptEdit.Text := S;
       I := Ini.ReadInteger('AI', 'MaxHistory', 10);
       if Assigned(GChaos) and (GChaos.AIClient <> nil) then
         GChaos.AIClient.MaxHistoryMessages := I;
     finally
       Ini.Free;
     end;
+
     { Startup hand-over: the loaded endpoint values go straight into the live
       avatar client (independent of the voice toggles - text chat works with
       the whole audio stack off), so the very first Ask / mic request already
@@ -3038,7 +3260,43 @@ begin
       Ini.WriteString('AI', 'ApiKey', FApiKeyEdit.Text);
     {   - LLM master switch (AskAI guard); default True keeps older
       ai.ini files without the key on the chat path. }
-    Ini.WriteBool('AI', 'Enabled', (FAiEnableCheck <> nil) and FAiEnableCheck.IsChecked);
+      if Assigned(GChaos) then
+        Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled)
+      else if FAiEnableCheck <> nil then
+        Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked);
+
+    {   - webcam section: face follow flag, auto glance flag + its
+      interval (seconds, 15..300, default 60). A missing control (panel
+      not built yet) falls back to the avatar's live value / the defaults
+      so a rebuild can never lose the settings. }
+    if FCamFaceFollowCheck <> nil then
+      Ini.WriteBool('Webcam', 'FaceFollow', FCamFaceFollowCheck.IsChecked)
+    else if Assigned(GChaos) and (GChaos.Webcam <> nil) then
+      Ini.WriteBool('Webcam', 'FaceFollow', GChaos.Webcam.FaceFollowEnabled)
+    else
+      Ini.WriteBool('Webcam', 'FaceFollow', False);
+    if FCamAutoWatchCheck <> nil then
+      Ini.WriteBool('Webcam', 'AutoWatch', FCamAutoWatchCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Webcam', 'AutoWatch', GChaos.AutoCamWatchEnabled)
+    else
+      Ini.WriteBool('Webcam', 'AutoWatch', False);
+    if FCamIntervalSpin <> nil then
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', Round(FCamIntervalSpin.Value))
+    else if Assigned(GChaos) then
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', GChaos.AutoCamWatchIntervalSec)
+    else
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', 60);
+    {   - Paket B: Piper speaker id round-trip (multi-speaker voices);
+       explicit branches instead of IfThen keep this free of the
+       Math/StrUtils overload ambiguity, and a missing spin falls back to
+       the avatar's live value so a panel rebuild cannot lose the pick. }
+    if FSpeakerSpin <> nil then
+      Ini.WriteInteger('AI', 'PiperSpeakerId', Round(FSpeakerSpin.Value))
+    else if Assigned(GChaos) then
+      Ini.WriteInteger('AI', 'PiperSpeakerId', GChaos.VoiceSpeakerId)
+    else
+      Ini.WriteInteger('AI', 'PiperSpeakerId', 0);
     if FSystemPromptEdit <> nil then
       { TMemo keeps real line breaks; TMemIniFile.WriteString would put RAW
         CR/LF into the .ini and corrupt the file on the next read. Escape
@@ -3092,9 +3350,65 @@ begin
       idling on the render thread while the model loads; "Piper TTS ready"
       lands in the debug log from there. }
     GChaos.ActivatePendingVoiceAsync(SelectedVoskDir, SelectedPiperVoice);
+  {   - Paket B: the stored speaker id rides along into the avatar BEFORE
+    the async voice load so the pipeline build picks it up, and the live
+    value lands on an already-running pipeline (a voice switch re-clamps
+    through SyncSpeakerRange once the new model is up). }
+  if FSpeakerSpin <> nil then
+    GChaos.VoiceSpeakerId := Round(FSpeakerSpin.Value)
+  else
+    GChaos.VoiceSpeakerId := 0;
   { OBS lip-sync mode mirrors the pipeline live when it exists. }
   if GChaos.VoicePipeline <> nil then
     GChaos.VoicePipeline.MicLipSyncOnly := FMicLipSyncCheck.IsChecked;
+  {   - webcam: face follow / auto glance state from ai.ini onto the avatar
+    (the host's countdown timer reads AutoCamWatch* every second). Face
+    follow ON from a previous session also STARTS the camera right here -
+    the startup pass runs ~2.6 s after form creation, so the driver open
+    never competes with the mesh restore. A failed start (camera busy /
+    absent) leaves the checkbox on and logs the reason - the user retries
+    with one click. }
+  if GChaos.Webcam <> nil then
+  begin
+    GChaos.Webcam.FaceFollowEnabled := (FCamFaceFollowCheck <> nil) and FCamFaceFollowCheck.IsChecked;
+    {   - startup restore: the camera START runs on a background thread (a
+      cold driver open takes 0.5-2 s - the panel would visibly freeze if
+      ApplyAiSettingsToChaos blocked on it, and this method runs on EVERY
+      panel show / voice toggle, not only once at startup). The session
+      bracket lets the avatar's destructor wait for the open before it
+      frees the module; a failed start is logged for the retry click. }
+    if GChaos.Webcam.FaceFollowEnabled and (not GChaos.Webcam.Running) then
+    begin
+      GChaos.AppendDebugLog('Webcam face follow restored - starting camera in the background');
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Cam: TYutaniWebcam;
+        begin
+          Cam := nil;
+          if (GChaos <> nil) and (GChaos.Webcam <> nil) then
+            Cam := GChaos.Webcam;
+          if (Cam = nil) or (not Cam.BeginSession) then
+            Exit;
+          try
+            if Cam.FaceFollowEnabled and (not Cam.Running) then
+              if not Cam.Start(0) then
+                GChaos.AppendDebugLog('Webcam face follow: camera start failed - ' + Cam.LastStatus);
+          finally
+            Cam.EndSession;
+          end;
+        end).Start;
+    end;
+  end;
+  GChaos.AutoCamWatchEnabled := (FCamAutoWatchCheck <> nil) and FCamAutoWatchCheck.IsChecked;
+  if FCamIntervalSpin <> nil then
+    GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value)
+  else
+    GChaos.AutoCamWatchIntervalSec := 60;
+  {   - Paket B: clamp the spin against the CURRENT pipeline state - with
+    no pipeline up (both toggles off) the range stays wide, with one up it
+    reflects the loaded voice's num_speakers. }
+  SyncSpeakerRange;
 end;
 
 procedure TForm2.OnTtsEnableToggle(Sender: TObject);
@@ -3138,6 +3452,173 @@ begin
   if Assigned(GChaos) then
     GChaos.AiEnabled := FAiEnableCheck.IsChecked;
 end;
+
+{==============================================================================
+    Webcam section handlers (AI tab)
+==============================================================================}
+procedure TForm2.OnCamFaceFollowToggle(Sender: TObject);
+var
+  Cam: TYutaniWebcam;
+begin
+  { GUARD: the load pass re-checks the box from ai.ini and must not re-save
+    the file mid-load (same pattern as the voice / LLM toggles). }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if not Assigned(GChaos) then
+    Exit;
+  Cam := GChaos.Webcam;
+  if Cam = nil then
+    Exit;
+  Cam.FaceFollowEnabled := FCamFaceFollowCheck.IsChecked;
+  if FCamFaceFollowCheck.IsChecked then
+  begin
+    { Start streaming on demand - ON A BACKGROUND THREAD (a cold driver
+      open takes 0.5-2 s, the checkbox click must not freeze the panel).
+      The hidden 1x1 capture window opens the driver on its own worker
+      thread; the render thread's gaze layer picks the face up through the
+      tracking snapshot automatically. A failed start (no camera / device
+      locked) is reported on the status label + debug log and the checkbox
+      stays checked - a retry is one click once the camera is free. }
+    if not Cam.Running then
+    begin
+      if FCamStatusLbl <> nil then
+        FCamStatusLbl.Text := 'Webcam: starting...';
+      GChaos.AppendDebugLog('Webcam face follow on - starting camera in the background');
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Started: Boolean;
+          Status: string;
+        begin
+          Started := False;
+          Status := '';
+          if Cam.BeginSession then
+          try
+            if (not Cam.Running) and Cam.FaceFollowEnabled then
+            begin
+              Started := Cam.Start(0);
+              Status := Cam.LastStatus;
+            end;
+          finally
+            Cam.EndSession;
+          end;
+          TThread.Queue(nil,
+            procedure
+            begin
+              if Application.Terminated or (Form2 = nil) or (FCamStatusLbl = nil) then
+                Exit;
+              if Started then
+                FCamStatusLbl.Text := 'Webcam: starting...'
+              else
+                FCamStatusLbl.Text := 'Webcam: start failed - ' + Status;
+              if (GChaos <> nil) and (Status <> '') then
+              begin
+                if Started then
+                  GChaos.AppendDebugLog('Webcam face follow: camera start OK - tracking at 160x120')
+                else
+                  GChaos.AppendDebugLog('Webcam face follow: camera start FAILED - ' + Status);
+              end;
+            end);
+        end).Start;
+    end;
+  end
+  else
+  begin
+    { Follow off: stop the camera again (auto-glance probes it on demand
+      when its interval fires) so the LED goes dark immediately. Stop is
+      thread-safe and joins the worker; on a dead camera it is a no-op. }
+    Cam.Stop;
+    GChaos.AppendDebugLog('Webcam face follow off - camera stopped');
+    if FCamStatusLbl <> nil then
+      FCamStatusLbl.Text := 'Webcam: off';
+  end;
+end;
+
+procedure TForm2.OnCamAutoWatchToggle(Sender: TObject);
+begin
+  { GUARD as above. The countdown itself lives on the host form (Unit1's
+    one-second timer); the avatar's AutoCamWatch* properties are the shared
+    state this writes - the timer re-arms within one tick of the change. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+    GChaos.AutoCamWatchEnabled := FCamAutoWatchCheck.IsChecked;
+end;
+
+procedure TForm2.OnCamIntervalSpinChange(Sender: TObject);
+begin
+  { GUARD as above. Spin values clamp inside the avatar property (15..300);
+    the TSpinBox Min/Max keep the control itself in range already. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) and (FCamIntervalSpin <> nil) then
+    GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value);
+end;
+
+procedure TForm2.OnTestCamSnap(Sender: TObject);
+var
+  Cam: TYutaniWebcam;
+begin
+  { One-shot snapshot test: the capture (start -> one fresh frame -> stop,
+    up to ~3.5 s on a cold driver) runs on a background thread so the panel
+    never freezes; the result text is queued back to the MAIN thread. The
+    test is purely LOCAL - nothing is sent to the AI, no quota is spent.
+    The worker thread only touches the locally captured Cam reference
+    (session-bracketed, so the avatar's destructor waits for it) and the
+    queue closure reads the captured result strings + guards on the
+    GChaos global - never form fields from the worker thread. }
+  if not Assigned(GChaos) then
+    Exit;
+  Cam := GChaos.Webcam;
+  if Cam = nil then
+    Exit;
+  if FCamStatusLbl <> nil then
+    FCamStatusLbl.Text := 'Webcam: capturing test snap...';
+  GChaos.AppendDebugLog('Test Cam Snap pressed - on-demand snapshot (camera blinks on)');
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Img, Status: string;
+      KB: Double;
+    begin
+      Img := '';
+      Status := '';
+      { Outer session bracket: the avatar's destructor waits for this block
+        (CaptureFrameBase64 brackets itself, nesting just counts twice). }
+      if Cam.BeginSession then
+      try
+        Img := Cam.CaptureFrameBase64(640);
+        Status := Cam.LastStatus;
+      finally
+        Cam.EndSession;
+      end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if Application.Terminated or (Form2 = nil) or (FCamStatusLbl = nil) then
+            Exit;
+          if Img <> '' then
+          begin
+            { The data-URL overhead (~33%) is subtracted for a rough JPEG
+              size readout: (len - 23 header) * 3/4. }
+            KB := (Length(Img) - 23) * 0.75 / 1024.0;
+            FCamStatusLbl.Text := Format('Webcam: snap OK - %.1f KB JPEG (data URL)', [KB]);
+            if GChaos <> nil then
+              GChaos.AppendDebugLog(Format('Test Cam Snap: %.1f KB JPEG captured', [KB]));
+          end
+          else
+          begin
+            FCamStatusLbl.Text := 'Webcam: snap failed - ' + Status;
+            if GChaos <> nil then
+              GChaos.AppendDebugLog('Test Cam Snap FAILED - ' + Status);
+          end;
+        end);
+    end).Start;
+end;
+
 
 {==============================================================================
     - AI provider presets + automatic 429 failover (AI & Voice tab)
@@ -3331,8 +3812,8 @@ begin
   finally
     FLoadingAiSettings := False;
   end;
-  if FVoiceStatusLbl <> nil then
-    FVoiceStatusLbl.Text := 'Quota limit hit - switched to preset: ' + APresetName;
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Quota limit hit - switched to preset: ' + APresetName;
 end;
 
 procedure TForm2.OnVoskComboChange(Sender: TObject);
@@ -3357,6 +3838,61 @@ begin
   { Same immediate re-apply for the piper voice pick. }
   SaveAiSettings;
   ApplyAiSettingsToChaos;
+  {   - Paket B: a DIFFERENT voice may carry a different speaker count -
+    re-clamp the spin range right after the new model went live (the
+    pipeline re-resolves the .onnx.json during the apply). }
+  SyncSpeakerRange;
+end;
+
+procedure TForm2.SyncSpeakerRange;
+var
+  Count: Integer;
+begin
+  {   - Paket B: clamps the Speaker ID spin box to the LOADED piper voice's
+    real range - GChaos.VoiceSpeakerCount reads the pipeline's num_speakers
+    (from the .onnx.json sidecar; 1 while no pipeline exists / the voice
+    has no sidecar, in which case Max stays the wide 99 so a JSON-less
+    multi-speaker model remains manually settable). Max(Count - 1, 99)
+    deliberately NEVER shrinks below 99: a single-speaker voice pins the
+    value to 0 on write anyway (the avatar clamps), so shrinking the UI
+    range would only lock the user out of ids a later voice offers. The
+    current value is pulled back into range (and pushed live if it moved).
+    Called from the 400 ms status timer (catches the async voice load) and
+    after every voice re-apply - writes ONLY when something actually moved,
+    so a steady state costs two integer compares. }
+  if (FSpeakerSpin = nil) or (GChaos = nil) then
+    Exit;
+  Count := GChaos.VoiceSpeakerCount;
+  if Count > 1 then
+  begin
+    if FSpeakerSpin.Max <> Count - 1 then
+      FSpeakerSpin.Max := Count - 1;
+  end
+  else if FSpeakerSpin.Max <> 99 then
+    FSpeakerSpin.Max := 99;
+  if FSpeakerSpin.Value > FSpeakerSpin.Max then
+    FSpeakerSpin.Value := FSpeakerSpin.Max;
+  { Mirror the live id (an out-of-range stored value clamps in the avatar,
+    the spin shows what actually plays) - writing the SAME value back
+    would fire OnChange and hit ai.ini; guard with a real comparison. }
+  if (GChaos.VoiceSpeakerId >= 0) and
+     (Round(FSpeakerSpin.Value) <> GChaos.VoiceSpeakerId) and
+     (GChaos.VoiceSpeakerId <= FSpeakerSpin.Max) then
+    FSpeakerSpin.Value := GChaos.VoiceSpeakerId;
+end;
+
+procedure TForm2.OnSpeakerSpinChange(Sender: TObject);
+begin
+  {   - Paket B: live write-through - the avatar forwards the id straight
+    into the running pipeline (next utterance speaks with the new persona,
+    no rebuild) and keeps it for the next pipeline build. The INI save is
+    guard-aware exactly like the other AI controls so LoadAiSettings' fill
+    cannot overwrite ai.ini with defaults. }
+  if FLoadingAiSettings then
+    Exit;
+  if GChaos <> nil then
+    GChaos.VoiceSpeakerId := Round(FSpeakerSpin.Value);
+  SaveAiSettings;
 end;
 
 procedure TForm2.OnBrowseVosk(Sender: TObject);
@@ -3483,8 +4019,8 @@ begin
   GChaos.SpeakVoice(AText);
   { Status feedback on the same label the AI flow uses, so a demo click is
     visibly acknowledged even before the first syllable. }
-  if FVoiceStatusLbl <> nil then
-    FVoiceStatusLbl.Text := 'Status: Speaking (direct)';
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Status: Speaking (direct)';
 end;
 
 procedure TForm2.OnDirectSpeak(Sender: TObject);
