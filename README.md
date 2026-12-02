@@ -33,7 +33,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
     
-2 hours in despawned mode...
+2 hours in despawned mode:    
     
 <img width="806" height="28" alt="Unbenannt" src="https://github.com/user-attachments/assets/271c7644-1e9a-4945-b79e-e6a1d169f6dd" />
       
