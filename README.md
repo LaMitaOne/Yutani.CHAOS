@@ -228,14 +228,16 @@ Want to try more heads right away? Drop any `.glb` or `.obj` into your mesh fold
 ---
 
 includes:   
-- Skia CustomThreadedBase https://github.com/LaMitaOne/SkiaCustomThreadedBase       
-- uSkiaAliveHighlighter out of https://github.com/LaMitaOne/skia-flowmotion   
 - [Vosk (`libvosk.dll`)](https://github.com/alphacep/vosk-api) – Copyright Alpha Cephei Inc., Apache License 2.0      
-- [Sherpa-ONNX (`sherpa-onnx-c-api.dll`, `onnxruntime.dll`)](https://github.com/k2-fsa/sherpa-onnx) – Copyright Xiaomi Corporation / k2-fsa, Apache License 2.0 (MIT for ONNX Runtime)          
-- Yutani GPU Info https://github.com/LaMitaOne/Yutani-GPUInfo   
+- [Sherpa-ONNX (`sherpa-onnx-c-api.dll`, `onnxruntime.dll`)](https://github.com/k2-fsa/sherpa-onnx) – Copyright Xiaomi Corporation / k2-fsa, Apache License 2.0 (MIT for ONNX Runtime)
+- **[Skia CustomThreadedBase](https://github.com/LaMitaOne/SkiaCustomThreadedBase)**
+- **[uSkiaAliveHighlighter out of skia-flowmotion](https://github.com/LaMitaOne/skia-flowmotion)**      
 - **[MiniAudio for Delphi (3D Spatial Audio, MP3/WAV/FLAC & DSP)](https://github.com/LaMitaOne/MiniAudio4Delphi)**     
 - **[Piper Text-to-Speech (TTS Sherpa-ONNX) for Delphi](https://github.com/LaMitaOne/PiperTTS4Delphi)**    
-- **[Vosk Speech-to-Text (STT) for Delphi](https://github.com/LaMitaOne/Vosk4Delphi)**          
+- **[Vosk Speech-to-Text (STT) for Delphi](https://github.com/LaMitaOne/Vosk4Delphi)**   
+- **[Yutani-GPUInfo](https://github.com/LaMitaOne/Yutani-GPUInfo)**   
+- **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**   
+- **[Sedai Audio for Delphi](https://github.com/LaMitaOne/SedaiAudio4Delphi)**         
     
 and some day maybe...     
 -Skia GPU Alive Particle Components     
