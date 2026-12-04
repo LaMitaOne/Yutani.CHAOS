@@ -32,6 +32,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 ---
 
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
+<img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/647e663a-4aff-4c1f-9451-d1d05408d564" />
     
 2 hours in despawned mode:    
     
