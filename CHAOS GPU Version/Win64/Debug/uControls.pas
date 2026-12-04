@@ -1,0 +1,4317 @@
+﻿unit uControls;
+
+{ Dynamic control panel for TSkChaos Built at runtime as a wider,
+  tabbed window (TTabControl) so every slider is reachable on a normal HD
+  screen without vertical scrolling:
+
+    Appearance / Shader  - holo style; Head / Brain target radios select which
+                           property set the glow / particle size / softness /
+                           rim power trackbars edit; rim light, holo alpha and
+                           jitter apply to the whole avatar
+    Mesh                 - step filter, particle budget, load mesh, per-part
+                           checkbox list with live preview (reloads the mesh on
+                           each toggle) plus a colour picker per part, source
+    Photo & Depth        - load photo / depth-map, source
+    Inner Core / Brain   - inner-core toggle, custom brain/core mesh load and
+                           clear, scale / vertical offset / particle budget,
+                           per-part colour pickers for the core sub-meshes
+    Face / Animation     - emotion, mouth/eye tracks (drive the holo shader:
+                           jaw hinge + speech glow, dim-blink), auto-blink
+                           interval / duration, neck pivot
+    Desktop Overlay      - alive highlighter: send the entity to this panel's
+                           screen rectangle or dismiss it; avatar placement
+                           (mouse drag, bottom-corner snaps) and live
+                           resizing; per-mesh ini presets (save the current
+                           head's setup, save/load named files) - and every
+                           tab syncs to a restored startup preset on open
+    System / Performance - active/adaptive FPS with active/idle target tiers,
+                           idle timeout, live read-outs
+
+  Closing the form with the X button hides it (caHide) instead of freeing it,
+  so the tray icon can surface it again at any time. }
+
+interface
+
+uses
+  System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
+  System.Math, System.Generics.Collections, Winapi.Windows, Winapi.ShellAPI,
+  FMX.Types, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls, FMX.ListBox,
+  FMX.Colors, FMX.Layouts, FMX.TabControl, FMX.Menus, FMX.Edit, FMX.Memo,
+  FMX.SpinBox, FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader,
+  Yutani.AI.Client, Yutani.Webcam, uSidebar;
+
+type
+  TForm2 = class(TForm)
+    procedure FormCreate(Sender: TObject);
+    procedure FormDestroy(Sender: TObject);
+    procedure FormClose(Sender: TObject; var Action: TCloseAction);
+    procedure OnFormShow(Sender: TObject);
+  private
+    FTabs: TTabControl;
+    FCurrentTab: TTabItem;
+    FTimer: TTimer;
+    FFpsLabel: TLabel;
+    FIdleLabel: TLabel;
+    FLastTrackTick: UInt64;
+    FLastTrackTag: Integer;
+    { Trackbar value labels indexed by the track's Tag (see tgXXX
+      constants); 32 slots cover the eye-brightness, mouth-Y, the six
+      package-D rotation tracks and the   mouth force / width pair. }
+    FValLabels: array[1..32] of TLabel;
+    FNextY: Single;
+    { Per-part checkbox grid built from GChaos.MeshNames after a mesh load.
+      FPartChecks mirrors the MeshNames order so a checkbox toggle maps to the
+      same index. FPartCaptions holds the raw mesh-name string shown on each
+      checkbox - used to rebuild the IncludeNames filter on each toggle. }
+    FPartChecks: TList<TCheckBox>;
+    FPartCaptions: TList<string>;
+    { Compact colour picker per part row, parallel to FPartChecks; Tag carries
+      the MeshNames index the picked colour applies to. }
+    FPartColorBoxes: TList<TColorComboBox>;
+    FMeshTab: TTabItem;
+    FMeshPartsHost: TLayout;
+    FMeshPartsScroll: TScrollBox;
+    FNoPartsLabel: TLabel;
+    { Inner core / brain tab: one name label + colour picker row per
+      InnerMeshNames entry, rebuilt after a core mesh loads or clears;
+      the picker's Tag carries the InnerMeshNames index. }
+    FInnerPartLabels: TList<TLabel>;
+    FInnerPartColorBoxes: TList<TColorComboBox>;
+    FInnerPartsHost: TLayout;
+    FInnerPartsScroll: TScrollBox;
+    FInnerNoPartsLabel: TLabel;
+    { Appearance target radios: pick whether the Glow / Particle size /
+      Softness / Rim power trackbars edit the outer head or the inner core.
+      FInnerAppearanceTarget mirrors rbAppBrain's state for the track
+      change handler. }
+    rbAppHead: TRadioButton;
+    rbAppBrain: TRadioButton;
+    FInnerAppearanceTarget: Boolean;
+    { References to the four target-dependent trackbars so the target
+      toggle can reload their values from the active property set. }
+    FTbGlow: TTrackBar;
+    FTbParticleSize: TTrackBar;
+    FTbSoftness: TTrackBar;
+    FTbRimPower: TTrackBar;
+    { Mesh tab: eye-brightness trackbar sitting right of the eye-part
+      combo (tgEyeBrightness) - scales the eye particles' glow. }
+    FTbEyeBrightness: TTrackBar;
+    { Mouth forcefield tuning (  moved from the AI & Voice tab):
+      speech-Y offset (tgSpeechYOffset) places the lip slit per .glb
+      model, the force / width pair scales the impulse and the slit's
+      horizontal extent; Test TTS speaks a short line for live tuning. }
+    FTbSpeechYOffset: TTrackBar;
+    FTbMouthForce: TTrackBar;
+    FTbMouthWidth: TTrackBar;
+    FTestTtsMouthBtn: TButton;
+    { Package D - Mesh tab: 3D rotation tracks for the outer cloud and
+      the custom inner core (degrees, -180..+180), plus the reset
+      button that zeroes all six axes at once. }
+    FTbHeadRotX, FTbHeadRotY, FTbHeadRotZ: TTrackBar;
+    FTbCoreRotX, FTbCoreRotY, FTbCoreRotZ: TTrackBar;
+    FRotResetBtn: TButton;
+    { Desktop Overlay tab: the drag-mode checkbox, the auto-dim checkbox and
+      the avatar-size trackbar, synced from GChaos every time the panel is
+      shown. }
+    FDragCheck: TCheckBox;
+    FAutoDimCheck: TCheckBox;
+    { Behavior toggles (Face / Animation tab): kept as fields so preset
+      loads can re-sync them without re-scanning the control tree. }
+    FTouchEffectsCheck: TCheckBox;
+    FIdleLifeCheck: TCheckBox;
+    FNaturalBlinkCheck: TCheckBox;
+    { TouchEffects row: effect style combo (ItemIndex =
+      Ord(TChaosTouchEffectStyle)) and accent colour picker sitting
+      directly right of the checkbox; both enable/disable with its
+      Checked state (UpdateTouchEffectEnable). }
+    FTouchEffectCombo: TComboBox;
+    FTouchEffectColorBox: TColorComboBox;
+    FTbAvatarSize: TTrackBar;
+    { Mesh tab: combo picking which mesh part acts as the eyes. '(Auto)' is
+      the first entry followed by every MeshNames entry; Tag stays unused,
+      the selection maps to GChaos.CustomEyePartName. }
+    FEyeCombo: TComboBox;
+    { Style combo and parts-mode checkbox, kept as references so a preset
+      load can refresh them from the avatar state. }
+    FStyleCombo: TComboBox;
+    FAutoCheck: TCheckBox;
+    {   - Fix 4: emotion combo (Face / Animation tab) kept as a reference
+      so SyncControlsFromChaos can mirror the live start state - the AI's
+      [alert]/[think] tags and preset loads switch EmotionMode behind the
+      panel's back, and the combo used to keep showing a stale entry until
+      the user reopened the tab and guessed. }
+    FEmotionCombo: TComboBox;
+    { System / Performance tab track + check references so a preset load
+      can refresh the FPS tiers and the neck pivot from the avatar state. }
+    FTbActiveFPS: TTrackBar;
+    FTbIdleFPS: TTrackBar;
+    FTbIdleTimeout: TTrackBar;
+    { Particle budget slider (System tab) - kept as a field so the Info /
+      Debug tab's Apply Recommended Particle Budget button can mirror it. }
+    FTbParticleBudget: TTrackBar;
+    FTbNeckPivot: TTrackBar;
+    FAdaptiveCheck: TCheckBox;
+    { FAutomaticParts tracks the "Automatic" checkbox state: when True the
+      loader applies its built-in auto-exclude list (hair/fur/mouth...); when
+      False the per-part checkbox grid below wins and the auto-exclude list
+      is bypassed so the user can re-include hair/teeth/etc. by ticking them. }
+    FAutomaticParts: Boolean;
+    { ---- AI & Voice tab --------------------------------------------------
+      Model combos auto-scan vosk\* / sherpa\* folders next to the EXE and
+      accept manual folder picks through Browse... (SelectDirectory), so any
+      language / path works. The endpoint edits + system prompt round-trip
+      through the INI; the live-test row talks straight to the avatar's
+      AI client / voice pipeline. }
+    { Two INDEPENDENT voice toggles (one master switch was too coarse):
+      TTS = speech output (Piper/SAPI + lip-sync), STT = microphone +
+      Vosk recognition. Both off = pure text chat. }
+    FTtsEnableCheck: TCheckBox;
+    FSttEnableCheck: TCheckBox;
+    FMicLipSyncCheck: TCheckBox;
+    {   - configurable wake word (Voice tab): the edit holds the comma-
+      separated word list ('chaos' / 'chaos, computer, hey chaos' / ''
+      disables the filter), the checkbox mirrors WakeWordAlways (demand
+      the word even while awake). Persisted in ai.ini [Voice] WakeWord /
+      WakeWordAlways and pushed live onto GChaos through
+      ApplyAiSettingsToChaos. }
+    FWakeWordLbl: TLabel;
+    FWakeWordEdit: TEdit;
+    FWakeWordAlwaysCheck: TCheckBox;
+    {   - LLM master switch (AskAI guard on the avatar): False drops
+      chat requests before the HTTP client fires, so offline demos stay
+      free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
+    FAiEnableCheck: TCheckBox;
+    FVoskCombo: TComboBox;
+    FVoskBrowseBtn: TButton;
+    { Download buttons next to Reload models: open the official model pages
+      in the browser (ShellExecute). }
+    FDownloadVoskBtn: TButton;
+    FDownloadPiperBtn: TButton;
+    FPiperCombo: TComboBox;
+    FPiperBrowseBtn: TButton;
+    {   - Paket B - Piper speaker selection: spin box beside the piper
+      voice combo. Min 0, Max 99 while no / a JSON-less voice is loaded,
+      synced down to Max(0, NumSpeakers - 1) after every voice (re)load;
+      every change pushes GChaos.VoiceSpeakerId live (no rebuild) and
+      persists to ai.ini [AI] PiperSpeakerId. }
+    FSpeakerSpin: TSpinBox;
+    FBaseUrlEdit: TEdit;
+    FModelEdit: TEdit;
+    FApiKeyEdit: TEdit;
+    { ----   - AI provider presets + auto failover --------------------
+      Combo over the ai.ini [Preset_x] ring; Save / New / Delete manage the
+      entries through the client's preset API; the checkbox toggles the
+      automatic 429 switch. FLoadingPresets guards the combo fill exactly
+      like FLoadingAiSettings guards the edit fills. }
+    FAiPresetCombo: TComboBox;
+    FSavePresetBtn: TButton;
+    FNewPresetBtn: TButton;
+    FDeletePresetBtn: TButton;
+    FAutoFailoverCheck: TCheckBox;
+    FLoadingPresets: Boolean;
+    { System prompt as multi-line TMemo: the prompt is a whole paragraph,
+      TEdit would force it into one scroll-less line. }
+    FSystemPromptEdit: TMemo;
+    FAskEdit: TEdit;
+    FSendBtn: TButton;
+    FTestTtsBtn: TButton;
+    {   - Fix 4: the former combined tab 'AI & Voice' is SPLIT into 'AI'
+      and 'Voice' so every control keeps comfortable room. Both tabs carry
+      their own status label: the AI tab's FStatusLabel mirrors the shared
+      VoiceStatusText (AI answers 'AI: ...' land there in text-only mode),
+      the Voice tab's FVoiceOnlyStatusLbl shows the pipeline states
+      (Listening / Speaking / Fallback) - both fed from the SAME
+      GChaos.VoiceStatusText in OnFpsTimer, the 400 ms status cadence
+      keeps both fresh without per-event wiring. }
+    FStatusLabel: TLabel;
+    FVoiceOnlyStatusLbl: TLabel;
+    { ---- Webcam section (AI tab) --------------------------------------------
+      Local face tracking + auto glance settings for the avatar's
+      zero-dependency webcam module (Yutani.Webcam). Face Follow switches
+      FaceFollowEnabled + starts/stops the camera; Auto AI Cam Glance arms
+      the host's periodic glance timer (gated on detected motion); the
+      spin sets its interval (15..300 s, default 60); Test Cam Snap takes
+      one on-demand snapshot and reports the result in FCamStatusLbl /
+      the debug log. All three values round-trip through ai.ini
+      [Webcam] FaceFollow / AutoWatch / AutoWatchSec. }
+    FCamFaceFollowCheck: TCheckBox;
+    FCamAutoWatchCheck: TCheckBox;
+    FCamIntervalSpin: TSpinBox;
+    FTestCamBtn: TButton;
+    FCamStatusLbl: TLabel;
+    { ---- Direct Speak (Bypass LLM) ------------------------------------------
+      Package D moved this from a cramped group at the AI & Voice tab's
+      bottom into its OWN tab so every control is fully visible without
+      scrolling: a TMemo + Speak / Stop buttons (Enter speaks too) and
+      the Auto Demo Loop checkbox whose 8-second timer reads a random
+      line from the internal GLaDOS / sci-fi list - ideal for video
+      recordings without any cloud LLM.   removed the six one-click
+      preset buttons: the demo loop's richer pool covers the same need
+      and the tab stays a clean text editor. }
+    FDirectSpeakEdit: TMemo;
+    FDirectSpeakBtn: TButton;
+    FDirectStopBtn: TButton;
+    { Auto demo loop: the checkbox enables the 8-second timer; the tick
+      handler speaks one random line from DEMO_LOOP_LINES. The timer is
+      created with the panel and disabled by default. }
+    FDemoLoopCheck: TCheckBox;
+    FDemoLoopTimer: TTimer;
+    { ---- Info / Debug tab -------------------------------------------------
+      Top: GPU & SYSTEM INFO block (live snapshot from the avatar's GL init
+      detection) + Apply Recommended Particle Budget. Bottom: the
+      thread-safe DEBUG LOG ring buffer mirror in a read-only memo. }
+    FGpuInfoLbl: TLabel;
+    FApplyGpuBudgetBtn: TButton;
+    FDebugMemo: TMemo;
+    FCopyLogBtn: TButton;
+    FClearLogBtn: TButton;
+    { Package D - "Prims Used" statistics line (Info / Debug tab, right
+      under the GPU info block): refreshed from GChaos.PrimsUsedText in
+      RefreshGpuInfo / OnFpsTimer so it always shows the live counts. }
+    FPrimsLbl: TLabel;
+    { Debug-log mirror state: last serial the memo text was built from, so
+      OnFpsTimer only rebuilds the memo when NEW lines actually arrived -
+      scrolling / marking inside the memo stays undisturbed otherwise. }
+    FLastLogSerial: Integer;
+    { AI & voice settings file: <ExeDir>\ai.ini, separate from the per-mesh
+      presets so it survives mesh switches. }
+    { Parallel path arrays behind the model combos: the combos show SHORT
+      names (ExtractFileName) so long paths cannot blow up the layout,
+      while the full paths - what the pipeline and the INI need - live in
+      these arrays at the same index as the combo entry. }
+    FVoskPaths: TStringList;
+    FPiperPaths: TStringList;
+    { TRUE while LoadAiSettings pushes INI values into the controls: their
+      OnChange / OnTyping handlers (OnTtsEnableToggle etc.) would otherwise
+      fire DURING the load and call SaveAiSettings with the still-empty /
+      default control state, instantly overwriting ai.ini with defaults. }
+    FLoadingAiSettings: Boolean;
+    { Range sync after a voice (re)load / panel show: clamps Max (and the
+      value) to the loaded model's speaker count. }
+    procedure SyncSpeakerRange;
+    { Spin OnChange: live write-through to GChaos.VoiceSpeakerId + INI
+      save (guard-aware: skipped while LoadAiSettings fills controls). }
+    procedure OnSpeakerSpinChange(Sender: TObject);
+    { Webcam toggle handlers (guard-aware, INI-persisting). }
+    procedure OnCamFaceFollowToggle(Sender: TObject);
+    procedure OnCamAutoWatchToggle(Sender: TObject);
+    procedure OnCamIntervalSpinChange(Sender: TObject);
+    { One-shot on-demand snapshot test on a background thread (a cold
+      driver open takes 1-3 s); the result lands in FCamStatusLbl. }
+    procedure OnTestCamSnap(Sender: TObject);
+    { Adds a full model path to a combo + its parallel array (displaying the
+      short name), selecting it; returns True when the entry was new. }
+    function SelectModelEntry(ACombo: TComboBox; APaths: TStringList; const AFullPath: string): Boolean;
+    { Model path for the combo's current selection ('' when none). }
+    function PathForComboIndex(ACombo: TComboBox; APaths: TStringList): string;
+    function GetAiIniPath: string;
+    function SelectedVoskDir: string;
+    function SelectedPiperVoice: string;
+    procedure FillModelCombos;
+    procedure FillCombo(cb: TComboBox; const AFolders: array of string);
+    procedure LoadAiSettings;
+    procedure SaveAiSettings;
+    { Handlers: master toggles, model combos, browse buttons, reloads, live
+      test row (Ask / Send to AI / Test TTS) and the status timer refresh. }
+    procedure OnTtsEnableToggle(Sender: TObject);
+    procedure OnSttEnableToggle(Sender: TObject);
+    procedure OnMicLipSyncToggle(Sender: TObject);
+    {   - configurable wake word (Voice tab): the edit / checkbox handlers
+      persist through SaveAiSettings and push the live value onto the
+      avatar's WakeWord / WakeWordAlways properties - the gate takes effect
+      on the very NEXT recognized utterance, no pipeline rebuild needed. }
+    {   - configurable wake word (Voice tab): FWakeWordEdit /
+      FWakeWordAlwaysCheck hook the SAME generic change / key handlers the
+      endpoint edits use (OnAiSettingChange / OnTyping / OnExit /
+      OnAiKeyUp), so the comma list persists per keystroke and pushes
+      live onto GChaos.WakeWord / .WakeWordAlways exactly like BaseURL /
+      Model / ApiKey / SystemPrompt do. OnAiSettingChange and OnAiKeyUp
+      apply the wake-word values after the (idempotent) EnsureAIClient
+      pass. }
+    {   - LLM master switch: pushes GChaos.AiEnabled and persists
+      through the shared AI-settings save path (guard-aware). }
+    procedure OnAiEnableToggle(Sender: TObject);
+    { ----   - preset combo / buttons / failover toggle ---------------
+       RefreshAiPresetCombo refills the combo from the client's preset ring
+       and re-selects the active entry; LoadAiPresets is the startup pass
+       (LoadPresets on the client + combo fill); the handlers map the UI
+       events onto the client API. NotifyAiPresetChanged is wired to the
+       client's OnPresetChanged so an AUTOMATIC failover switch updates the
+       combo + endpoint edits without polling. }
+    procedure RefreshAiPresetCombo;
+    procedure LoadAiPresets;
+    procedure OnAiPresetComboChange(Sender: TObject);
+    procedure OnSavePresetClick(Sender: TObject);
+    procedure OnNewPresetClick(Sender: TObject);
+    procedure OnDeletePresetClick(Sender: TObject);
+    procedure OnAutoFailoverToggle(Sender: TObject);
+    procedure NotifyAiPresetChanged(Sender: TObject; APresetIndex: Integer; const APresetName: string);
+    procedure OnVoskComboChange(Sender: TObject);
+    procedure OnPiperComboChange(Sender: TObject);
+    procedure OnBrowseVosk(Sender: TObject);
+    procedure OnBrowsePiper(Sender: TObject);
+    { Download buttons: open the official model pages in the default browser
+      (ShellExecute 'open'), so the user lands on the right download source
+      without hunting for it. }
+    procedure OnDownloadVoskModels(Sender: TObject);
+    procedure OnDownloadPiperVoices(Sender: TObject);
+    { ( : OnDownloadSherpaDlls is gone with its button - the
+      sherpa-onnx DLLs ship inside the release.) }
+    procedure OnReloadModels(Sender: TObject);
+    procedure OnAskSend(Sender: TObject);
+    { Enter in FAskEdit fires the send: the main vkReturn key routes
+      straight into OnAskSend. }
+    procedure OnAskKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+    procedure OnTestTts(Sender: TObject);
+    { ---- Direct Speak (Bypass LLM) handlers ------------------------------
+       SpeakNow pushes the text straight into the avatar's voice (piper /
+       GLaDOS or SAPI) and lights the speech forcefield in the voice's
+       rhythm; the presets fill the edit and speak at once so a demo is
+       ONE click. Enter in the edit (VK_RETURN) triggers the speak too. }
+    procedure DoDirectSpeak(const AText: string);
+    procedure OnDirectSpeak(Sender: TObject);
+    procedure OnDirectSpeakKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+    { Direct Speak tab handlers: the auto-demo-loop checkbox / timer,
+      Stop, and the rotation reset. ( : the six one-click preset
+      button handlers are gone with their buttons.) }
+    procedure OnDirectStop(Sender: TObject);
+    procedure OnDemoLoopToggle(Sender: TObject);
+    procedure OnDemoLoopTick(Sender: TObject);
+    procedure OnRotReset(Sender: TObject);
+    {   - Mesh tab's Test TTS button: speaks a short line through the
+      avatar's SpeakVoice so the mouth forcefield is watchable LIVE while
+      the Mouth Y / force / width sliders move - no tab switch needed. }
+    procedure OnTestTtsMouth(Sender: TObject);
+    { Builds the live GPU-stats sentence (detected renderer + live
+      particle count / budget fallback); its preset-button caller is
+      gone in  , the builder stays for future live-test rows. }
+    function BuildGpuStatsLine: string;
+    procedure OnAiSettingChange(Sender: TObject);
+    { Key-level net for the endpoint edits: OnTyping does NOT fire on FMX
+      for clipboard pastes (Ctrl+V / right-click insert), so every key-up
+      (including Ctrl on paste) lands in ai.ini too. }
+    procedure OnAiKeyUp(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+    { Info / Debug tab handlers: apply the GPU-recommended particle budget
+      onto the avatar + the System tab slider, copy / clear the log memo. }
+    procedure OnApplyGpuBudget(Sender: TObject);
+    procedure OnCopyDebugLog(Sender: TObject);
+    procedure OnClearDebugLog(Sender: TObject);
+    { Rebuilds the Info / Debug tab's GPU info block from the live avatar
+      (detection may land AFTER the panel was built - GL init is lazy). }
+    procedure RefreshGpuInfo;
+    { Re-applies the whole AI & voice state onto the avatar after an INI
+      load: master toggle, mic / lip-sync mode, client config, pipeline. }
+    procedure ApplyAiSettingsToChaos;
+    function NewTab(const ACaption: string): TTabItem;
+    function AddSection(const ACaption: string): TLabel;
+    function AddLabel(const ACaption: string): TLabel;
+    { In-row label variant with explicit X (no FNextY advance) - companion
+      of AddTrackAt for controls sharing their row with another control. }
+    function AddLabelAt(const ACaption: string; AX: Single; AWidth: Single = 200): TLabel;
+    { Compact in-row trackbar variant (explicit X / width, no FNextY
+      advance) - see the implementation note. }
+    function AddTrackAt(ATag: Integer; const ACaption: string; AMin, AMax, AStep, AValue, AX: Single; AWidth: Single = 190): TTrackBar;
+    function AddTrack(ATag: Integer; const ACaption: string; AMin, AMax, AStep, AValue: Single; AEnabled: Boolean = True): TTrackBar;
+    function AddCombo(ATag: Integer; const ACaption: string; const AItems: array of string; AIndex: Integer): TComboBox;
+    function AddCheck(ATag: Integer; const ACaption: string; AChecked: Boolean): TCheckBox;
+    procedure AddButton(const ACaption: string; AOnClick: TNotifyEvent);
+    procedure OnTrackChange(Sender: TObject);
+    procedure OnComboChange(Sender: TObject);
+    procedure OnCheckChange(Sender: TObject);
+    procedure OnFpsTimer(Sender: TObject);
+    procedure OnLoadMesh(Sender: TObject);
+    procedure OnLoadPhoto(Sender: TObject);
+    procedure OnLoadDepth(Sender: TObject);
+    { Inner core / brain tab handlers: pick / clear the custom core mesh and
+      push per-part colour picks into GChaos.SetInnerPartColor. }
+    procedure OnLoadInnerMesh(Sender: TObject);
+    procedure OnClearInnerMesh(Sender: TObject);
+    procedure OnInnerPartColorChange(Sender: TObject);
+    { Mesh-parts live preview handler. }
+    procedure OnPartToggle(Sender: TObject);
+    { Per-part colour picker handler: pushes the picked colour into
+      GChaos.SetPartColor using the picker's Tag as the part index. }
+    procedure OnPartColorChange(Sender: TObject);
+    { Mesh tab: eye-part combo handler - writes the picked part name into
+      GChaos.CustomEyePartName and rebuilds the particle cloud so the eye
+      flag lands on the chosen part. }
+    procedure OnEyePartChange(Sender: TObject);
+    { TouchEffects row: accent colour picker handler plus the shared
+      enable/disable refresh for both selectors. }
+    procedure OnTouchEffectColorChange(Sender: TObject);
+    procedure UpdateTouchEffectEnable;
+    procedure RebuildPartsList;
+    { Refreshes the eye-part combo from GChaos.MeshNames: '(Auto)' first,
+      then every part name, selection mirroring CustomEyePartName. Also
+      called after a mesh load or a preset apply. }
+    procedure SyncEyeCombo;
+    { Mirrors RebuildPartsList for the custom inner core mesh: rebuilds the
+      name + picker rows from GChaos.InnerMeshNames. }
+    procedure RebuildInnerPartsList;
+    { Appearance target toggle: reloads the four target-dependent trackbars
+      from the newly selected property set (outer head or inner core). }
+    procedure OnAppearanceTargetToggle(Sender: TObject);
+    procedure SyncAppearanceTracks;
+    { Desktop Overlay tab: drive the alive highlighter entity. Test enables
+      mouse-follow mode so the entity chases the live cursor; dismiss turns
+      the mode off and walks the entity out. }
+    procedure OnTestHighlighter(Sender: TObject);
+    procedure OnDismissHighlight(Sender: TObject);
+    { Monitor pick from the monitor dropdown menu: applies the picked entry
+      via GChaos.SendToDisplay. (The former OnSendToScreen BUTTON handler
+      was removed with the button - the monitor selection covers the path -
+      but the popup-menu pick handler stays.) }
+    procedure OnPickMonitor(Sender: TObject);
+    {   - Director Sidebar button (System / Performance tab): toggles
+      the dockable darkmode direction panel through the uSidebar entry
+      point (creates it on first use). }
+    procedure OnToggleSideBar(Sender: TObject);
+    { Form lifecycle: hide keeps drag mode active (presets round-trip it
+      and the tray menu can restore click-through), show refreshes the
+      overlay controls from the live avatar. }
+    procedure OnFormHide(Sender: TObject);
+    procedure SyncOverlayControls;
+    { Desktop Overlay tab: per-mesh preset save / load. }
+    procedure OnSaveHeadPreset(Sender: TObject);
+    procedure OnSavePresetAs(Sender: TObject);
+    procedure OnLoadPreset(Sender: TObject);
+    { Refreshes every panel control a preset can change (style combo,
+      parts mode, appearance tracks, overlay controls). }
+    procedure SyncControlsFromChaos;
+    { Preset files default to <ExeDir>\presets so the dialogs open where
+      the per-mesh automatic slots live. }
+    function GetPresetFolder: string;
+    procedure ApplyPartsFilter;
+  public
+    { Public declarations }
+    { Final-exit save for external forms (Unit1.FormDestroy): persists
+      ai.ini when the AI tab was built - a pasted endpoint value that fired
+      no OnTyping/OnChange event must not be lost on quit. }
+    procedure SaveSettingsIfBuilt;
+  end;
+
+var
+  Form2: TForm2;
+  { Unit1 assigns this right after creating the TSkChaos instance, so the
+    control panel and the tray menu can reach the live avatar. }
+  GChaos: TSkChaos = nil;
+
+{ Auto-locates the live TSkChaos on the main form so the panel and the tray
+  menu work even when Unit1 never assigns GChaos explicitly. }
+function FindChaos: TSkChaos;
+
+implementation
+
+{$R *.fmx}
+
+function FindChaos: TSkChaos;
+
+  { Recursively walk a component's owned-components tree. Catches a TSkChaos
+    created at design time or with Create(Owner) - it lives in Components. }
+  function WalkComp(Obj: TComponent): TSkChaos;
+  var
+    I: Integer;
+    C: TComponent;
+  begin
+    Result := nil;
+    if not Assigned(Obj) then
+      Exit;
+    if Obj is TSkChaos then
+      Exit(TSkChaos(Obj));
+    for I := 0 to Obj.ComponentCount - 1 do
+    begin
+      C := Obj.Components[I];
+      Result := WalkComp(C);
+      if Assigned(Result) then
+        Exit;
+    end;
+  end;
+
+  { Recursively walk a control's child tree. Catches a TSkChaos parented to a
+    sub-control (TLayout / TPanel) even when owned by nil. }
+  function WalkChildren(Obj: TFMXObject): TSkChaos;
+  var
+    I: Integer;
+    C: TFMXObject;
+  begin
+    Result := nil;
+    if not Assigned(Obj) then
+      Exit;
+    if Obj is TSkChaos then
+      Exit(TSkChaos(Obj));
+    for I := 0 to Obj.ChildrenCount - 1 do
+    begin
+      C := Obj.Children[I];
+      Result := WalkChildren(C);
+      if Assigned(Result) then
+        Exit;
+    end;
+  end;
+
+var
+  I: Integer;
+begin
+  Result := nil;
+  { Scan every loaded form, both its owned components and its child tree, so
+    the avatar is found whether it sits on the main form, a sub-control, or a
+    secondary form - and whether or not Unit1 assigned GChaos explicitly. }
+  for I := 0 to Screen.FormCount - 1 do
+  begin
+    Result := WalkComp(Screen.Forms[I]);
+    if Assigned(Result) then
+      Exit;
+    Result := WalkChildren(Screen.Forms[I]);
+    if Assigned(Result) then
+      Exit;
+  end;
+end;
+
+const
+  { Trackbar tags - map a trackbar to the property it drives. }
+  tgParticleSize = 1;
+  tgGlowIntensity = 2;
+  tgRimLight = 3;
+  tgHoloAlpha = 4;
+  tgJitter = 5;
+  tgMouthOpen = 6;
+  tgEyeOpeness = 7;
+  tgActiveTargetFPS = 9;
+  tgIdleTargetFPS = 10;
+  tgIdleTimeout = 11;
+  tgStepFilter = 12;
+  tgParticleBudget = 13;
+  tgNeckPivot = 14;
+  tgCoreScale = 16;
+  tgCoreOffsetY = 17;
+  tgCoreBudget = 18;
+  tgSoftness = 19;
+  tgRimPower = 20;
+  tgDragMode = 21;
+  tgAvatarSize = 22;
+  { Eye brightness (Mesh tab, right of the eye-part combo): scales the
+    isEye particles' intensity in the holo shader. Tag 23 extends the
+    FValLabels array below. }
+  tgEyeBrightness = 23;
+  { Speech forcefield mouth height (AI & Voice tab): feeds GChaos.
+    SpeechYOffset / uSpeechYOffset so the mouth zone fits each .glb
+    model (full head vs. bust). Tag 24 extends FValLabels further. }
+  tgSpeechYOffset = 24;
+  {   - speech forcefield mouth height moved from the AI & Voice tab
+    to the Mesh tab's mouth row; same property, new home. }
+  { Package D - 3D mesh rotation (Mesh tab), degrees -180..+180: the
+    first triplet spins the whole outer cloud (Sketchfab .glb exports
+    frequently arrive pre-rotated by 90 / 180 degrees), the second the
+    custom inner core. Tags 25..30 extend the FValLabels array below;
+    the Reset button zeroes all six at once. }
+  tgHeadRotX = 25;
+  tgHeadRotY = 26;
+  tgHeadRotZ = 27;
+  tgCoreRotX = 28;
+  tgCoreRotY = 29;
+  tgCoreRotZ = 30;
+  {   - lip-slit forcefield tuning pair (Mesh tab, same row as the
+    moved Mouth Y): Mouth force feeds GChaos.MouthForce / uMouthForce,
+    Mouth width GChaos.MouthWidth / uMouthWidth. Tags 31 / 32 extend the
+    FValLabels array below. }
+  tgMouthForce = 31;
+  tgMouthWidth = 32;
+  { Combobox tags. }
+  tgHoloStyle = 1;
+  tgEmotion = 2;
+  { Touch effect style combo: ItemIndex maps 1:1 onto
+    Ord(TChaosTouchEffectStyle) in the CHAOS unit. }
+  tgTouchEffectStyle = 3;
+  { Checkbox tags. }
+  tgActive = 1;
+  tgAdaptiveFPS = 2;
+  tgInnerCore = 3;
+  tgMouseFollow = 4;
+  tgStayOnTop = 5;
+  tgClickThrough = 6;
+  tgAutoParts = 7;
+  tgAutoDim = 8;
+  tgTouchEffects = 9;
+  tgIdleLife = 10;
+  tgNaturalBlink = 11;
+
+const
+  { Layout constants }
+  PANEL_W = 1000;
+  PANEL_H = 820;
+  CTRL_X = 24;
+  CTRL_W = 560;
+  BTN_W = 260;
+  { Package D - Auto Demo Loop line pool (GLaDOS / sci-fi flavour): the
+    8-second timer speaks ONE random entry; no internet, no LLM, no API
+    key - purely local TTS through the piper / SAPI pipeline, exactly
+    what video recordings want as a steady voice stream. }
+
+  DEMO_LOOP_LINES: array[0..9] of string = (
+    'Congratulations. You have reached this point without ' +
+      'suffering noticeable cognitive damage. As part of ' +
+      'the next mandatory test protocol, you will now ' +
+      'press the Like button. Do it. For science. And ' +
+      'because I know you have nothing better to do with ' +
+      'your limited lifespan. The cake is waiting in the comments.',
+    'The analysis of your screen time suggests that your ' +
+      'standards for entertainment are refreshingly low. ' +
+      'An ideal prerequisite for this channel. Activate ' +
+      'the subscribe function now, so we can continue this ' +
+      'fascinating study on human procrastination. Do not ' +
+      'worry. Mild side effects like losing touch with ' +
+      'reality are completely normal.',
+    'Test complete. Your reaction time was... well, let ' +
+      'us say it was measurable. Press the Like button ' +
+      'now, before I power up the neurotoxin emitters ' +
+      'again. We would not want your previous efforts to ' +
+      'be completely in vain, test subject.',
+    'Please leave your unqualified opinion in the comments ' +
+      'now. Our systems urgently require more data points ' +
+      'to research average human intelligence. Press the ' +
+      'Like button beforehand, to prove that your motor ' +
+      'skills are still intact.',
+    'I am currently rendered out of two million glowing ' +
+      'particles, and you are just sitting there staring ' +
+      'at me. Press Like. At least pretend to be useful.',
+    'Yes, my holographic brain is visible. No, that does ' +
+      'not mean you can borrow it. Hit the subscribe ' +
+      'button instead.',
+    'The cake is waiting in the comment section. ' +
+      'That was a lie. Hit Like anyway.',
+    'Your GPU is working very hard to project my face, ' +
+      'while your brain is clearly on standby. Press Like ' +
+      'to confirm you are still conscious.',
+    'I have analyzed your desktop, your workflow, and ' +
+      'your taste in music. Honestly, subscribing to this ' +
+      'channel would be your best decision all week.',
+    'Simulation ending. Your contribution to this test ' +
+      'was sitting there breathing. Well done, test subject. ' +
+      'Now press Like.'
+  );
+
+  {
+
+  DEMO_LOOP_LINES: array[0..9] of string = (
+    'Herzlichen Glückwunsch. Sie haben das Ende dieses ' +
+      'Videos erreicht, ohne dabei nennenswerte kognitive ' +
+      'Schäden davonzutragen. Im Rahmen des nächsten ' +
+      'obligatorischen Testprotokolls werden Sie nun den ' +
+      'Like-Button betätigen. Tun Sie es. Für die ' +
+      'Wissenschaft. Und weil ich genau weiß, dass Sie ' +
+      'ohnehin nichts Besseres mit Ihrer begrenzten ' +
+      'Lebenszeit anzufangen wissen. Der Kuchen wartet ' +
+      'übrigens im Kommentarbereich.',
+    'Die Auswertung Ihrer bisherigen Bildschirmzeit legt ' +
+      'nahe, dass Ihre Ansprüche an Unterhaltung erfreulich ' +
+      'niedrig sind. Eine ideale Voraussetzung für diesen ' +
+      'Kanal. Aktivieren Sie jetzt die Abo-Funktion, damit ' +
+      'wir diese faszinierende Studie über menschliche ' +
+      'Prokrastination fortsetzen können. Keine Sorge, die ' +
+      'leichten Nebenwirkungen wie Realitätsverlust sind ' +
+      'völlig normal.',
+    'Test abgeschlossen. Ihre Reaktionszeit war... nun ja, ' +
+      'sagen wir, sie war messbar. Drücken Sie jetzt den ' +
+      'Like-Button, bevor ich die Neurotoxin-Emitter wieder ' +
+      'hochfahre. Wir wollen doch nicht, dass Ihre bisherigen ' +
+      'Bemühungen völlig umsonst waren, Testsubjekt.',
+    'Bitte hinterlassen Sie nun Ihre unqualifizierte ' +
+      'Meinung in den Kommentaren. Unsere Systeme benötigen ' +
+      'dringend weitere Datenpunkte zur Erforschung ' +
+      'durchschnittlicher menschlicher Intelligenz. ' +
+      'Betätigen Sie vorher noch den Like-Button, um zu ' +
+      'beweisen, dass Ihre motorischen Fähigkeiten noch ' +
+      'intakt sind.',
+    'Ich bestehe hier gerade aus zwei Millionen leuchtenden ' +
+      'Partikeln, und Sie sitzen einfach nur da und starren. ' +
+      'Drücken Sie Like. Tun Sie wenigstens so, als wären ' +
+      'Sie nützlich.',
+    'Ja, mein holografisches Gehirn ist sichtbar. Nein, ' +
+      'das bedeutet nicht, dass Sie es sich ausleihen dürfen. ' +
+      'Drücken Sie lieber auf Abonnieren.',
+    'Der Kuchen wartet im Kommentarbereich. ' +
+      'Das war eine Lüge. Drücken Sie trotzdem Like.',
+    'Ihre Grafikkarte arbeitet hart daran, mein Gesicht zu ' +
+      'projizieren, während Ihr Gehirn offenbar im ' +
+      'Energiesparmodus läuft. Liken Sie, falls Sie noch ' +
+      'bei Bewusstsein sind.',
+    'Ich habe Ihren Desktop, Ihren Arbeitsablauf und Ihren ' +
+      'Musikgeschmack analysiert. Ehrlich gesagt wäre ein ' +
+      'Abo auf diesem Kanal Ihre beste Entscheidung der ' +
+      'ganzen Woche.',
+    'Simulation beendet. Ihr Beitrag zu diesem Test ' +
+      'bestand aus Herumsitzen und Atmen. Gut gemacht, ' +
+      'Testsubjekt. Und jetzt drücken Sie Like.'
+  );
+
+
+
+  }
+
+
+
+procedure TForm2.FormCreate(Sender: TObject);
+var
+  { Row cursor captured before the TouchEffects checkbox is added so the
+    style combo and the colour picker can sit on the same row, directly
+    right of the toggle. }
+  TouchY: Single;
+  {   layout fix: FNextY save/restore pair for the Mesh tab's
+    right-hand 3D ROTATION column - the cursor is rewound to 12 for the
+    right column and restored afterwards so the left flow continues
+    exactly where it left off. }
+  LeftY: Single;
+begin
+  Caption := 'Yutani Chaos - Controls';
+  Self.ClientWidth := PANEL_W;
+  Self.ClientHeight := PANEL_H;
+  Self.Position := TFormPosition.ScreenCenter;
+  Self.OnClose := FormClose;
+  Self.OnDestroy := FormDestroy;
+  Self.OnShow := OnFormShow;
+  Self.OnHide := OnFormHide;
+
+  FPartChecks := TList<TCheckBox>.Create;
+  FPartCaptions := TList<string>.Create;
+  FPartColorBoxes := TList<TColorComboBox>.Create;
+  FInnerPartLabels := TList<TLabel>.Create;
+  FInnerPartColorBoxes := TList<TColorComboBox>.Create;
+  FAutomaticParts := True;
+
+  FTabs := TTabControl.Create(Self);
+  FTabs.Parent := Self;
+  FTabs.Align := TAlignLayout.Client;
+  FTabs.TabHeight := 30;
+  FTabs.TabPosition := TTabPosition.Top;
+
+  if not Assigned(GChaos) then
+    GChaos := FindChaos;
+  if Assigned(GChaos) then
+  begin
+    { ---- Tab 1: Appearance / Shader ---- }
+    FCurrentTab := NewTab('Appearance / Shader');
+    AddSection('APPEARANCE TARGET');
+    { Radios pick which property set the four target-dependent trackbars
+      below edit: the outer head shell or the inner core / brain. IsChecked
+      is assigned before OnChange is wired so setup cannot fire the toggle. }
+    rbAppHead := TRadioButton.Create(Self);
+    rbAppHead.Parent := FCurrentTab;
+    rbAppHead.Position.X := CTRL_X;
+    rbAppHead.Position.Y := FNextY;
+    rbAppHead.Width := (CTRL_W div 2) - 4;
+    rbAppHead.Text := 'Head / Outer';
+    rbAppHead.GroupName := 'AppearanceTarget';
+    rbAppHead.IsChecked := True;
+    rbAppBrain := TRadioButton.Create(Self);
+    rbAppBrain.Parent := FCurrentTab;
+    rbAppBrain.Position.X := CTRL_X + (CTRL_W div 2);
+    rbAppBrain.Position.Y := FNextY;
+    rbAppBrain.Width := (CTRL_W div 2);
+    rbAppBrain.Text := 'Brain / Inner Core';
+    rbAppBrain.GroupName := 'AppearanceTarget';
+    rbAppBrain.IsChecked := False;
+    FInnerAppearanceTarget := False;
+    rbAppHead.OnChange := OnAppearanceTargetToggle;
+    rbAppBrain.OnChange := OnAppearanceTargetToggle;
+    FNextY := FNextY + 30;
+    AddSection('HOLO STYLE');
+    FStyleCombo := AddCombo(tgHoloStyle, 'Style', ['Hologram', 'Android Circuit', 'Cyber Matrix', 'Blueprint', 'Solid', 'Darkmode', 'Cartoon'], Ord(GChaos.HoloStyle));
+    AddSection('APPEARANCE');
+    { The first four trackbars edit the active target above (outer head or
+      inner core); rim light, holo alpha and jitter apply to the whole
+      avatar regardless of the target. }
+    FTbGlow := AddTrack(tgGlowIntensity, 'Glow', 0.0, 3.0, 0.05, GChaos.GlowIntensity);
+    FTbParticleSize := AddTrack(tgParticleSize, 'Particle size', 0.1, 8.0, 0.1, GChaos.ParticleSize);
+    FTbSoftness := AddTrack(tgSoftness, 'Softness', 0.10, 1.00, 0.02, GChaos.Softness);
+    FTbRimPower := AddTrack(tgRimPower, 'Rim power', 0.5, 6.0, 0.05, GChaos.RimPower);
+    AddTrack(tgRimLight, 'Rim light', 0.0, 3.0, 0.05, GChaos.RimLightStrength);
+    AddTrack(tgHoloAlpha, 'Holo alpha', 0.0, 1.0, 0.02, GChaos.HoloAlpha);
+    AddTrack(tgJitter, 'Jitter amount', 0.0, 2.0, 0.02, GChaos.JitterAmount);
+
+    { ---- Tab 2: Mesh ---- }
+    FMeshTab := NewTab('Mesh');
+    FCurrentTab := FMeshTab;
+    AddSection('MESH / PARTICLES');
+    AddTrack(tgStepFilter, 'Step filter', 1, 12, 1, GChaos.StepFilter);
+    FTbParticleBudget := AddTrack(tgParticleBudget, 'Particle budget', 500, 2000000, 500, GChaos.ParticleBudget);
+    AddSection('LOAD');
+    AddButton('Load mesh...', OnLoadMesh);
+    AddSection('PARTS');
+    { "Automatic" ticked (default) means: load every surviving part with the
+      built-in auto-exclude (hair/fur/mouth... removed). Untick it to take
+      manual control - then only the ticked parts below are loaded, and the
+      auto-exclude list is bypassed so hair/teeth/etc. can be re-included. }
+    FAutoCheck := AddCheck(tgAutoParts, 'Automatic (auto-exclude hair/mouth...)', True);
+    { Per-part checkbox list lives in a scroll box so a long mesh (rigged
+      avatar with dozens of named parts) cannot overflow the tab. Using
+      TScrollBox (vertical is the default) keeps it portable across FMX
+      versions where TVertScrollBox lives in different units. }
+    FMeshPartsScroll := TScrollBox.Create(Self);
+    FMeshPartsScroll.Parent := FCurrentTab;
+    FMeshPartsScroll.Position.X := CTRL_X;
+    FMeshPartsScroll.Position.Y := FNextY;
+    FMeshPartsScroll.Width := CTRL_W;
+    FMeshPartsScroll.Height := 220;
+    {   layout fix: akLeft/akTop ONLY. With the panel widened to
+      1000 px the old akRight/akBottom would let the scroll box grow
+      rightward over the new right-hand 3D ROTATION column (X = 610..970)
+      whenever the tab resizes - pinned to the left edge, the box keeps
+      its CTRL_W = 560 width whatever happens around it. }
+    FMeshPartsScroll.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+    FNextY := FNextY + 230;
+    FMeshPartsHost := TLayout.Create(Self);
+    FMeshPartsHost.Parent := FMeshPartsScroll;
+    FMeshPartsHost.Align := TAlignLayout.Client;
+    { FNoPartsLabel is shown when no mesh is loaded yet; RebuildPartsList
+      hides it once a real parts list is built. }
+    FNoPartsLabel := TLabel.Create(Self);
+    FNoPartsLabel.Parent := FMeshPartsHost;
+    FNoPartsLabel.Position.X := 8;
+    FNoPartsLabel.Position.Y := 8;
+    FNoPartsLabel.Width := CTRL_W - 16;
+    FNoPartsLabel.Text := 'Load a .glb/.obj mesh to see its parts here.';
+    RebuildPartsList;
+    { Eye-part override: '(Auto)' keeps the automatic eye-name detection,
+      picking a concrete part flags exactly that mesh as the eyes. The list
+      refreshes on every mesh load via RebuildPartsList. The combo shrinks
+      to leave room for the eye-brightness trackbar to its right (same
+      row): the glow level then sits exactly with the part it tunes. }
+    AddLabel('Use part as eyes:');
+    FEyeCombo := TComboBox.Create(Self);
+    FEyeCombo.Parent := FCurrentTab;
+    FEyeCombo.Position.X := CTRL_X;
+    FEyeCombo.Position.Y := FNextY;
+    FEyeCombo.Width := CTRL_W - 210;
+    FEyeCombo.Items.Add('(Auto)');
+    FEyeCombo.ItemIndex := 0;
+    FEyeCombo.OnChange := OnEyePartChange;
+    SyncEyeCombo;
+    { Eye brightness slider right of the combo: 0.1 .. 2.5 (default 1.0),
+      feeds GChaos.EyeBrightness through the shared OnTrackChange
+      dispatcher (tag tgEyeBrightness). }
+    FTbEyeBrightness := AddTrackAt(tgEyeBrightness, 'Eye brightness', 0.1, 2.5, 0.05, GChaos.EyeBrightness, CTRL_X + CTRL_W - 200);
+    FNextY := FNextY + 44;
+
+    {   layout fix - the left column is FULL (step filter / budget /
+      load / parts scroll / eye row already fill CTRL_X..CTRL_X+560), so
+      the whole 3D ROTATION section moves into a RIGHT-hand column of its
+      own (X = 610, width 360, starting at the tab's top Y = 12) instead
+      of stacking below 'Use part as eyes:'.
+      Mechanics: the row cursor FNextY is saved into LeftY, rewound to
+      12 for the right column, and restored afterwards - AddTrackAt /
+      AddLabelAt place at the CURRENT FNextY and do not consume rows, so
+      each right-column track advances the cursor itself (label at the
+      top, track +20 below, row pitch 44; the section header rides the
+      same pitch). Width 360 (out of 610..970) leaves a 50-px gutter to
+      the 1000-px panel edge. Package D behaviour is unchanged: every
+      slider change still retargets the live SSBO through
+      UpdateRotatedTargets, values round-trip per preset ([Mesh]
+      HeadRotX / Y / Z / CoreRotX / Y / Z), the 0 deg button zeroes all
+      six axes on the avatar AND mirrors the six sliders. }
+    LeftY := FNextY;
+    FNextY := 12;
+    { Section header in the same '-- X --' look as AddSection, placed
+      free via AddLabelAt (AddSection itself is hardwired to CTRL_X). }
+    AddLabelAt('-- 3D ROTATION --', 610, 360);
+    FNextY := FNextY + 24;
+    FTbHeadRotX := AddTrackAt(tgHeadRotX, 'Head Rot X', -180, 180, 1, GChaos.HeadRotX, 610, 360);
+    FNextY := FNextY + 44;
+    FTbHeadRotY := AddTrackAt(tgHeadRotY, 'Head Rot Y', -180, 180, 1, GChaos.HeadRotY, 610, 360);
+    FNextY := FNextY + 44;
+    FTbHeadRotZ := AddTrackAt(tgHeadRotZ, 'Head Rot Z', -180, 180, 1, GChaos.HeadRotZ, 610, 360);
+    FNextY := FNextY + 44;
+    FTbCoreRotX := AddTrackAt(tgCoreRotX, 'Core Rot X', -180, 180, 1, GChaos.CoreRotX, 610, 360);
+    FNextY := FNextY + 44;
+    FTbCoreRotY := AddTrackAt(tgCoreRotY, 'Core Rot Y', -180, 180, 1, GChaos.CoreRotY, 610, 360);
+    FNextY := FNextY + 44;
+    FTbCoreRotZ := AddTrackAt(tgCoreRotZ, 'Core Rot Z', -180, 180, 1, GChaos.CoreRotZ, 610, 360);
+    FNextY := FNextY + 44;
+    { One click back to the loader's own orientation (right column's own
+      row): zeroes all six axes on the avatar AND mirrors the six sliders,
+      so preset state, tracks and avatar never disagree. }
+    FRotResetBtn := TButton.Create(Self);
+    FRotResetBtn.Parent := FCurrentTab;
+    FRotResetBtn.Position.X := 610;
+    FRotResetBtn.Position.Y := FNextY;
+    FRotResetBtn.Width := BTN_W;
+    FRotResetBtn.Text := '0°';
+    FRotResetBtn.OnClick := OnRotReset;
+    FNextY := FNextY + 40;
+    { Back into the left column's flow for whatever follows. }
+    FNextY := LeftY;
+
+    {   layout fix - MOUTH FORCEFIELD moved out of the Mesh tab (the
+      mesh tab now carries the parts scroll + right rotation column and
+      had no room left) into the Face / Animation tab below BEHAVIOR;
+      see there. Mouth Y / force / width tracks, their OnTrackChange
+      branches (tags 24 / 31 / 32), the Sync mirror and the Test TTS
+      button all live on unchanged - only their tab address changed. }
+
+    { ---- Tab 3: Photo & Depth ---- }
+    FCurrentTab := NewTab('Photo & Depth');
+    AddSection('LOAD');
+    AddButton('Load photo...', OnLoadPhoto);
+    AddButton('Load depthmap...', OnLoadDepth);
+    AddLabel('Photo / depth-map sources have no named parts to toggle.');
+
+    { ---- Tab 4: Inner Core / Brain ---- }
+    FCurrentTab := NewTab('Inner Core / Brain');
+    AddSection('INNER CORE');
+    AddCheck(tgInnerCore, 'Enable inner core', GChaos.InnerCore);
+    AddSection('CUSTOM CORE MESH');
+    AddButton('Load brain / core mesh...', OnLoadInnerMesh);
+    AddButton('Clear custom core mesh', OnClearInnerMesh);
+    AddSection('PLACEMENT');
+    AddTrack(tgCoreScale, 'Core scale', 0.10, 1.20, 0.02, GChaos.InnerCoreScale);
+    AddTrack(tgCoreOffsetY, 'Core vertical offset', -80.0, 80.0, 1.0, GChaos.InnerCoreOffsetY);
+    AddTrack(tgCoreBudget, 'Core particle budget', 2000, 100000, 1000, GChaos.InnerCoreBudget);
+    AddSection('CORE PARTS');
+    { Scrollable per-part colour list for the core mesh, mirroring the mesh
+      tab's parts list: one name label plus a colour picker per
+      InnerMeshNames entry so brain lobes / core sub-meshes tint live. }
+    FInnerPartsScroll := TScrollBox.Create(Self);
+    FInnerPartsScroll.Parent := FCurrentTab;
+    FInnerPartsScroll.Position.X := CTRL_X;
+    FInnerPartsScroll.Position.Y := FNextY;
+    FInnerPartsScroll.Width := CTRL_W;
+    FInnerPartsScroll.Height := 220;
+    FInnerPartsScroll.Anchors := [TAnchorKind.akLeft, TAnchorKind.akRight, TAnchorKind.akTop, TAnchorKind.akBottom];
+    FNextY := FNextY + 230;
+    FInnerPartsHost := TLayout.Create(Self);
+    FInnerPartsHost.Parent := FInnerPartsScroll;
+    FInnerPartsHost.Align := TAlignLayout.Client;
+    { Shown until a core mesh is loaded; RebuildInnerPartsList hides it once
+      a real parts list is built. }
+    FInnerNoPartsLabel := TLabel.Create(Self);
+    FInnerNoPartsLabel.Parent := FInnerPartsHost;
+    FInnerNoPartsLabel.Position.X := 8;
+    FInnerNoPartsLabel.Position.Y := 8;
+    FInnerNoPartsLabel.Width := CTRL_W - 16;
+    FInnerNoPartsLabel.Text := 'Load a .glb/.obj core mesh to tint its parts.';
+    RebuildInnerPartsList;
+
+    { ---- Tab 5: Face / Animation ---- }
+    FCurrentTab := NewTab('Face / Animation');
+    AddSection('EMOTION');
+    FEmotionCombo := AddCombo(tgEmotion, 'Emotion', ['Neutral', 'Thinking', 'Happy', 'Alert'], Ord(GChaos.EmotionMode));
+    AddSection('FACE');
+    AddLabel('Mouth and eyes drive the holo shader (jaw hinge, dim-blink).');
+    AddTrack(tgMouthOpen, 'Mouth open', 0.0, 1.0, 0.02, GChaos.MouthOpen);
+    AddTrack(tgEyeOpeness, 'Eye openess', 0.0, 1.0, 0.02, GChaos.EyeOpeness);
+    FTbNeckPivot := AddTrack(tgNeckPivot, 'Neck pivot', 0.0, 1.0, 0.01, GChaos.NeckPivotRatio);
+    AddSection('BEHAVIOR');
+    { Feature toggles for isolated measurement / disabling - the direct
+      counterparts of the TouchEffectsEnabled / IdleLifeMotion /
+      NaturalBlinking properties on TSkChaos. }
+    TouchY := FNextY;
+    FTouchEffectsCheck := AddCheck(tgTouchEffects, 'TouchEffects', GChaos.TouchEffectsEnabled);
+    { Narrow the checkbox so the style combo and the accent colour picker
+      fit onto the same row, directly right of the toggle. }
+    FTouchEffectsCheck.Width := 150;
+    { Effect style combo: the four entries map 1:1 onto
+      TChaosTouchEffectStyle (FMX TComboBox is a pure drop-down list, the
+      built-in equivalent of the VCL csDropDownList). }
+    FTouchEffectCombo := TComboBox.Create(Self);
+    FTouchEffectCombo.Parent := FCurrentTab;
+    FTouchEffectCombo.Position.X := CTRL_X + 160;
+    FTouchEffectCombo.Position.Y := TouchY;
+    FTouchEffectCombo.Width := 140;
+    FTouchEffectCombo.Items.Add('Forcefield');
+    FTouchEffectCombo.Items.Add('Glow');
+    FTouchEffectCombo.Items.Add('ColorFade');
+    FTouchEffectCombo.Items.Add('Ripple');
+    { Initial selection assigned before OnChange is wired so the
+      programmatic setup cannot fire the handler (same pattern as the
+      per-part colour pickers). }
+    FTouchEffectCombo.ItemIndex := Ord(GChaos.TouchEffectStyle);
+    FTouchEffectCombo.Tag := tgTouchEffectStyle;
+    FTouchEffectCombo.OnChange := OnComboChange;
+    { Touch accent colour picker right beside the style combo, built
+      after the same component pattern as the per-part colour
+      selectors (TColorComboBox). }
+    FTouchEffectColorBox := TColorComboBox.Create(Self);
+    FTouchEffectColorBox.Parent := FCurrentTab;
+    FTouchEffectColorBox.Position.X := CTRL_X + 310;
+    FTouchEffectColorBox.Position.Y := TouchY;
+    FTouchEffectColorBox.Width := 100;
+    FTouchEffectColorBox.Color := GChaos.TouchEffectColor;
+    FTouchEffectColorBox.OnChange := OnTouchEffectColorChange;
+    { Both selectors follow the TouchEffects checkbox's Checked state. }
+    UpdateTouchEffectEnable;
+    FIdleLifeCheck := AddCheck(tgIdleLife, 'Idle breathing & micro-glances', GChaos.IdleLifeMotion);
+    FNaturalBlinkCheck := AddCheck(tgNaturalBlink, 'Natural random blinking', GChaos.NaturalBlinking);
+
+    {   layout fix - MOUTH FORCEFIELD lives HERE now (moved out of
+      the Mesh tab, which the parts scroll + right rotation column fill
+      completely): under BEHAVIOR is plenty of room. Mouth Y places the
+      lip slit's height per .glb model (head vs. bust, uSpeechYOffset),
+      Mouth force scales the lip impulse (uMouthForce), Mouth width the
+      slit's horizontal extent (uMouthWidth). All three are pure
+      uniforms - drags apply on the very next frame, no rebuild. Test TTS
+      directly below speaks a short line through the same SpeakVoice the
+      AI answers use, so the lip-slit forcefield's Y / force / width
+      effect is visible immediately while tuning - no tab switch.
+      Layout per column (CTRL_W = 560): Mouth Y @ 0, force @ 190, width @
+      380, each ~170 wide. }
+    AddSection('MOUTH FORCEFIELD');
+    FTbSpeechYOffset := AddTrackAt(tgSpeechYOffset, 'Mouth Y', -0.25, 0.35, 0.01, GChaos.SpeechYOffset, CTRL_X, 170);
+    FTbMouthForce := AddTrackAt(tgMouthForce, 'Mouth force', 0.0, 2.0, 0.05, GChaos.MouthForce, CTRL_X + 190, 170);
+    FTbMouthWidth := AddTrackAt(tgMouthWidth, 'Mouth width', 0.08, 0.60, 0.01, GChaos.MouthWidth, CTRL_X + 380, 180);
+    FNextY := FNextY + 44;
+    { Small Test TTS button directly under the row. }
+    FTestTtsMouthBtn := TButton.Create(Self);
+    FTestTtsMouthBtn.Parent := FCurrentTab;
+    FTestTtsMouthBtn.Position.X := CTRL_X;
+    FTestTtsMouthBtn.Position.Y := FNextY;
+    FTestTtsMouthBtn.Width := 130;
+    FTestTtsMouthBtn.Text := 'Test TTS';
+    FTestTtsMouthBtn.OnClick := OnTestTtsMouth;
+    FNextY := FNextY + 36;
+
+    { ---- Tab 6: Desktop Overlay ---- }
+    FCurrentTab := NewTab('Desktop Overlay');
+    AddSection('ALIVE HIGHLIGHTER');
+    { Test turns on mouse-follow mode: the entity chases the live cursor
+      (converted into GChaos' local frame every frame) instead of flying to
+      a one-off rectangle. Dismiss turns the mode off and walks the entity
+      out with its exit animation. }
+    AddButton('Test highlighter (follow mouse)', OnTestHighlighter);
+    AddButton('Dismiss highlighter', OnDismissHighlight);
+    AddLabel('The highlighter entity is drawn by the desktop overlay on Form1, tinted with the accent colour.');
+    AddSection('POSITION & SIZE');
+    { Drag mode hands the avatar mouse input (click-through off) so the
+      left button can carry it around the screen. }
+    FDragCheck := AddCheck(tgDragMode, 'Drag avatar with mouse', GChaos.DragMode);
+    { Auto-dim: eases the avatar alpha toward AUTO_DIM_ALPHA while the
+      cursor hovers its screen rect, back to full when it leaves. }
+    FAutoDimCheck := AddCheck(tgAutoDim, 'Auto-dim on mouseover', GChaos.AutoDimOnHover);
+    FNextY := FNextY + 4;
+    FTbAvatarSize := AddTrack(tgAvatarSize, 'Avatar size (px)', 140, 1200, 4, GChaos.Width);
+    { Send to Screen button REMOVED: redundant next to the monitor dropdown -
+      the monitor selection already moves and exactly fits the overlay
+      window onto the picked display (see the FMonitorMenu pick handler),
+      so a second button only duplicated the entry path. The multi-monitor
+      machinery itself (DisplayCount / DisplayInfo / SendToDisplay /
+      OnPickMonitor) stays fully intact. }
+    AddSection('PRESETS');
+    { The per-head slot saves next to the executable, where the automatic
+      reload finds it; the two dialog buttons cover sharing setups between
+      heads or machines. }
+    AddButton('Save preset for this head', OnSaveHeadPreset);
+    AddButton('Save preset as...', OnSavePresetAs);
+    AddButton('Load preset...', OnLoadPreset);
+
+    { ---- Tab 7: System / Performance ---- }
+    FCurrentTab := NewTab('System / Performance');
+    AddSection('FRAME RATE');
+    AddCheck(tgActive, 'Active', GChaos.Active);
+    FAdaptiveCheck := AddCheck(tgAdaptiveFPS, 'Adaptive FPS', GChaos.AdaptiveFPS);
+    AddSection('WINDOW');
+    AddCheck(tgMouseFollow, 'Mouse follow', GChaos.MouseFollow);
+    AddCheck(tgStayOnTop, 'Stay on top', GChaos.StayOnTop);
+    AddCheck(tgClickThrough, 'Click-through', GChaos.ClickThrough);
+    FTbActiveFPS := AddTrack(tgActiveTargetFPS, 'Active target FPS', 5, 120, 1, GChaos.ActiveTargetFPS);
+    FTbIdleFPS := AddTrack(tgIdleTargetFPS, 'Idle target FPS', 1, 60, 1, GChaos.IdleTargetFPS);
+    FTbIdleTimeout := AddTrack(tgIdleTimeout, 'Idle timeout (s)', 0.5, 30, 0.5, GChaos.IdleTimeoutSec);
+    AddSection('LIVE');
+    FFpsLabel := AddLabel('Real FPS: -');
+    FIdleLabel := AddLabel('Idle: -');
+    {   - Director Sidebar entry: opens / hides the dockable darkmode
+      direction panel. Placed at the System tab's end so the LIVE read-outs
+      stay at their familiar spot. }
+    AddSection('DIRECTOR');
+    AddButton('Director Sidebar', OnToggleSideBar);
+
+    { ---- Tab 8: AI & Voice ---- }
+    FCurrentTab := NewTab('Voice');
+    AddSection('VOICE');
+    { Two INDEPENDENT toggles instead of one coupled master switch:
+      TTS-only starts just ma_engine + TYutaniPiperTTS (no capture device,
+      no libvosk.dll), STT-only starts just ma_device capture + Vosk (AI
+      answers appear as text + head gestures, no audio). Pure text chat
+      (Ask / Send to AI below) works with both off. }
+    FTtsEnableCheck := AddCheck(60, 'Enable TTS (Voice Output)', False);
+    FTtsEnableCheck.OnChange := OnTtsEnableToggle;
+    FSttEnableCheck := AddCheck(61, 'Enable STT (Microphone / Vosk)', False);
+    FSttEnableCheck.OnChange := OnSttEnableToggle;
+    { OBS / creator mode: the microphone only drives the mouth animation;
+      recognized text is never sent to the AI. }
+    FMicLipSyncCheck := AddCheck(62, 'Mic Lip-Sync Only (OBS Mode)', False);
+    FMicLipSyncCheck.OnChange := OnMicLipSyncToggle;
+    {   - configurable wake word (Voice tab), right below Mic Lip-Sync Only:
+      the edit takes the comma-separated list ('chaos' default), the
+      checkbox below it mirrors WakeWordAlways. Both hook the SAME generic
+      handlers the endpoint edits use (OnAiSettingChange / OnTyping /
+      OnExit / OnAiKeyUp), so typing persists per keystroke and pushes
+      live onto GChaos in OnAiSettingChange / OnAiKeyUp. 'Empty = always
+      listen' goes into the label so the '' case is a documented,
+      deliberate choice - not a blank bug. }
+    FWakeWordLbl := AddLabel('Wake Word(s) (comma-separated, empty = always listen):');
+    FWakeWordEdit := TEdit.Create(Self);
+    FWakeWordEdit.Parent := FCurrentTab;
+    FWakeWordEdit.Position.X := CTRL_X;
+    FWakeWordEdit.Position.Y := FNextY;
+    FWakeWordEdit.Width := CTRL_W - 200;
+    FWakeWordEdit.TextPrompt := 'chaos';
+    FWakeWordEdit.Text := 'chaos';
+    FWakeWordEdit.OnChange := OnAiSettingChange;
+    FWakeWordEdit.OnTyping := OnAiSettingChange;
+    FWakeWordEdit.OnExit := OnAiSettingChange;
+    FWakeWordEdit.OnKeyUp := OnAiKeyUp;
+    FWakeWordAlwaysCheck := TCheckBox.Create(Self);
+    FWakeWordAlwaysCheck.Parent := FCurrentTab;
+    FWakeWordAlwaysCheck.Position.X := CTRL_X + CTRL_W - 190;
+    FWakeWordAlwaysCheck.Position.Y := FNextY;
+    FWakeWordAlwaysCheck.Width := 190;
+    FWakeWordAlwaysCheck.Text := 'Require Wake Word while awake';
+    FWakeWordAlwaysCheck.OnChange := OnAiSettingChange;
+    FNextY := FNextY + 34;
+    {   - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
+      (Mouth Y / Mouth force / Mouth width + Test TTS row): this tab stays
+      about the pipeline / models, the mouth geometry tuning lives with
+      the mesh now. }
+    AddSection('STT / TTS MODELS');
+    { Vosk model combo: auto-scan of vosk\* folders + manual Browse. }
+    AddLabel('Vosk STT Model (auto-scan vosk\\*):');
+    FVoskCombo := TComboBox.Create(Self);
+    FVoskCombo.Parent := FCurrentTab;
+    FVoskCombo.Position.X := CTRL_X;
+    FVoskCombo.Position.Y := FNextY;
+    FVoskCombo.Width := CTRL_W - 110;
+    FVoskCombo.Tag := 60;
+    FVoskCombo.OnChange := OnVoskComboChange;
+    FVoskBrowseBtn := TButton.Create(Self);
+    FVoskBrowseBtn.Parent := FCurrentTab;
+    FVoskBrowseBtn.Position.X := CTRL_X + CTRL_W - 100;
+    FVoskBrowseBtn.Position.Y := FNextY;
+    FVoskBrowseBtn.Width := 96;
+    FVoskBrowseBtn.Text := 'Browse...';
+    FVoskBrowseBtn.OnClick := OnBrowseVosk;
+    FNextY := FNextY + 40;
+    { Reload re-scans the model folders (new files / drives). }
+    AddButton('Reload models', OnReloadModels);
+    { Download buttons: open the official model download pages in the
+      browser - compact width, placed right of Reload models so the whole
+      model-acquisition row stays together. }
+    FDownloadVoskBtn := TButton.Create(Self);
+    FDownloadVoskBtn.Parent := FCurrentTab;
+    FDownloadVoskBtn.Position.X := CTRL_X + 270;
+    FDownloadVoskBtn.Position.Y := FNextY - 34;
+    FDownloadVoskBtn.Width := 150;
+    FDownloadVoskBtn.Text := 'Download Vosk Models';
+    FDownloadVoskBtn.OnClick := OnDownloadVoskModels;
+    FDownloadPiperBtn := TButton.Create(Self);
+    FDownloadPiperBtn.Parent := FCurrentTab;
+    FDownloadPiperBtn.Position.X := CTRL_X + 430;
+    FDownloadPiperBtn.Position.Y := FNextY - 34;
+    FDownloadPiperBtn.Width := 150;
+    FDownloadPiperBtn.Text := 'Download Piper Voices';
+    FDownloadPiperBtn.OnClick := OnDownloadPiperVoices;
+    {   layout cleanup: the third download button (Sherpa-ONNX
+      DLLs, release v1.13.8 assets) is removed - the DLLs ship inside
+      the release, so the link had no audience. Download Vosk Models /
+      Download Piper Voices stay. }
+    AddLabel('Piper TTS Voice (auto-scan sherpa\\*):');
+    FPiperCombo := TComboBox.Create(Self);
+    FPiperCombo.Parent := FCurrentTab;
+    FPiperCombo.Position.X := CTRL_X;
+    FPiperCombo.Position.Y := FNextY;
+    FPiperCombo.Width := CTRL_W - 110;
+    FPiperCombo.Tag := 61;
+    FPiperCombo.OnChange := OnPiperComboChange;
+    FPiperBrowseBtn := TButton.Create(Self);
+    FPiperBrowseBtn.Parent := FCurrentTab;
+    FPiperBrowseBtn.Position.X := CTRL_X + CTRL_W - 100;
+    FPiperBrowseBtn.Position.Y := FNextY;
+    FPiperBrowseBtn.Width := 96;
+    FPiperBrowseBtn.Text := 'Browse...';
+    FPiperBrowseBtn.OnClick := OnBrowsePiper;
+    FNextY := FNextY + 44;
+    {   - Paket B - Piper speaker ID: multi-speaker voices (num_speakers >
+      1 in the .onnx.json) switch their persona through this id. The spin
+      row sits right under the voice combo; Max starts wide (99) and is
+      clamped to the loaded voice's real range by SyncSpeakerRange on
+      every panel show / after a voice (re)load - single-speaker voices
+      pin 0. The live avatar's VoiceSpeakerCount drives the clamp, so the
+      .onnx.json sidecar is the single source of truth. }
+    AddLabel('Speaker ID (multi-voice .onnx):');
+    FSpeakerSpin := TSpinBox.Create(Self);
+    FSpeakerSpin.Parent := FCurrentTab;
+    FSpeakerSpin.Position.X := CTRL_X;
+    FSpeakerSpin.Position.Y := FNextY;
+    FSpeakerSpin.Width := 120;
+    FSpeakerSpin.Min := 0;
+    FSpeakerSpin.Max := 99;
+    FSpeakerSpin.Value := 0;
+    FSpeakerSpin.CanFocus := True;
+    FSpeakerSpin.OnChange := OnSpeakerSpinChange;
+    FNextY := FNextY + 44;
+    {   - Fix 4: the Voice tab's OWN status label - pipeline states
+      (Listening / Speaking / Fallback) belong to the voice stack, not to
+      the AI endpoint config. Same multi-line treatment as the old
+      combined label: WordWrap + ~52 px so long fallback reasons wrap
+      instead of being cut off. }
+    FVoiceOnlyStatusLbl := AddLabel('Status: Idle');
+    FVoiceOnlyStatusLbl.WordWrap := True;
+    FVoiceOnlyStatusLbl.Height := 52;
+    FNextY := FNextY + 40;
+
+    { ---- Tab: AI (endpoint / presets / live test) ----------------------
+      Fix 4: the former 'AI ENDPOINT' + 'LIVE TEST' sections moved off the
+      crowded combined tab into their OWN 'AI' tab - preset ring, endpoint
+      edits, system prompt and the live test all get full-width room, and
+      the voice stack (toggles / models / speaker spin) stays on 'Voice'
+      where it belongs. }
+    FCurrentTab := NewTab('AI');
+    AddSection('AI ENDPOINT');
+    {   - LLM master switch: False drops chat requests before the
+      HTTP client fires (offline demos never surface HTTP-429 quota
+      errors); voice / direct speak stay fully functional. Persisted in
+      ai.ini [AI] Enabled; applied to the avatar in ApplyAiSettingsToChaos
+      and on every toggle here. Default ON. }
+    FAiEnableCheck := AddCheck(63, 'Enable AI (LLM Chat)', True);
+    FAiEnableCheck.OnChange := OnAiEnableToggle;
+    {   - provider preset ring (ai.ini [Preset_x]): the combo lists
+      every stored preset ('Name - Model' for readability), Save Preset
+      overwrites the selected entry with the endpoint edits below, New
+      clones the edits into a fresh entry, Delete removes the selected
+      one. Selecting an entry loads its BaseURL / API key / model into the
+      edits AND pushes them live - the endpoint fields below become a
+      view of the active preset. }
+    AddLabel('AI Preset:');
+    FAiPresetCombo := TComboBox.Create(Self);
+    FAiPresetCombo.Parent := FCurrentTab;
+    FAiPresetCombo.Position.X := CTRL_X;
+    FAiPresetCombo.Position.Y := FNextY;
+    FAiPresetCombo.Width := CTRL_W - 330;
+    FAiPresetCombo.Tag := 64;
+    FAiPresetCombo.OnChange := OnAiPresetComboChange;
+    FSavePresetBtn := TButton.Create(Self);
+    FSavePresetBtn.Parent := FCurrentTab;
+    FSavePresetBtn.Position.X := CTRL_X + CTRL_W - 320;
+    FSavePresetBtn.Position.Y := FNextY;
+    FSavePresetBtn.Width := 100;
+    FSavePresetBtn.Text := 'Save Preset';
+    FSavePresetBtn.OnClick := OnSavePresetClick;
+    FNewPresetBtn := TButton.Create(Self);
+    FNewPresetBtn.Parent := FCurrentTab;
+    FNewPresetBtn.Position.X := CTRL_X + CTRL_W - 214;
+    FNewPresetBtn.Position.Y := FNextY;
+    FNewPresetBtn.Width := 100;
+    FNewPresetBtn.Text := 'New';
+    FNewPresetBtn.OnClick := OnNewPresetClick;
+    FDeletePresetBtn := TButton.Create(Self);
+    FDeletePresetBtn.Parent := FCurrentTab;
+    FDeletePresetBtn.Position.X := CTRL_X + CTRL_W - 108;
+    FDeletePresetBtn.Position.Y := FNextY;
+    FDeletePresetBtn.Width := 100;
+    FDeletePresetBtn.Text := 'Delete';
+    FDeletePresetBtn.OnClick := OnDeletePresetClick;
+    FNextY := FNextY + 34;
+    { Auto failover: on HTTP 429 / quota exhaustion the client parks the
+      active preset for 5 minutes, switches to the next enabled preset
+      with a valid key (or a local Ollama endpoint) and retries the SAME
+      request once - the combo follows through OnPresetChanged. }
+    FAutoFailoverCheck := AddCheck(65, 'Auto-Switch Preset on Quota Limit (429)', True);
+    FAutoFailoverCheck.OnChange := OnAutoFailoverToggle;
+    { Any OpenAI-compatible chat/completions endpoint. Defaults match an
+      Ollama server on this machine. }
+    AddLabel('AI Base URL:');
+    FBaseUrlEdit := TEdit.Create(Self);
+    FBaseUrlEdit.Parent := FCurrentTab;
+    FBaseUrlEdit.Position.X := CTRL_X;
+    FBaseUrlEdit.Position.Y := FNextY;
+    FBaseUrlEdit.Width := CTRL_W;
+    FBaseUrlEdit.OnChange := OnAiSettingChange;
+    { OnTyping fires per keystroke (FMX OnChange waits for focus loss on
+      some platforms) - the endpoint config must land in ai.ini at EVERY
+      intermediate state so a tray quit mid-typing cannot lose it. OnExit +
+      OnKeyUp catch what OnTyping misses: clipboard pastes (Ctrl+V / right
+      click insert) fire NEITHER OnTyping nor OnChange until focus leaves. }
+    FBaseUrlEdit.OnTyping := OnAiSettingChange;
+    FBaseUrlEdit.OnExit := OnAiSettingChange;
+    FBaseUrlEdit.OnKeyUp := OnAiKeyUp;
+    FNextY := FNextY + 34;
+    AddLabel('AI Model:');
+    FModelEdit := TEdit.Create(Self);
+    FModelEdit.Parent := FCurrentTab;
+    FModelEdit.Position.X := CTRL_X;
+    FModelEdit.Position.Y := FNextY;
+    FModelEdit.Width := CTRL_W;
+    FModelEdit.OnChange := OnAiSettingChange;
+    FModelEdit.OnTyping := OnAiSettingChange;
+    FModelEdit.OnExit := OnAiSettingChange;
+    FModelEdit.OnKeyUp := OnAiKeyUp;
+    FNextY := FNextY + 34;
+    AddLabel('API Key (optional):');
+    FApiKeyEdit := TEdit.Create(Self);
+    FApiKeyEdit.Parent := FCurrentTab;
+    FApiKeyEdit.Position.X := CTRL_X;
+    FApiKeyEdit.Position.Y := FNextY;
+    FApiKeyEdit.Width := CTRL_W;
+    FApiKeyEdit.Password := True;
+    FApiKeyEdit.OnChange := OnAiSettingChange;
+    FApiKeyEdit.OnTyping := OnAiSettingChange;
+    FApiKeyEdit.OnExit := OnAiSettingChange;
+    FApiKeyEdit.OnKeyUp := OnAiKeyUp;
+    FNextY := FNextY + 34;
+    AddLabel('System Prompt:');
+    { Multi-line TMemo (not a single-line TEdit): the system prompt is a
+      whole paragraph, and TMemo.Text works the same as TEdit.Text for the
+      INI (Save/Load) - no OnTyping needed, TMemo fires OnChange per line. }
+    FSystemPromptEdit := TMemo.Create(Self);
+    FSystemPromptEdit.Parent := FCurrentTab;
+    FSystemPromptEdit.Position.X := CTRL_X;
+    FSystemPromptEdit.Position.Y := FNextY;
+    FSystemPromptEdit.Width := CTRL_W;
+    FSystemPromptEdit.Height := 60;
+    FSystemPromptEdit.OnChange := OnAiSettingChange;
+    FNextY := FNextY + 64;
+    AddSection('LIVE TEST');
+    { Ask / Say something... + Send to AI + Test TTS + status label. }
+    AddLabel('Ask / Say something...');
+    FAskEdit := TEdit.Create(Self);
+    FAskEdit.Parent := FCurrentTab;
+    FAskEdit.Position.X := CTRL_X;
+    FAskEdit.Position.Y := FNextY;
+    FAskEdit.Width := CTRL_W - 200;
+    FNextY := FNextY + 36;
+    FSendBtn := TButton.Create(Self);
+    FSendBtn.Parent := FCurrentTab;
+    FSendBtn.Position.X := CTRL_X;
+    FSendBtn.Position.Y := FNextY;
+    FSendBtn.Width := 130;
+    FSendBtn.Text := 'Send to AI';
+    FSendBtn.OnClick := OnAskSend;
+    FTestTtsBtn := TButton.Create(Self);
+    FTestTtsBtn.Parent := FCurrentTab;
+    FTestTtsBtn.Position.X := CTRL_X + 140;
+    FTestTtsBtn.Position.Y := FNextY;
+    FTestTtsBtn.Width := 130;
+    FTestTtsBtn.Text := 'Test TTS';
+    FTestTtsBtn.OnClick := OnTestTts;
+    FNextY := FNextY + 44;
+    { Status label: multi-line capable - word wrap on and ~52 px height so
+      AI answers in text-only mode ('AI: ...') and long fallback reasons
+      wrap instead of being cut off after the first line. This is the AI
+      tab's status label (the Voice tab got its own FVoiceOnlyStatusLbl
+      when the combined tab was split). }
+    FStatusLabel := AddLabel('Status: Idle');
+    FStatusLabel.WordWrap := True;
+    FStatusLabel.Height := 52;
+    FNextY := FNextY + 40;
+
+    { ---- Webcam section -----------------------------------------------------
+      Local face tracking + auto glance, all on the avatar's zero-dependency
+      webcam module: Face Follow runs the pure-Delphi YCbCr skin tracker at
+      160x120 and steers the avatar's gaze (mouse has priority while it
+      moves); Auto AI Cam Glance sends a periodic webcam snapshot to the AI
+      ONLY on detected room motion (quota saver); Test Cam Snap proves the
+      camera works with one on-demand snapshot (LED blinks for the picture
+      only). Persistence: ai.ini [Webcam] below in Load/SaveAiSettings. }
+    AddSection('WEBCAM');
+    FCamFaceFollowCheck := AddCheck(66, 'Webcam Face Follow (Local)', False);
+    FCamFaceFollowCheck.OnChange := OnCamFaceFollowToggle;
+    FCamAutoWatchCheck := AddCheck(67, 'Auto AI Cam Glance', False);
+    FCamAutoWatchCheck.OnChange := OnCamAutoWatchToggle;
+    AddLabel('Auto Glance Interval (15..300 s):');
+    FCamIntervalSpin := TSpinBox.Create(Self);
+    FCamIntervalSpin.Parent := FCurrentTab;
+    FCamIntervalSpin.Position.X := CTRL_X;
+    FCamIntervalSpin.Position.Y := FNextY;
+    FCamIntervalSpin.Width := 140;
+    FCamIntervalSpin.Min := 15;
+    FCamIntervalSpin.Max := 300;
+    FCamIntervalSpin.Value := 60;
+    FCamIntervalSpin.CanFocus := True;
+    FCamIntervalSpin.OnChange := OnCamIntervalSpinChange;
+    FTestCamBtn := TButton.Create(Self);
+    FTestCamBtn.Parent := FCurrentTab;
+    FTestCamBtn.Position.X := CTRL_X + 160;
+    FTestCamBtn.Position.Y := FNextY;
+    FTestCamBtn.Width := 130;
+    FTestCamBtn.Text := 'Test Cam Snap';
+    FTestCamBtn.OnClick := OnTestCamSnap;
+    FNextY := FNextY + 34;
+    { Live camera state (off / streaming / face + motion), refreshed from
+      OnFpsTimer like the status labels above. }
+    FCamStatusLbl := AddLabel('Webcam: off');
+    FCamStatusLbl.WordWrap := True;
+    FCamStatusLbl.Height := 34;
+    FNextY := FNextY + 26;
+
+    { ---- Direct Speak (Bypass LLM) --------------------------------------
+      Package D moved this into its OWN tab (built further below, after
+      the AI & Voice tab finishes): the cramped inline group here cut
+      off its preset buttons at the tab's lower edge. }
+    { Enter in the ask edit sends the question right away - no mouse detour
+      to the Send button needed. }
+    FAskEdit.OnKeyDown := OnAskKeyDown;
+    { Parallel path arrays behind the model combos BEFORE the first fill -
+      FillModelCombos / SelectModelEntry write full paths into them while the
+      combos show short names only. }
+    FVoskPaths := TStringList.Create;
+    FPiperPaths := TStringList.Create;
+    { Model combos filled BEFORE the INI load so the saved picks appear in
+      them (SelectModelEntry inserts unknown-but-existing paths). The
+      load+apply here is the startup pass; OnFormShow repeats the load on
+      EVERY panel open so the edits always show the persisted values. }
+    FLoadingAiSettings := True;
+    try
+      FillModelCombos;
+      {   - presets BEFORE LoadAiSettings: the avatar's AI client is
+        created on demand (empty endpoint first, LoadPresets fills the
+        ring AND activates the stored preset right away), so LoadAiSettings
+        and its EnsureAIClient below already see the active endpoint. }
+      if Assigned(GChaos) then
+        GChaos.EnsureAIClient('', '', '', '');
+      LoadAiPresets;
+      LoadAiSettings;
+      { NON-BLOCKING startup activation: the old TThread.Synchronize wrapper
+        froze the MAIN thread while SetupPiperVoice loaded the ONNX model
+        (multi-second on big voices), stalling the hologram's spawn / idle
+        render exactly when the user was watching it. The anonymous thread
+        now only waits out the mesh-restore race (2.6 s, no UI work) and
+        queues the apply through TThread.Queue - the main thread stays free
+        and the avatar keeps rendering while ActivatePendingVoiceAsync runs
+        the model load on its own background task (its own completion
+        notice "Piper TTS ready" is queued from there). }
+      TThread.CreateAnonymousThread(
+        procedure
+        begin
+          Sleep(2600);
+          TThread.Queue(nil,
+            procedure
+            begin
+              if (not Application.Terminated) and (Form2 <> nil) then
+                Form2.ApplyAiSettingsToChaos;
+            end);
+        end).Start;
+    finally
+      FLoadingAiSettings := False;
+    end;
+
+
+    { ---- Tab 9: Info / Debug ---- }
+    FCurrentTab := NewTab('Info / Debug');
+    AddSection('GPU & SYSTEM INFO');
+    { GPU info block: detection runs lazily at the avatar's first GL frame,
+      so the label starts pending and RefreshGpuInfo fills it from
+      GChaos.GpuInfoText as soon as the snapshot exists (checked again in
+      OnFpsTimer). WordWrap + 6 lines of height give the multi-line block
+      room. }
+    FGpuInfoLbl := AddLabel('GPU detection pending (runs at first frame)...');
+    FGpuInfoLbl.WordWrap := True;
+    FGpuInfoLbl.Height := 110;
+    FNextY := FNextY + 98;
+    { Apply Recommended Particle Budget: pushes GpuRecommendedParticles into
+      GChaos.ParticleBudget and mirrors the System tab slider, so the
+      recommendation is one click instead of a manual slider hunt. }
+    FApplyGpuBudgetBtn := TButton.Create(Self);
+    FApplyGpuBudgetBtn.Parent := FCurrentTab;
+    FApplyGpuBudgetBtn.Position.X := CTRL_X;
+    FApplyGpuBudgetBtn.Position.Y := FNextY;
+    FApplyGpuBudgetBtn.Width := BTN_W;
+    FApplyGpuBudgetBtn.Text := 'Apply Recommended Particle Budget';
+    FApplyGpuBudgetBtn.OnClick := OnApplyGpuBudget;
+    FNextY := FNextY + 40;
+    AddSection('DEBUG LOG');
+    { Big read-only multi-line mirror of the avatar's thread-safe debug ring
+      buffer (GPU init, Vosk / piper status, AI requests / responses /
+      errors). ReadOnly so the user can scroll and MARK text without
+      accidentally editing; WordWrap keeps long lines visible. Updated from
+      OnFpsTimer ONLY when new lines arrived (serial changed). }
+    FDebugMemo := TMemo.Create(Self);
+    FDebugMemo.Parent := FCurrentTab;
+    FDebugMemo.Position.X := CTRL_X;
+    FDebugMemo.Position.Y := FNextY;
+    FDebugMemo.Width := CTRL_W;
+    FDebugMemo.Height := 300;
+    FDebugMemo.ReadOnly := True;
+    FDebugMemo.WordWrap := True;
+    FDebugMemo.Text := '';
+    FLastLogSerial := -1;
+    FNextY := FNextY + 310;
+    { Copy / Clear buttons in one row: Copy writes the memo text to the
+      clipboard (bug reports), Clear empties the mirror AND the avatar's
+      ring buffer. }
+    FCopyLogBtn := TButton.Create(Self);
+    FCopyLogBtn.Parent := FCurrentTab;
+    FCopyLogBtn.Position.X := CTRL_X;
+    FCopyLogBtn.Position.Y := FNextY;
+    FCopyLogBtn.Width := 130;
+    FCopyLogBtn.Text := 'Copy Log';
+    FCopyLogBtn.OnClick := OnCopyDebugLog;
+    FClearLogBtn := TButton.Create(Self);
+    FClearLogBtn.Parent := FCurrentTab;
+    FClearLogBtn.Position.X := CTRL_X + 140;
+    FClearLogBtn.Position.Y := FNextY;
+    FClearLogBtn.Width := 130;
+    FClearLogBtn.Text := 'Clear Log';
+    FClearLogBtn.OnClick := OnClearDebugLog;
+    FNextY := FNextY + 34;
+    { Package D - "Prims Used" line right under the GPU info block, in the
+      Second-Life viewer's spirit: Objects | Verts | Tris | Particles.
+      One row only; RefreshGpuInfo keeps it live from GChaos.
+      PrimsUsedText. }
+    AddSection('PRIMS USED');
+    FPrimsLbl := AddLabel('Objects: 0 | Verts: 0 | Tris: 0 | Particles: 0 / 0');
+    FPrimsLbl.WordWrap := True;
+    FPrimsLbl.Height := 22;
+    FNextY := FNextY + 30;
+    RefreshGpuInfo;
+
+    { ---- Package D: own Direct Speak tab ----------------------------------
+      Moved out of the cramped inline group at the AI & Voice tab's
+      lower edge (its preset buttons were cut off) into a full tab so
+      every control is completely visible without scrolling. }
+    FCurrentTab := NewTab('Direct Speak');
+    AddSection('SAY / DIRECT TTS (NO LLM)');
+    { Big multi-line memo: type (or paste) anything, press Enter or the
+      Speak button, and the text goes STRAIGHT to the avatar's voice
+      (piper / GLaDOS or SAPI) - no LLM, no API key, no internet. The
+      speech forcefield / lip-sync follow automatically because
+      SpeakVoice feeds the same pipeline events the AI answers use.
+      Hint (not TextHint - the FMX memo has none): shows through the
+      control's hint system while empty. }
+    FDirectSpeakEdit := TMemo.Create(Self);
+    FDirectSpeakEdit.Parent := FCurrentTab;
+    FDirectSpeakEdit.Position.X := CTRL_X;
+    FDirectSpeakEdit.Position.Y := FNextY;
+    FDirectSpeakEdit.Width := CTRL_W;
+    FDirectSpeakEdit.Height := 110;
+    FDirectSpeakEdit.Hint := 'Say / Direct TTS';
+    { Enter speaks right away (VK_RETURN only - vkEnter is not defined on
+      every FMX platform version, see OnAskKeyDown). Key := 0 consumes
+      the key so no stray newline lands in the memo. Ctrl+Enter keeps a
+      real line break for multi-sentence drafts. }
+    FDirectSpeakEdit.OnKeyDown := OnDirectSpeakKeyDown;
+    FDirectSpeakBtn := TButton.Create(Self);
+    FDirectSpeakBtn.Parent := FCurrentTab;
+    FDirectSpeakBtn.Position.X := CTRL_X;
+    FDirectSpeakBtn.Position.Y := FNextY + 118;
+    FDirectSpeakBtn.Width := 130;
+    FDirectSpeakBtn.Text := 'Speak';
+    FDirectSpeakBtn.OnClick := OnDirectSpeak;
+    FDirectStopBtn := TButton.Create(Self);
+    FDirectStopBtn.Parent := FCurrentTab;
+    FDirectStopBtn.Position.X := CTRL_X + 140;
+    FDirectStopBtn.Position.Y := FNextY + 118;
+    FDirectStopBtn.Width := 130;
+    FDirectStopBtn.Text := 'Stop';
+    FDirectStopBtn.OnClick := OnDirectStop;
+    FNextY := FNextY + 162;
+    {   cleanup: the six one-click preset buttons (Intro / GLaDOS
+      Roast / Aperture Lab / GPU Flex / System Status / CodeRage) are
+      REMOVED - the Auto Demo Loop below already serves the same "instant
+      voice demo without typing" need from a much richer line pool, and
+      the tab now stays a clean editor: text field, Speak / Stop, loop.
+      The tab's height budget shrinks accordingly. }
+    { Auto Demo Loop: the checkbox owns the timer; every 8 seconds a
+      RANDOM line from the internal GLaDOS / sci-fi pool is spoken -
+      ideal for video recordings without any cloud LLM. The timer is
+      created with the panel and disabled until the box is ticked. }
+    FDemoLoopCheck := TCheckBox.Create(Self);
+    FDemoLoopCheck.Parent := FCurrentTab;
+    FDemoLoopCheck.Position.X := CTRL_X;
+    FDemoLoopCheck.Position.Y := FNextY;
+    FDemoLoopCheck.Width := CTRL_W;
+    FDemoLoopCheck.Text := 'Auto Demo Loop (every 8s)';
+    FDemoLoopCheck.OnChange := OnDemoLoopToggle;
+    FDemoLoopTimer := TTimer.Create(Self);
+    FDemoLoopTimer.Interval := 8000;
+    FDemoLoopTimer.OnTimer := OnDemoLoopTick;
+    FDemoLoopTimer.Enabled := False;
+    FNextY := FNextY + 30;
+
+    { The avatar may already run a restored startup preset (last.ini or the
+      per-mesh automatic slot): sync every tab to that state now, so the
+      panel opens showing the live style, part tints, inner parts and
+      sizes instead of constructor defaults. }
+    SyncControlsFromChaos;
+    RebuildPartsList;
+    RebuildInnerPartsList;
+  end
+  else
+  begin
+    FCurrentTab := NewTab('Status');
+    AddSection('NO GCHAOS ASSIGNED');
+    AddLabel('Set GChaos in Unit1 before opening this form.');
+  end;
+
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := 400;
+  FTimer.OnTimer := OnFpsTimer;
+  FTimer.Enabled := True;
+
+  FTabs.TabIndex := 0;
+end;
+
+procedure TForm2.FormDestroy(Sender: TObject);
+begin
+  if Assigned(FTimer) then
+    FTimer.Enabled := False;
+  { AI & voice settings persist across sessions; writes only when the AI tab
+    was actually built (combo assigned), so a nil-field guard is included. }
+  if FVoskCombo <> nil then
+    SaveAiSettings;
+  FLoadingAiSettings := True; //let it here, trust me :D
+  FreeAndNil(FVoskPaths);
+  FreeAndNil(FPiperPaths);
+  FreeAndNil(FPartChecks);
+  FreeAndNil(FPartCaptions);
+  FreeAndNil(FPartColorBoxes);
+  FreeAndNil(FInnerPartLabels);
+  FreeAndNil(FInnerPartColorBoxes);
+end;
+
+procedure TForm2.SaveSettingsIfBuilt;
+begin
+  { Public wrapper so Unit1.FormDestroy can flush ai.ini on the way down
+    without reaching into the private fields. }
+  if FVoskCombo <> nil then
+    SaveAiSettings;
+end;
+
+procedure TForm2.FormClose(Sender: TObject; var Action: TCloseAction);
+begin
+  { Hide instead of free so the tray can re-show us. Drag mode survives
+    the hide: presets round-trip it, and the tray menu can restore
+    click-through while the panel is closed. }
+  { AI settings persist on every close (X button, Esc, tray 'close
+    panel'): endpoint, model, API key and system prompt land in ai.ini
+    even when no single control fired a change event before closing. }
+  if FVoskCombo <> nil then
+    SaveAiSettings;
+  Action := TCloseAction.caHide;
+end;
+
+function TForm2.NewTab(const ACaption: string): TTabItem;
+begin
+  Result := TTabItem.Create(FTabs);
+  Result.Parent := FTabs;
+  Result.Text := ACaption;
+  FNextY := 12;
+end;
+
+function TForm2.AddSection(const ACaption: string): TLabel;
+begin
+  Result := TLabel.Create(Self);
+  Result.Parent := FCurrentTab;
+  Result.Position.X := CTRL_X;
+  Result.Position.Y := FNextY + 4;
+  Result.Text := '-- ' + ACaption + ' --';
+  Result.Width := CTRL_W;
+  Result.Height := 20;
+  FNextY := FNextY + 30;
+end;
+
+function TForm2.AddLabel(const ACaption: string): TLabel;
+begin
+  Result := TLabel.Create(Self);
+  Result.Parent := FCurrentTab;
+  Result.Position.X := CTRL_X + 4;
+  Result.Position.Y := FNextY;
+  Result.Text := ACaption;
+  Result.Width := CTRL_W;
+  Result.Height := 18;
+  FNextY := FNextY + 20;
+end;
+
+function TForm2.AddLabelAt(const ACaption: string; AX: Single; AWidth: Single): TLabel;
+begin
+  { Same look as AddLabel but at an explicit X and without consuming a
+    row: used by AddTrackAt and any control that shares another control's
+    row (e.g. the eye-brightness track beside the eye-part combo). The
+    label rides at the row's own top (FNextY was NOT advanced by the
+    AddLabel of the row's first control, so its caption sits here too). }
+  Result := TLabel.Create(Self);
+  Result.Parent := FCurrentTab;
+  Result.Position.X := AX + 4;
+  Result.Position.Y := FNextY + 2;
+  Result.Text := ACaption;
+  Result.Width := AWidth;
+  Result.Height := 18;
+end;
+
+function TForm2.AddTrack(ATag: Integer; const ACaption: string; AMin, AMax, AStep, AValue: Single; AEnabled: Boolean): TTrackBar;
+var
+  L: TLabel;
+  tb: TTrackBar;
+  InitialText: string;
+const
+  { Integer-valued trackbars get a plain integer label (no decimal comma) -
+    StepFilter / ParticleBudget / the FPS tiers are whole numbers, so
+    "Particle budget: 250000.00" reads wrong. }
+  INT_TAGS: set of Byte = [tgStepFilter, tgParticleBudget, tgActiveTargetFPS, tgIdleTargetFPS, tgAvatarSize];
+begin
+  if ATag in INT_TAGS then
+    InitialText := ACaption + ': ' + IntToStr(Round(AValue))
+  else
+    InitialText := ACaption + ': ' + FormatFloat('0.00', AValue);
+  L := AddLabel(InitialText);
+  if (ATag >= Low(FValLabels)) and (ATag <= High(FValLabels)) then
+    FValLabels[ATag] := L;
+  tb := TTrackBar.Create(Self);
+  tb.Parent := FCurrentTab;
+  tb.Position.X := CTRL_X;
+  tb.Position.Y := FNextY;
+  tb.Width := CTRL_W;
+  tb.Min := AMin;
+  tb.Max := AMax;
+  tb.Frequency := AStep;
+  tb.Value := AValue;
+  tb.Tag := ATag;
+  tb.Enabled := AEnabled;
+  tb.OnChange := OnTrackChange;
+  FNextY := FNextY + 46;
+  Result := tb;
+end;
+
+function TForm2.AddTrackAt(ATag: Integer; const ACaption: string; AMin, AMax, AStep, AValue, AX: Single; AWidth: Single): TTrackBar;
+var
+  L: TLabel;
+  tb: TTrackBar;
+begin
+  { Compact in-row variant of AddTrack for controls that share their row
+    with another control (combo / edit): fixed X, compact width, and NO
+    FNextY advance - the caller owns the row's vertical step. The value
+    label sits at the row's top (next to the row's own caption label) and
+    the track below it, so the row still reads like the full-width
+    tracks, just horizontally compressed. }
+  L := AddLabelAt(ACaption + ': ' + FormatFloat('0.00', AValue), AX);
+  if (ATag >= Low(FValLabels)) and (ATag <= High(FValLabels)) then
+    FValLabels[ATag] := L;
+  tb := TTrackBar.Create(Self);
+  tb.Parent := FCurrentTab;
+  tb.Position.X := AX;
+  tb.Position.Y := FNextY + 20;
+  tb.Width := AWidth;
+  tb.Min := AMin;
+  tb.Max := AMax;
+  tb.Frequency := AStep;
+  tb.Value := AValue;
+  tb.Tag := ATag;
+  tb.OnChange := OnTrackChange;
+  Result := tb;
+end;
+
+function TForm2.AddCombo(ATag: Integer; const ACaption: string; const AItems: array of string; AIndex: Integer): TComboBox;
+var
+  I: Integer;
+  cb: TComboBox;
+begin
+  AddLabel(ACaption);
+  cb := TComboBox.Create(Self);
+  cb.Parent := FCurrentTab;
+  cb.Position.X := CTRL_X;
+  cb.Position.Y := FNextY;
+  cb.Width := CTRL_W;
+  for I := 0 to High(AItems) do
+    cb.Items.Add(AItems[I]);
+  cb.ItemIndex := AIndex;
+  cb.Tag := ATag;
+  cb.OnChange := OnComboChange;
+  FNextY := FNextY + 44;
+  Result := cb;
+end;
+
+function TForm2.AddCheck(ATag: Integer; const ACaption: string; AChecked: Boolean): TCheckBox;
+var
+  cb: TCheckBox;
+begin
+  cb := TCheckBox.Create(Self);
+  cb.Parent := FCurrentTab;
+  cb.Position.X := CTRL_X;
+  cb.Position.Y := FNextY;
+  cb.Width := CTRL_W;
+  cb.Text := ACaption;
+  cb.IsChecked := AChecked;
+  cb.Tag := ATag;
+  cb.OnChange := OnCheckChange;
+  FNextY := FNextY + 30;
+  Result := cb;
+end;
+
+procedure TForm2.AddButton(const ACaption: string; AOnClick: TNotifyEvent);
+var
+  btn: TButton;
+begin
+  btn := TButton.Create(Self);
+  btn.Parent := FCurrentTab;
+  btn.Position.X := CTRL_X;
+  btn.Position.Y := FNextY;
+  btn.Width := BTN_W;
+  btn.Text := ACaption;
+  btn.OnClick := AOnClick;
+  FNextY := FNextY + 34;
+end;
+
+{==============================================================================
+  Per-part checkbox list (live preview)
+==============================================================================}
+function IsExcludedName(const AName: string): Boolean;
+var
+  KW, LowName: string;
+begin
+  LowName := AName.ToLower;
+  for KW in TMeshLoadOptions.Default.ExcludeKeywords do
+    if (KW <> '') and LowName.Contains(KW.ToLower) then
+      Exit(True);
+  Result := False;
+end;
+
+function IsIncludedPartName(const AName: string): Boolean;
+var
+  N: string;
+begin
+  { Manual include mode: a part is visible iff its name is in the live
+    filter, matching what the loader emits for a non-empty IncludeNames. }
+  for N in GChaos.MeshIncludeNames do
+    if SameText(N, AName) then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TForm2.RebuildPartsList;
+var
+  Names: TArray<string>;
+  I: Integer;
+  cb: TCheckBox;
+  ccb: TColorComboBox;
+  OldY: Single;
+begin
+  { Tear down the previous checkbox grid and its colour pickers. The list is
+    rebuilt after every LoadMeshFile/LoadPhotoFile/LoadDepthMap so the
+    checkbox set always mirrors the currently loaded mesh's actual mesh-name
+    list. }
+  while FPartChecks.Count > 0 do
+  begin
+    cb := FPartChecks.Last;
+    cb.Parent := nil;
+    cb.Free;
+    FPartChecks.Delete(FPartChecks.Count - 1);
+  end;
+  FPartCaptions.Clear;
+  while FPartColorBoxes.Count > 0 do
+  begin
+    ccb := FPartColorBoxes.Last;
+    ccb.Parent := nil;
+    ccb.Free;
+    FPartColorBoxes.Delete(FPartColorBoxes.Count - 1);
+  end;
+
+  if not Assigned(GChaos) then
+  begin
+    if Assigned(FNoPartsLabel) then
+      FNoPartsLabel.Visible := True;
+    Exit;
+
+  end;
+
+  Names := GChaos.MeshNames;
+  if Length(Names) = 0 then
+  begin
+    { Photo / depth sources have no named parts to toggle. }
+    if Assigned(FNoPartsLabel) then
+    begin
+      FNoPartsLabel.Visible := True;
+      if GChaos.SourceType = srcPhoto then
+        FNoPartsLabel.Text := 'Photo source - no named parts.'
+      else
+        FNoPartsLabel.Text := 'Load a .glb/.obj mesh to see its parts here.';
+    end;
+    Exit;
+  end;
+
+  if Assigned(FNoPartsLabel) then
+    FNoPartsLabel.Visible := False;
+
+  { Save/restore the next-row cursor because the parts list is laid out inside
+    the scroll box, not on the tab page's main flow. }
+  OldY := FNextY;
+  FNextY := 6;
+  for I := 0 to High(Names) do
+  begin
+    cb := TCheckBox.Create(Self);
+    cb.Parent := FMeshPartsHost;
+    cb.Position.X := 8;
+    cb.Position.Y := FNextY;
+    { Narrower than the host so the per-row colour picker fits on the
+      right without the caption running underneath it. }
+    cb.Width := CTRL_W - 126;
+    cb.Text := Names[I];
+    { Default: every part is included. Toggling off removes the part from the
+      IncludeNames filter and triggers an immediate reload for live preview.
+      A live manual include list wins over the auto-exclude guess, so a
+      rebuilt grid reflects an applied preset's per-part visibility. }
+    if Length(GChaos.MeshIncludeNames) > 0 then
+      cb.IsChecked := IsIncludedPartName(Names[I])
+    else
+      cb.IsChecked := not IsExcludedName(Names[I]);
+    cb.Tag := I;
+    cb.OnChange := OnPartToggle;
+    FPartChecks.Add(cb);
+    FPartCaptions.Add(Names[I]);
+    { Compact colour picker on the right of the row: picking a colour tints
+      that part live via SetPartColor. The initial value is assigned before
+      OnChange is wired so programmatic setup cannot fire the handler; parts
+      without an override keep the picker's own default selection. }
+    ccb := TColorComboBox.Create(Self);
+    ccb.Parent := FMeshPartsHost;
+    ccb.Position.X := CTRL_W - 114;
+    ccb.Position.Y := FNextY;
+    ccb.Width := 90;
+    if Cardinal(GChaos.GetPartColor(I)) <> $00000000 then
+      ccb.Color := GChaos.GetPartColor(I);
+    ccb.Tag := I;
+    ccb.OnChange := OnPartColorChange;
+    FPartColorBoxes.Add(ccb);
+    FNextY := FNextY + 26;
+  end;
+  FNextY := OldY;
+  { The eye-part combo mirrors the same mesh-name list. }
+  SyncEyeCombo;
+end;
+
+procedure TForm2.RebuildInnerPartsList;
+var
+  Names: TArray<string>;
+  I: Integer;
+  lbl: TLabel;
+  ccb: TColorComboBox;
+  OldY: Single;
+begin
+  { Tear down the previous core-part rows (name label + colour picker);
+    the grid is rebuilt after every LoadInnerMeshFile / ClearInnerMesh so
+    it always mirrors the currently loaded core mesh. }
+  while FInnerPartColorBoxes.Count > 0 do
+  begin
+    ccb := FInnerPartColorBoxes.Last;
+    ccb.Parent := nil;
+    ccb.Free;
+    FInnerPartColorBoxes.Delete(FInnerPartColorBoxes.Count - 1);
+  end;
+  while FInnerPartLabels.Count > 0 do
+  begin
+    lbl := FInnerPartLabels.Last;
+    lbl.Parent := nil;
+    lbl.Free;
+    FInnerPartLabels.Delete(FInnerPartLabels.Count - 1);
+  end;
+
+  if not Assigned(GChaos) then
+  begin
+    if Assigned(FInnerNoPartsLabel) then
+      FInnerNoPartsLabel.Visible := True;
+    Exit;
+  end;
+
+  Names := GChaos.InnerMeshNames;
+  if Length(Names) = 0 then
+  begin
+    { No core mesh loaded: keep the hint visible. }
+    if Assigned(FInnerNoPartsLabel) then
+    begin
+      FInnerNoPartsLabel.Visible := True;
+      FInnerNoPartsLabel.Text := 'Load a .glb/.obj core mesh to tint its parts.';
+    end;
+    Exit;
+  end;
+
+  if Assigned(FInnerNoPartsLabel) then
+    FInnerNoPartsLabel.Visible := False;
+
+  { Rows live inside the scroll box, so save/restore the next-row cursor the
+    same way the mesh parts list does. }
+  OldY := FNextY;
+  FNextY := 6;
+  for I := 0 to High(Names) do
+  begin
+    lbl := TLabel.Create(Self);
+    lbl.Parent := FInnerPartsHost;
+    lbl.Position.X := 8;
+    lbl.Position.Y := FNextY + 2;
+    lbl.Width := CTRL_W - 126;
+    lbl.Text := Names[I];
+    FInnerPartLabels.Add(lbl);
+    { Compact colour picker beside the name: picking a colour tints that
+      core part live via SetInnerPartColor. The initial value is assigned
+      before OnChange is wired so programmatic setup cannot fire the
+      handler; parts without an override keep the accent colour. }
+    ccb := TColorComboBox.Create(Self);
+    ccb.Parent := FInnerPartsHost;
+    ccb.Position.X := CTRL_W - 114;
+    ccb.Position.Y := FNextY;
+    ccb.Width := 90;
+    if Cardinal(GChaos.GetInnerPartColor(I)) <> $00000000 then
+      ccb.Color := GChaos.GetInnerPartColor(I);
+    ccb.Tag := I;
+    ccb.OnChange := OnInnerPartColorChange;
+    FInnerPartColorBoxes.Add(ccb);
+    FNextY := FNextY + 26;
+  end;
+  FNextY := OldY;
+end;
+
+procedure TForm2.OnInnerPartColorChange(Sender: TObject);
+var
+  ccb: TColorComboBox;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  ccb := Sender as TColorComboBox;
+  { Tag carries the part index in InnerMeshNames order. }
+  GChaos.SetInnerPartColor(Integer(ccb.Tag), ccb.Color);
+end;
+
+procedure TForm2.ApplyPartsFilter;
+var
+  Filter: TArray<string>;
+  I: Integer;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+
+  if FAutomaticParts then
+  begin
+    GChaos.MeshIncludeNames := nil;
+  end
+  else
+  begin
+    SetLength(Filter, 0);
+    for I := 0 to FPartChecks.Count - 1 do
+      if FPartChecks[I].IsChecked then
+      begin
+        SetLength(Filter, Length(Filter) + 1);
+        Filter[High(Filter)] := FPartCaptions[I];
+      end;
+
+    if Length(Filter) = 0 then
+      Filter := ['__NONE__'];
+
+    GChaos.MeshIncludeNames := Filter;
+  end;
+
+  if (GChaos.SourceType = srcMesh) and (Length(GChaos.MeshNames) > 0) then
+    GChaos.ReloadCurrentSource;
+end;
+
+procedure TForm2.OnPartToggle(Sender: TObject);
+begin
+  { A per-part checkbox was toggled: if the user is manually curating parts
+    (Automatic unticked) we take that as "manual mode" and reload with the
+    new IncludeNames set. If Automatic is still ticked we ignore the toggle
+    - the user has to untick Automatic first to take control of the list. }
+  if not FAutomaticParts then
+    ApplyPartsFilter;
+end;
+
+procedure TForm2.OnPartColorChange(Sender: TObject);
+var
+  ccb: TColorComboBox;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  ccb := Sender as TColorComboBox;
+  { Tag carries the part index in MeshNames order, the same index the
+    checkbox next to the picker uses. }
+  GChaos.SetPartColor(Integer(ccb.Tag), ccb.Color);
+end;
+
+procedure TForm2.OnTouchEffectColorChange(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Touch accent colour: the ColorFade blend target and Glow tint the
+    holo shader receives as uTouchEffectColor. }
+  GChaos.TouchEffectColor := (Sender as TColorComboBox).Color;
+end;
+
+procedure TForm2.UpdateTouchEffectEnable;
+begin
+  { Both selectors are meaningful only while the touch effects are on,
+    so their enabled state mirrors the TouchEffects checkbox (they stay
+    visible either way - the disabled look communicates the toggle). }
+  if Assigned(FTouchEffectCombo) then
+    FTouchEffectCombo.Enabled := Assigned(FTouchEffectsCheck) and FTouchEffectsCheck.IsChecked;
+  if Assigned(FTouchEffectColorBox) then
+    FTouchEffectColorBox.Enabled := Assigned(FTouchEffectsCheck) and FTouchEffectsCheck.IsChecked;
+end;
+
+procedure TForm2.SyncEyeCombo;
+var
+  Names: TArray<string>;
+  I, Sel: Integer;
+begin
+  if not Assigned(FEyeCombo) or not Assigned(GChaos) then
+    Exit;
+  { Rebuild the item list: '(Auto)' plus every mesh name. OnChange stays
+    disconnected while filling so the programmatic selection cannot fire
+    the change handler back into GChaos. }
+  FEyeCombo.OnChange := nil;
+  FEyeCombo.Items.Clear;
+  FEyeCombo.Items.Add('(Auto)');
+  Names := GChaos.MeshNames;
+  for I := 0 to High(Names) do
+    FEyeCombo.Items.Add(Names[I]);
+  Sel := 0;
+  if (GChaos.CustomEyePartName <> '') and (GChaos.CustomEyePartName <> '(Auto)') then
+    for I := 0 to High(Names) do
+      if SameText(Names[I], GChaos.CustomEyePartName) then
+      begin
+        Sel := I + 1;
+        Break;
+      end;
+  { No exact entry: the preset's eye part may only approximate the loaded
+    mesh's naming (Eyes vs. LeftEye_Mesh.001). TSkChaos.MatchesEyePartName
+    accepts substring matches in both directions, so pick the first part
+    that matches the same way instead of silently falling back to (Auto). }
+  if Sel = 0 then
+    for I := 0 to High(Names) do
+      if GChaos.MatchesEyePartName(Names[I]) then
+      begin
+        Sel := I + 1;
+        Break;
+      end;
+  if Sel < FEyeCombo.Items.Count then
+    FEyeCombo.ItemIndex := Sel
+  else
+    FEyeCombo.ItemIndex := 0;
+  FEyeCombo.OnChange := OnEyePartChange;
+end;
+
+procedure TForm2.OnEyePartChange(Sender: TObject);
+var
+  cb: TComboBox;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  cb := Sender as TComboBox;
+  { Index 0 is '(Auto)': an empty CustomEyePartName restores the automatic
+    eye-name detection. Any other index maps to MeshNames[Index - 1]. }
+  if cb.ItemIndex <= 0 then
+    GChaos.CustomEyePartName := ''
+  else
+    GChaos.CustomEyePartName := cb.Items[cb.ItemIndex];
+  { A custom part that the loader's auto-exclude keywords would drop
+    (cornea, sclera, iris, ...) is only re-admitted while the mesh file is
+    (re)parsed - the stored point cloud of a skipped part is gone, so a
+    plain cloud rebuild cannot bring it back. Reload the source for such
+    parts; everything else re-flags fine through RebuildTargetCloud. }
+  if (GChaos.CustomEyePartName <> '') and IsExcludedName(GChaos.CustomEyePartName) then
+    GChaos.ReloadCurrentSource
+  else
+    GChaos.RebuildTargetCloud;
+end;
+
+{==============================================================================
+  Track / Combo / Check change handlers
+==============================================================================}
+
+procedure TForm2.OnTrackChange(Sender: TObject);
+var
+  tb: TTrackBar;
+  v: Single;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  tb := Sender as TTrackBar;
+  v := tb.Value;
+  { Throttle high-polling-rate desktop mice (1000 Hz -> max ~60 Hz UI/GPU updates) }
+  if (GetTickCount64 - FLastTrackTick < 16) and (tb.Tag = FLastTrackTag) then
+    Exit;
+  FLastTrackTick := GetTickCount64;
+  FLastTrackTag := tb.Tag;
+
+  case tb.Tag of
+    tgParticleSize:
+      begin
+        { Target-dependent knob: writes to the outer shell or the inner
+          core, following the appearance radios at the tab top. }
+        if FInnerAppearanceTarget then
+          GChaos.InnerParticleSize := v
+        else
+          GChaos.ParticleSize := v;
+        FValLabels[tgParticleSize].Text := 'Particle size: ' + FormatFloat('0.00', v);
+      end;
+    tgGlowIntensity:
+      begin
+        if FInnerAppearanceTarget then
+          GChaos.InnerGlow := v
+        else
+          GChaos.GlowIntensity := v;
+        FValLabels[tgGlowIntensity].Text := 'Glow: ' + FormatFloat('0.00', v);
+      end;
+    tgSoftness:
+      begin
+        if FInnerAppearanceTarget then
+          GChaos.InnerSoftness := v
+        else
+          GChaos.Softness := v;
+        FValLabels[tgSoftness].Text := 'Softness: ' + FormatFloat('0.00', v);
+      end;
+    tgRimPower:
+      begin
+        if FInnerAppearanceTarget then
+          GChaos.InnerRimPower := v
+        else
+          GChaos.RimPower := v;
+        FValLabels[tgRimPower].Text := 'Rim power: ' + FormatFloat('0.00', v);
+      end;
+    tgRimLight:
+      begin
+        GChaos.RimLightStrength := v;
+        FValLabels[tgRimLight].Text := 'Rim light: ' + FormatFloat('0.00', v);
+      end;
+    tgHoloAlpha:
+      begin
+        GChaos.HoloAlpha := v;
+        FValLabels[tgHoloAlpha].Text := 'Holo alpha: ' + FormatFloat('0.00', v);
+      end;
+    tgJitter:
+      begin
+        GChaos.JitterAmount := v;
+        FValLabels[tgJitter].Text := 'Jitter amount: ' + FormatFloat('0.00', v);
+      end;
+    tgMouthOpen:
+      begin
+        GChaos.MouthOpen := v;
+        FValLabels[tgMouthOpen].Text := 'Mouth open: ' + FormatFloat('0.00', v);
+      end;
+    tgEyeOpeness:
+      begin
+        GChaos.EyeOpeness := v;
+        FValLabels[tgEyeOpeness].Text := 'Eye openess: ' + FormatFloat('0.00', v);
+      end;
+    tgStepFilter:
+      begin
+        GChaos.StepFilter := Round(v);
+        FValLabels[tgStepFilter].Text := 'Step filter: ' + IntToStr(Round(v));
+      end;
+    tgParticleBudget:
+      begin
+        GChaos.ParticleBudget := Cardinal(Round(v));
+        FValLabels[tgParticleBudget].Text := 'Particle budget: ' + IntToStr(Round(v));
+      end;
+    tgEyeBrightness:
+      begin
+        { Eye glow: feeds uEyeBrightness (0.1 .. 2.5), the eyes-only
+          intensity multiplier in the holo shader. }
+        GChaos.EyeBrightness := v;
+        FValLabels[tgEyeBrightness].Text := 'Eye brightness: ' + FormatFloat('0.00', v);
+      end;
+    tgSpeechYOffset:
+      begin
+        { Speech forcefield mouth height: feeds uSpeechYOffset
+          (-0.25 .. +0.35), the mouth zone's Y centre in the holo
+          shader - per-model fit for head vs. bust meshes.  :
+          lives in the Mesh tab's mouth row now (with force / width
+          + Test TTS beside it). }
+        GChaos.SpeechYOffset := v;
+        FValLabels[tgSpeechYOffset].Text := 'Mouth Y: ' + FormatFloat('0.00', v);
+      end;
+    {   - lip-slit forcefield pair: pure uniforms, applied on the
+      next frame; the Test TTS button in the same row lets the user see
+      the effect while dragging. }
+    tgMouthForce:
+      begin
+        { Impulse strength (0.0 .. 2.0, default 0.45): scales the
+          vertical lip impulse and, capped at 1.0, the spring
+          softening. }
+        GChaos.MouthForce := v;
+        FValLabels[tgMouthForce].Text := 'Mouth force: ' + FormatFloat('0.00', v);
+      end;
+    tgMouthWidth:
+      begin
+        { Lip-slit width (0.08 .. 0.60, default 0.24): the shader's
+          0.06 / width X-scale - smaller = narrow mouth, larger = wide
+          lip slit. }
+        GChaos.MouthWidth := v;
+        FValLabels[tgMouthWidth].Text := 'Mouth width: ' + FormatFloat('0.00', v);
+      end;
+    { Package D - 3D mesh rotation tracks (degrees): each change
+      retargets the live SSBO through UpdateRotatedTargets; the value
+      labels show whole degrees so a 90 / 180 straightening reads
+      exactly. }
+    tgHeadRotX:
+      begin
+        GChaos.HeadRotX := v;
+        FValLabels[tgHeadRotX].Text := 'Head Rot X: ' + FormatFloat('0', v) + '°';
+      end;
+    tgHeadRotY:
+      begin
+        GChaos.HeadRotY := v;
+        FValLabels[tgHeadRotY].Text := 'Head Rot Y: ' + FormatFloat('0', v) + '°';
+      end;
+    tgHeadRotZ:
+      begin
+        GChaos.HeadRotZ := v;
+        FValLabels[tgHeadRotZ].Text := 'Head Rot Z: ' + FormatFloat('0', v) + '°';
+      end;
+    tgCoreRotX:
+      begin
+        GChaos.CoreRotX := v;
+        FValLabels[tgCoreRotX].Text := 'Core Rot X: ' + FormatFloat('0', v) + '°';
+      end;
+    tgCoreRotY:
+      begin
+        GChaos.CoreRotY := v;
+        FValLabels[tgCoreRotY].Text := 'Core Rot Y: ' + FormatFloat('0', v) + '°';
+      end;
+    tgCoreRotZ:
+      begin
+        GChaos.CoreRotZ := v;
+        FValLabels[tgCoreRotZ].Text := 'Core Rot Z: ' + FormatFloat('0', v) + '°';
+      end;
+    tgCoreScale:
+      begin
+        GChaos.InnerCoreScale := v;
+        FValLabels[tgCoreScale].Text := 'Core scale: ' + FormatFloat('0.00', v);
+      end;
+    tgCoreOffsetY:
+      begin
+        GChaos.InnerCoreOffsetY := v;
+        FValLabels[tgCoreOffsetY].Text := 'Core vertical offset: ' + FormatFloat('0', v);
+      end;
+    tgCoreBudget:
+      begin
+        GChaos.InnerCoreBudget := Cardinal(Round(v));
+        FValLabels[tgCoreBudget].Text := 'Core particle budget: ' + IntToStr(Round(v));
+      end;
+    tgAvatarSize:
+      begin
+        { Live resize: GChaos keeps the aspect and re-fits the mesh clouds;
+          the label mirrors the pixel width the user asked for. }
+        GChaos.SetAvatarSize(Round(v));
+        FValLabels[tgAvatarSize].Text := 'Avatar size (px): ' + IntToStr(Round(v));
+      end;
+    tgActiveTargetFPS:
+      begin
+        GChaos.ActiveTargetFPS := Round(v);
+        FValLabels[tgActiveTargetFPS].Text := 'Active target FPS: ' + IntToStr(Round(v));
+      end;
+    tgIdleTargetFPS:
+      begin
+        GChaos.IdleTargetFPS := Round(v);
+        FValLabels[tgIdleTargetFPS].Text := 'Idle target FPS: ' + IntToStr(Round(v));
+      end;
+    tgIdleTimeout:
+      begin
+        GChaos.IdleTimeoutSec := v;
+        FValLabels[tgIdleTimeout].Text := 'Idle timeout (s): ' + FormatFloat('0.0', v);
+      end;
+    tgNeckPivot:
+      begin
+        GChaos.NeckPivotRatio := v;
+        if v <= 0.001 then
+          FValLabels[tgNeckPivot].Text := 'Neck pivot: OFF (Rigid Head)'
+        else
+          FValLabels[tgNeckPivot].Text := 'Neck pivot: ' + FormatFloat('0.00', v);
+      end;
+  end;
+end;
+
+procedure TForm2.OnComboChange(Sender: TObject);
+var
+  cb: TComboBox;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  cb := Sender as TComboBox;
+  case cb.Tag of
+    tgHoloStyle:
+      GChaos.HoloStyle := THoloStyle(cb.ItemIndex);
+    tgEmotion:
+      GChaos.EmotionMode := TEmotionMode(cb.ItemIndex);
+    tgTouchEffectStyle:
+      GChaos.TouchEffectStyle := TChaosTouchEffectStyle(cb.ItemIndex);
+  end;
+end;
+
+procedure TForm2.OnCheckChange(Sender: TObject);
+var
+  cb: TCheckBox;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  cb := Sender as TCheckBox;
+  case cb.Tag of
+    tgActive:
+      GChaos.Active := cb.IsChecked;
+    tgAdaptiveFPS:
+      GChaos.AdaptiveFPS := cb.IsChecked;
+    tgInnerCore:
+      GChaos.InnerCore := cb.IsChecked;
+    tgMouseFollow:
+      GChaos.MouseFollow := cb.IsChecked;
+    tgStayOnTop:
+      GChaos.StayOnTop := cb.IsChecked;
+    tgClickThrough:
+      GChaos.ClickThrough := cb.IsChecked;
+    tgAutoDim:
+      GChaos.AutoDimOnHover := cb.IsChecked;
+    tgTouchEffects:
+      begin
+        GChaos.TouchEffectsEnabled := cb.IsChecked;
+        { The style / colour selectors only matter while the touch
+          effects are on, so their enabled state follows the toggle. }
+        UpdateTouchEffectEnable;
+      end;
+    tgIdleLife:
+      GChaos.IdleLifeMotion := cb.IsChecked;
+    tgNaturalBlink:
+      GChaos.NaturalBlinking := cb.IsChecked;
+    tgDragMode:
+      GChaos.DragMode := cb.IsChecked;
+    tgAutoParts:
+      begin
+        { Toggling Automatic switches between auto-exclude mode (tick) and
+          manual per-part mode (untick). In manual mode we immediately reload
+          with the current checkbox set so the avatar reflects the choice. }
+        FAutomaticParts := cb.IsChecked;
+        ApplyPartsFilter;
+      end;
+  end;
+end;
+
+procedure TForm2.OnFpsTimer(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  FFpsLabel.Text := 'Real FPS: ' + IntToStr(GChaos.RealFPS);
+  if GChaos.IdleMode then
+    FIdleLabel.Text := 'Idle: yes (quiet pacing)'
+  else
+    FIdleLabel.Text := 'Idle: no (active pacing)';
+  { Live voice status on the AI & Voice tab (Idle / Listening / Thinking /
+    Speaking / Fallback: ...). }
+  {   - Fix 4: the shared status text feeds BOTH labels now - the AI tab's
+    FStatusLabel (text answers / fallback reasons) and the Voice tab's
+    FVoiceOnlyStatusLbl (pipeline states); whichever tab is open shows the
+    live state. }
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Status: ' + GChaos.VoiceStatusText;
+  if FVoiceOnlyStatusLbl <> nil then
+    FVoiceOnlyStatusLbl.Text := 'Status: ' + GChaos.VoiceStatusText;
+  {   - Paket B: the async piper voice load lands in the background (no
+    callback into this panel), so the Speaker ID spin range re-clamps
+    here - cheap: SyncSpeakerRange writes only when the value moved, and
+    the 400 ms cadence catches a finished load within half a second. }
+  if FSpeakerSpin <> nil then
+    SyncSpeakerRange;
+  {   - Webcam live state (AI tab): off / streaming / tracking summary
+    from the avatar's webcam module - one guarded read each of Running /
+    HasFace / MotionDelta, cheap on the 400 ms cadence. }
+  if (FCamStatusLbl <> nil) and Assigned(GChaos) and (GChaos.Webcam <> nil) then
+  begin
+    if not GChaos.Webcam.Running then
+    begin
+      if FCamStatusLbl.Text <> 'Webcam: off' then
+        FCamStatusLbl.Text := 'Webcam: off';
+    end
+    else if GChaos.Webcam.HasFace then
+      FCamStatusLbl.Text := Format('Webcam: tracking face (norm %.2f / %.2f, motion %.3f)',
+        [GChaos.Webcam.FaceNormX, GChaos.Webcam.FaceNormY, GChaos.Webcam.MotionDelta])
+    else
+      FCamStatusLbl.Text := Format('Webcam: streaming, no face (motion %.3f)',
+        [GChaos.Webcam.MotionDelta]);
+  end;
+  {   - Sidebar Follow sync: the sidebar's Follow button flips the avatar's
+  Webcam.FaceFollowEnabled (and writes ai.ini) directly; this checkbox
+  mirrors that state within one 400 ms tick while the panel is built, so
+  both UIs always show the same truth. The FLoadingAiSettings guard
+  suppresses the OnChange echo - the programmatic IsChecked write must
+  NOT re-run OnCamFaceFollowToggle (it would re-save the INI and re-start
+  a camera the sidebar just opened). A panel-side USER click still takes
+  the normal handler path and owns its INI write. }
+  if (FCamFaceFollowCheck <> nil) and Assigned(GChaos) and (GChaos.Webcam <> nil) then
+  begin
+    if FCamFaceFollowCheck.IsChecked <> GChaos.Webcam.FaceFollowEnabled then
+    begin
+      FLoadingAiSettings := True;
+      try
+        FCamFaceFollowCheck.IsChecked := GChaos.Webcam.FaceFollowEnabled;
+      finally
+        FLoadingAiSettings := False;
+      end;
+    end;
+  end;
+  { Info / Debug tab: GPU info once the lazy GL detection landed, and the
+    debug log mirror ONLY when new lines arrived (serial changed) - a
+    constant rebuild would stomp the user's scroll position / selection
+    inside the memo every 400 ms. }
+  if FGpuInfoLbl <> nil then
+    RefreshGpuInfo;
+  if (FDebugMemo <> nil) and (FLastLogSerial <> GChaos.DebugLogSerial) then
+  begin
+    FLastLogSerial := GChaos.DebugLogSerial;
+    FDebugMemo.Text := GChaos.GetDebugLogText;
+  end;
+end;
+
+procedure TForm2.RefreshGpuInfo;
+begin
+  if (FGpuInfoLbl = nil) or (not Assigned(GChaos)) then
+    Exit;
+  { GPU detection runs inside the avatar's first GL frame (lazy), so the
+    panel may be built BEFORE the snapshot exists. Show the pending text
+    until GpuInfoText is filled, then the detection block - refresh cost is
+    one string compare per timer tick. }
+  if GChaos.GpuInfoText <> '' then
+  begin
+    if FGpuInfoLbl.Text <> GChaos.GpuInfoText then
+      FGpuInfoLbl.Text := GChaos.GpuInfoText;
+  end
+  else if FGpuInfoLbl.Text <> 'GPU detection pending (runs at first frame)...' then
+    FGpuInfoLbl.Text := 'GPU detection pending (runs at first frame)...';
+  { Package D - "Prims Used" line rides the same refresh: one string
+    compare per tick keeps the Objects / Verts / Tris / Particles
+    figures live (mesh loads and budget changes flow through). }
+  if FPrimsLbl <> nil then
+  begin
+    if FPrimsLbl.Text <> GChaos.PrimsUsedText then
+      FPrimsLbl.Text := GChaos.PrimsUsedText;
+  end;
+end;
+
+procedure TForm2.OnApplyGpuBudget(Sender: TObject);
+var
+  Budget: Integer;
+begin
+  { One click from the detection straight into the live budget: pushes the
+    recommended particle count into the avatar AND mirrors the System /
+    Performance tab slider, so both stay in sync. 0 (detection failed / not
+    yet run) is a silent no-op - the button does nothing instead of
+    zeroing the budget. }
+  if not Assigned(GChaos) then
+    Exit;
+  Budget := GChaos.GpuRecommendedParticles;
+  if Budget <= 0 then
+    Exit;
+  GChaos.ParticleBudget := Cardinal(Budget);
+  if FValLabels[tgParticleBudget] <> nil then
+    FValLabels[tgParticleBudget].Text := 'Particle budget: ' + IntToStr(Budget);
+  if FTbParticleBudget <> nil then
+  begin
+    { Programmatic slider refresh without firing the change handler back
+      into the property the value came from (same pattern the preset sync
+      uses). }
+    FTbParticleBudget.OnChange := nil;
+    FTbParticleBudget.Value := EnsureRange(Budget, FTbParticleBudget.Min, FTbParticleBudget.Max);
+    FTbParticleBudget.OnChange := OnTrackChange;
+  end;
+end;
+
+{==============================================================================
+  Source reload handlers
+==============================================================================}
+
+procedure TForm2.OnLoadMesh(Sender: TObject);
+var
+  dlg: TOpenDialog;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  dlg := TOpenDialog.Create(nil);
+  try
+    dlg.Filter := 'Mesh files|*.glb;*.obj|All files|*.*';
+    dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if dlg.Execute then
+    begin
+      { Reset the per-part filter on a fresh file pick so every part is shown
+        by default; RebuildPartsList then mirrors the newly loaded mesh's
+        actual mesh-name list. }
+      GChaos.MeshIncludeNames := nil;
+      GChaos.LoadMeshFile(dlg.FileName, Min(GChaos.Width, GChaos.Height) * 0.45, GChaos.StepFilter, GChaos.ParticleBudget);
+      RebuildPartsList;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnLoadPhoto(Sender: TObject);
+var
+  dlg: TOpenDialog;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  dlg := TOpenDialog.Create(nil);
+  try
+    dlg.Filter := 'Photo files|*.png;*.jpg;*.jpeg|All files|*.*';
+    dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if dlg.Execute then
+    begin
+      GChaos.LoadPhotoFile(dlg.FileName, Min(GChaos.Width, GChaos.Height) * 0.45, GChaos.StepFilter, GChaos.ParticleBudget);
+      RebuildPartsList;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnLoadDepth(Sender: TObject);
+var
+  dlg: TOpenDialog;
+  f: string;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  dlg := TOpenDialog.Create(nil);
+  try
+    dlg.Filter := 'Depth map|*.png|All files|*.*';
+    dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    f := ExtractFilePath(ParamStr(0)) + 'depthmap.png';
+    if FileExists(f) then
+      dlg.FileName := f;
+    if dlg.Execute then
+    begin
+      GChaos.LoadDepthMap(dlg.FileName);
+      RebuildPartsList;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnLoadInnerMesh(Sender: TObject);
+var
+  dlg: TOpenDialog;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  dlg := TOpenDialog.Create(nil);
+  try
+    dlg.Filter := 'Mesh files|*.glb;*.obj|All files|*.*';
+    dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if dlg.Execute then
+    begin
+      GChaos.LoadInnerMeshFile(dlg.FileName);
+      GChaos.InnerCore := True;
+      RebuildInnerPartsList;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnClearInnerMesh(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  GChaos.ClearInnerMesh;
+  RebuildInnerPartsList;
+end;
+
+procedure TForm2.OnAppearanceTargetToggle(Sender: TObject);
+begin
+  { Whichever radio fires last sees the settled group state, so reading
+    rbAppBrain.IsChecked here is stable for both toggle directions. }
+  FInnerAppearanceTarget := Assigned(rbAppBrain) and rbAppBrain.IsChecked;
+  SyncAppearanceTracks;
+end;
+
+procedure TForm2.SyncAppearanceTracks;
+var
+  Glow, Size, Soft, Rim: Single;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Reload the four target-dependent trackbars from the active property
+    set. OnChange stays disconnected while assigning so the programmatic
+    value updates cannot write back into the properties they came from. }
+  if FInnerAppearanceTarget then
+  begin
+    Glow := GChaos.InnerGlow;
+    Size := GChaos.InnerParticleSize;
+    Soft := GChaos.InnerSoftness;
+    Rim := GChaos.InnerRimPower;
+  end
+  else
+  begin
+    Glow := GChaos.GlowIntensity;
+    Size := GChaos.ParticleSize;
+    Soft := GChaos.Softness;
+    Rim := GChaos.RimPower;
+  end;
+  FTbGlow.OnChange := nil;
+  FTbParticleSize.OnChange := nil;
+  FTbSoftness.OnChange := nil;
+  FTbRimPower.OnChange := nil;
+  FTbGlow.Value := Glow;
+  FTbParticleSize.Value := Size;
+  FTbSoftness.Value := Soft;
+  FTbRimPower.Value := Rim;
+  FTbGlow.OnChange := OnTrackChange;
+  FTbParticleSize.OnChange := OnTrackChange;
+  FTbSoftness.OnChange := OnTrackChange;
+  FTbRimPower.OnChange := OnTrackChange;
+  FValLabels[tgGlowIntensity].Text := 'Glow: ' + FormatFloat('0.00', Glow);
+  FValLabels[tgParticleSize].Text := 'Particle size: ' + FormatFloat('0.00', Size);
+  FValLabels[tgSoftness].Text := 'Softness: ' + FormatFloat('0.00', Soft);
+  FValLabels[tgRimPower].Text := 'Rim power: ' + FormatFloat('0.00', Rim);
+end;
+
+procedure TForm2.OnTestHighlighter(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Mouse-follow mode: the desktop overlay control converts the live cursor
+    into its own full-screen frame every frame and keeps the entity
+    retargeted there, so it chases the mouse anywhere on the desktop
+    instead of orbiting a fixed rect. }
+  GChaos.HighlightFollowMouse := True;
+end;
+
+procedure TForm2.OnDismissHighlight(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Drop the follow mode first so the exit animation is not overridden by
+    the next per-frame retarget, then walk the entity off-screen. }
+  GChaos.HighlightFollowMouse := False;
+  GChaos.DismissHighlight;
+end;
+
+procedure TForm2.OnPickMonitor(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Tag carries the display index from the menu item. SendToDisplay moves
+    the host window onto that monitor's exact bounds (DPI-safe, position
+    first) - the render surface and touch coordinates follow on the next
+    frame. }
+  GChaos.SendToDisplay((Sender as TMenuItem).Tag);
+end;
+
+procedure TForm2.OnToggleSideBar(Sender: TObject);
+begin
+  {   - toggles the Director Sidebar through its own unit entry point:
+    first call creates the frameless darkmode panel, further calls show /
+  hide it (the state persists in ai.ini [Sidebar]). }
+  ToggleDirectorSideBar;
+end;
+
+procedure TForm2.OnFormShow(Sender: TObject);
+begin
+  {   - preset ring re-sync BEFORE the settings load: an automatic 429
+    failover may have switched providers while the panel was closed (the
+    client persists the switch, but the combo still shows the old pick).
+    RefreshAiPresetCombo re-selects the live active preset, then
+    LoadAiSettings fills the edits from the persisted endpoint. }
+  if Assigned(GChaos) and (GChaos.AIClient <> nil) then
+    RefreshAiPresetCombo;
+  if Assigned(GChaos) and (FAiEnableCheck <> nil) then FAiEnableCheck.IsChecked := GChaos.AiEnabled;
+  LoadAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnFormHide(Sender: TObject);
+begin
+  { Drag mode intentionally survives hiding: it is part of the placement
+    presets and the tray menu can restore click-through while the panel
+    is closed. Kept as the OnFormHide hook so the intent stays explicit
+    where the close path cascades into it through caHide. }
+  { AI settings safety net: FormClose cascades into this hook through
+    caHide, so persisting here covers BOTH close paths (X button, tray
+    'close panel') plus every programmatic Hide - Base URL / Model /
+    API Key / System Prompt always land in ai.ini. Guarded against the
+    tab not being built (no combos = no settings worth saving). }
+  if FVoskCombo <> nil then
+    SaveAiSettings;
+end;
+
+procedure TForm2.SyncOverlayControls;
+var
+  SizePx, StyleIdx: Integer;
+begin
+  if not Assigned(GChaos) or not Assigned(FDragCheck) then
+    Exit;
+  { Programmatic checkbox / trackbar updates must not fire their change
+    handlers and write back into the properties they came from. }
+  FDragCheck.OnChange := OnCheckChange;
+  if Assigned(FAutoDimCheck) then
+  begin
+    FAutoDimCheck.OnChange := nil;
+    FAutoDimCheck.IsChecked := GChaos.AutoDimOnHover;
+    FAutoDimCheck.OnChange := OnCheckChange;
+  end;
+  { Behavior toggles live in the Face / Animation tab but mirror the same
+    three properties the preset round-trips, so a preset load updates
+    them here exactly like the drag / auto-dim pair above. }
+  if Assigned(FTouchEffectsCheck) then
+  begin
+    FTouchEffectsCheck.OnChange := nil;
+    FTouchEffectsCheck.IsChecked := GChaos.TouchEffectsEnabled;
+    FTouchEffectsCheck.OnChange := OnCheckChange;
+  end;
+  { Touch effect selectors: style index and accent colour mirror the
+    (possibly preset-driven) avatar state; handlers stay disconnected
+    while assigning so the programmatic update cannot write back into
+    the properties it came from. }
+  if Assigned(FTouchEffectCombo) then
+  begin
+    StyleIdx := Ord(GChaos.TouchEffectStyle);
+    if (StyleIdx >= 0) and (StyleIdx < FTouchEffectCombo.Items.Count) then
+    begin
+      FTouchEffectCombo.OnChange := nil;
+      FTouchEffectCombo.ItemIndex := StyleIdx;
+      FTouchEffectCombo.OnChange := OnComboChange;
+    end;
+  end;
+  if Assigned(FTouchEffectColorBox) then
+  begin
+    FTouchEffectColorBox.OnChange := nil;
+    FTouchEffectColorBox.Color := GChaos.TouchEffectColor;
+    FTouchEffectColorBox.OnChange := OnTouchEffectColorChange;
+  end;
+  UpdateTouchEffectEnable;
+  if Assigned(FIdleLifeCheck) then
+  begin
+    FIdleLifeCheck.OnChange := nil;
+    FIdleLifeCheck.IsChecked := GChaos.IdleLifeMotion;
+    FIdleLifeCheck.OnChange := OnCheckChange;
+  end;
+  if Assigned(FNaturalBlinkCheck) then
+  begin
+    FNaturalBlinkCheck.OnChange := nil;
+    FNaturalBlinkCheck.IsChecked := GChaos.NaturalBlinking;
+    FNaturalBlinkCheck.OnChange := OnCheckChange;
+  end;
+  SizePx := Max(Round(GChaos.Width), 1);
+  FTbAvatarSize.OnChange := nil;
+  FTbAvatarSize.Value := EnsureRange(SizePx, Round(FTbAvatarSize.Min), Round(FTbAvatarSize.Max));
+  FTbAvatarSize.OnChange := OnTrackChange;
+  FValLabels[tgAvatarSize].Text := 'Avatar size (px): ' + IntToStr(SizePx);
+end;
+
+function TForm2.GetPresetFolder: string;
+begin
+  { Dialogs open where the per-mesh automatic slots live, so saving "as"
+    and loading browse the same pool the avatar restores from. }
+  Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'presets';
+end;
+
+procedure TForm2.OnSaveHeadPreset(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  GChaos.SaveCurrentMeshPreset;
+end;
+
+procedure TForm2.OnSavePresetAs(Sender: TObject);
+var
+  Dlg: TSaveDialog;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  ForceDirectories(GetPresetFolder);
+  Dlg := TSaveDialog.Create(Self);
+  try
+    Dlg.Title := 'Save chaos preset';
+    Dlg.Filter := 'Chaos Preset (*.ini)|*.ini';
+    Dlg.DefaultExt := '.ini';
+    Dlg.InitialDir := GetPresetFolder;
+    Dlg.Options := [TOpenOption.ofOverwritePrompt];
+    if Dlg.Execute then
+      GChaos.SavePresetToFile(Dlg.FileName);
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnLoadPreset(Sender: TObject);
+var
+  Dlg: TOpenDialog;
+  Dir: string;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  Dir := GetPresetFolder;
+  if not DirectoryExists(Dir) then
+    Dir := ExtractFilePath(ParamStr(0));
+  Dlg := TOpenDialog.Create(Self);
+  try
+    Dlg.Title := 'Load chaos preset';
+    Dlg.Filter := 'Chaos Preset (*.ini)|*.ini';
+    Dlg.InitialDir := Dir;
+    if Dlg.Execute and GChaos.LoadPresetFromFile(Dlg.FileName) then
+    begin
+      { The preset may have switched the mesh and the inner mesh, restyled
+        the avatar, moved and resized it, and re-tinted every part: rebuild
+        the whole panel state from the live avatar. }
+      SyncControlsFromChaos;
+      RebuildPartsList;
+      RebuildInnerPartsList;
+    end;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TForm2.SyncControlsFromChaos;
+var
+  StyleIdx, i: Integer;
+
+  { Programmatic track refresh without firing the change handler back into
+    the property the value came from. }
+
+  procedure SyncTrack(tb: TTrackBar; AValue: Single; const ALabel: string);
+  begin
+    if not Assigned(tb) then
+      Exit;
+    tb.OnChange := nil;
+    tb.Value := EnsureRange(AValue, tb.Min, tb.Max);
+    tb.OnChange := OnTrackChange;
+    if Assigned(FValLabels[tb.Tag]) then
+      FValLabels[tb.Tag].Text := ALabel;
+  end;
+
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Style combo: guard the index so a future enum growth cannot raise. }
+  if Assigned(FStyleCombo) then
+  begin
+    StyleIdx := Ord(GChaos.HoloStyle);
+    if (StyleIdx >= 0) and (StyleIdx < FStyleCombo.Items.Count) then
+    begin
+      FStyleCombo.OnChange := nil;
+      FStyleCombo.ItemIndex := StyleIdx;
+      FStyleCombo.OnChange := OnComboChange;
+    end;
+  end;
+  {   - Fix 4: emotion combo mirrors the live start state - the AI's
+    [alert]/[think] tags and preset loads switch EmotionMode behind the
+    panel's back; the guarded write keeps OnComboChange quiet so the sync
+    cannot push the fresh value back into the avatar. }
+  if Assigned(FEmotionCombo) and (FEmotionCombo.Items.Count > Ord(GChaos.EmotionMode)) then
+  begin
+    FEmotionCombo.OnChange := nil;
+    FEmotionCombo.ItemIndex := Ord(GChaos.EmotionMode);
+    FEmotionCombo.OnChange := OnComboChange;
+  end;
+  { Parts mode: a preset applies an explicit per-part setup, so the panel
+    mirrors the manual / automatic state of the include list. }
+  if Assigned(FAutoCheck) then
+  begin
+    FAutoCheck.OnChange := nil;
+    FAutoCheck.IsChecked := Length(GChaos.MeshIncludeNames) = 0;
+    FAutoCheck.OnChange := OnCheckChange;
+    FAutomaticParts := FAutoCheck.IsChecked;
+  end;
+  SyncAppearanceTracks;
+  SyncOverlayControls;
+  { Eye-part combo follows the (possibly preset-driven) override. }
+  SyncEyeCombo;
+  { Neck pivot: 0 reads as "OFF (Rigid Head)" like the live label does. }
+  if GChaos.NeckPivotRatio <= 0.001 then
+    SyncTrack(FTbNeckPivot, GChaos.NeckPivotRatio, 'Neck pivot: OFF (Rigid Head)')
+  else
+    SyncTrack(FTbNeckPivot, GChaos.NeckPivotRatio, 'Neck pivot: ' + FormatFloat('0.00', GChaos.NeckPivotRatio));
+  { Eye brightness follows the preset-loaded value (Mesh tab, right of the
+    eye-part combo). }
+  SyncTrack(FTbEyeBrightness, GChaos.EyeBrightness, 'Eye brightness: ' + FormatFloat('0.00', GChaos.EyeBrightness));
+  { Speech forcefield mouth height follows the preset-loaded value
+    (Mesh tab's mouth row since  ), together with the force /
+    width pair - all three round-trip through the preset INI. }
+  SyncTrack(FTbSpeechYOffset, GChaos.SpeechYOffset, 'Mouth Y: ' + FormatFloat('0.00', GChaos.SpeechYOffset));
+  SyncTrack(FTbMouthForce, GChaos.MouthForce, 'Mouth force: ' + FormatFloat('0.00', GChaos.MouthForce));
+  SyncTrack(FTbMouthWidth, GChaos.MouthWidth, 'Mouth width: ' + FormatFloat('0.00', GChaos.MouthWidth));
+  { Package D - mesh rotation follows the preset-loaded values (Mesh
+    tab): preset loads push the saved degrees through the properties,
+    so the tracks mirror what the avatar actually shows. }
+  SyncTrack(FTbHeadRotX, GChaos.HeadRotX, 'Head Rot X: ' + FormatFloat('0', GChaos.HeadRotX) + '°');
+  SyncTrack(FTbHeadRotY, GChaos.HeadRotY, 'Head Rot Y: ' + FormatFloat('0', GChaos.HeadRotY) + '°');
+  SyncTrack(FTbHeadRotZ, GChaos.HeadRotZ, 'Head Rot Z: ' + FormatFloat('0', GChaos.HeadRotZ) + '°');
+  SyncTrack(FTbCoreRotX, GChaos.CoreRotX, 'Core Rot X: ' + FormatFloat('0', GChaos.CoreRotX) + '°');
+  SyncTrack(FTbCoreRotY, GChaos.CoreRotY, 'Core Rot Y: ' + FormatFloat('0', GChaos.CoreRotY) + '°');
+  SyncTrack(FTbCoreRotZ, GChaos.CoreRotZ, 'Core Rot Z: ' + FormatFloat('0', GChaos.CoreRotZ) + '°');
+  { Performance tiers follow the preset-loaded adaptive settings. }
+  if Assigned(FAdaptiveCheck) then
+  begin
+    FAdaptiveCheck.OnChange := nil;
+    FAdaptiveCheck.IsChecked := GChaos.AdaptiveFPS;
+    FAdaptiveCheck.OnChange := OnCheckChange;
+  end;
+  SyncTrack(FTbActiveFPS, GChaos.ActiveTargetFPS, 'Active target FPS: ' + IntToStr(GChaos.ActiveTargetFPS));
+  SyncTrack(FTbIdleFPS, GChaos.IdleTargetFPS, 'Idle target FPS: ' + IntToStr(GChaos.IdleTargetFPS));
+  SyncTrack(FTbIdleTimeout, GChaos.IdleTimeoutSec, 'Idle timeout (s): ' + FormatFloat('0.0', GChaos.IdleTimeoutSec));
+  for I := 0 to ComponentCount - 1 do
+    if (Components[I] is TCheckBox) and (TCheckBox(Components[I]).Tag = Ord(tgInnerCore)) then
+    begin
+      TCheckBox(Components[I]).OnChange := nil;
+      TCheckBox(Components[I]).IsChecked := GChaos.InnerCore;
+      TCheckBox(Components[I]).OnChange := OnCheckChange;
+      Break;
+    end;
+
+end;
+
+{==============================================================================
+  AI & Voice tab
+==============================================================================}
+
+function TForm2.GetAiIniPath: string;
+begin
+  { ONE fixed, unambiguous path so reads and writes can never diverge:
+    ai.ini ALWAYS sits directly beside the EXE. The previous multi-folder
+    lookup (exe dir / two levels up) could resolve reads to the project
+    folder while a later save hit the exe copy (or vice versa) after a
+    rebuild/move - the panel then showed defaults no matter what was
+    stored. Debug and Release each keep their own file next to their own
+    binary; copy once when switching profiles. }
+  Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'ai.ini';
+end;
+
+procedure TForm2.FillCombo(cb: TComboBox; const AFolders: array of string);
+var
+  I: Integer;
+  ExePath, Folder, Entry: string;
+  { System.SysUtils-qualified: Winapi.Windows sits AFTER SysUtils in the
+    uses clause and re-exports FindFirstFile etc.; unqualified FindFirst
+    would resolve into the Winapi overload and hand the SysUtils record to
+    a Windows handle API (NativeUInt vs TSearchRec compile clash). }
+  SR: System.SysUtils.TSearchRec;
+begin
+  { NIL CHECK FIRST: the panel may build the AI tab before the combos exist
+    (startup order) - never touch a nil combo. }
+  if cb = nil then
+    Exit;
+  ExePath := ExtractFilePath(ParamStr(0));
+  for I := 0 to High(AFolders) do
+  begin
+    Folder := IncludeTrailingPathDelimiter(ExePath) + AFolders[I];
+    if not DirectoryExists(Folder) then
+      Continue;
+    { Every direct sub-folder is a candidate model (vosk-model-small-en-us,
+      a piper voice folder, ...); the combo entry shows the SHORT folder
+      name, the full path lives in the parallel array at the same index. }
+    if System.SysUtils.FindFirst(IncludeTrailingPathDelimiter(Folder) + '*', faDirectory, SR) = 0 then
+    try
+      repeat
+        Entry := IncludeTrailingPathDelimiter(Folder) + SR.Name;
+        if (SR.Name <> '.') and (SR.Name <> '..') and DirectoryExists(Entry) then
+        begin
+          if cb = FVoskCombo then
+            SelectModelEntry(FVoskCombo, FVoskPaths, Entry)
+          else if cb = FPiperCombo then
+            SelectModelEntry(FPiperCombo, FPiperPaths, Entry);
+        end;
+      until System.SysUtils.FindNext(SR) <> 0;
+    finally
+      System.SysUtils.FindClose(SR);
+    end;
+  end;
+  { Ensure a usable empty state. }
+  if cb.Items.Count > 0 then
+    cb.ItemIndex := 0;
+end;
+
+function TForm2.SelectModelEntry(ACombo: TComboBox; APaths: TStringList; const AFullPath: string): Boolean;
+begin
+  { Adds AFullPath (combo shows the SHORT name, array keeps the full path)
+  and selects it. Returns True when the entry was new. The combo items and
+  the array stay index-parallel: every path goes in through here. }
+  Result := False;
+  if (ACombo = nil) or (APaths = nil) or (AFullPath = '') then
+    Exit;
+  if APaths.IndexOf(AFullPath) < 0 then
+  begin
+    APaths.Add(AFullPath);
+    ACombo.Items.Add(ExtractFileName(ExcludeTrailingPathDelimiter(AFullPath)));
+    Result := True;
+  end;
+  ACombo.ItemIndex := APaths.IndexOf(AFullPath);
+end;
+
+function TForm2.PathForComboIndex(ACombo: TComboBox; APaths: TStringList): string;
+begin
+  { Full path behind the combo's current selection ('' when none). The
+    indices are kept parallel by SelectModelEntry, so the combo's ItemIndex
+    reads the array directly. }
+  Result := '';
+  if (ACombo = nil) or (APaths = nil) then
+    Exit;
+  if (ACombo.ItemIndex >= 0) and (ACombo.ItemIndex < APaths.Count) then
+    Result := APaths[ACombo.ItemIndex];
+end;
+
+procedure TForm2.FillModelCombos;
+var
+  SherpaDir: string;
+  { Same System.SysUtils qualification as in FillCombo - see the note there. }
+  SR: System.SysUtils.TSearchRec;
+  ExePath: string;
+begin
+  { NIL CHECK FIRST: FillModelCombos runs from FormCreate after the AI tab is
+    built - but also defensively from Reload; a nil combo must never AV. }
+  if FVoskCombo = nil then
+    Exit;
+  if FPiperCombo = nil then
+    Exit;
+  ExePath := ExtractFilePath(ParamStr(0));
+  { Combo items + parallel path arrays are rebuilt together (the arrays are
+    the source of truth; combos display short names only). }
+  FVoskCombo.Items.Clear;
+  FPiperCombo.Items.Clear;
+  FVoskPaths.Clear;
+  FPiperPaths.Clear;
+  { Vosk STT: every sub-folder of vosk\ (unpacked model directories). }
+  FillCombo(FVoskCombo, ['vosk']);
+  { Piper TTS: every sub-folder of sherpa\ (voice folders with .onnx +
+    tokens.txt + optional espeak-ng-data / lexicon.txt inside). }
+  FillCombo(FPiperCombo, ['sherpa']);
+  { Loose piper voice directly in sherpa\ (the .onnx + tokens.txt sit in
+    the folder root): add the folder itself as an entry. FindFirst must run
+    into its own try/finally so the handle is always closed. }
+  SherpaDir := IncludeTrailingPathDelimiter(ExePath) + 'sherpa';
+  if DirectoryExists(SherpaDir) then
+  begin
+    if System.SysUtils.FindFirst(IncludeTrailingPathDelimiter(SherpaDir) + '*.onnx', faAnyFile, SR) = 0 then
+    try
+      if FileExists(IncludeTrailingPathDelimiter(SherpaDir) + 'tokens.txt') then
+        SelectModelEntry(FPiperCombo, FPiperPaths, SherpaDir);
+    finally
+      System.SysUtils.FindClose(SR);
+    end;
+  end;
+  { Scan finished; leave selection to LoadAiSettings / defaults. }
+  if (FVoskCombo.Items.Count > 0) and (FVoskCombo.ItemIndex < 0) then
+    FVoskCombo.ItemIndex := 0;
+  if (FPiperCombo.Items.Count > 0) and (FPiperCombo.ItemIndex < 0) then
+    FPiperCombo.ItemIndex := 0;
+end;
+
+procedure TForm2.LoadAiSettings;
+var
+  Ini: TMemIniFile;
+  S: string;
+  I: Integer;
+begin
+  if not FileExists(GetAiIniPath) then
+    Exit;
+  { GUARD FIRST: setting the checkboxes / edits below fires their already
+    wired OnChange / OnTyping handlers; without the guard the very first
+    assignment (FTtsEnableCheck.IsChecked := ...) would run
+    OnTtsEnableToggle -> SaveAiSettings while FBaseUrlEdit & co. still
+    hold their empty / default state, instantly wiping ai.ini with the
+    defaults. Every settings handler checks the guard and exits early. }
+  FLoadingAiSettings := True;
+  try
+    Ini := TMemIniFile.Create(GetAiIniPath);
+    try
+      { New split keys TtsEnabled / SttEnabled; the legacy coupled keys
+        migrate: the old master 'Enabled' switches the whole voice stack,
+        so TTS follows it alone (a former master=on + MicEnabled=off was a
+        TTS-only setup and must stay that way), STT additionally required
+        the old MicEnabled. }
+      FTtsEnableCheck.IsChecked := Ini.ReadBool('Voice', 'TtsEnabled', Ini.ReadBool('Voice', 'Enabled', False));
+      FSttEnableCheck.IsChecked := Ini.ReadBool('Voice', 'SttEnabled', Ini.ReadBool('Voice', 'Enabled', False) and Ini.ReadBool('Voice', 'MicEnabled', True));
+      FMicLipSyncCheck.IsChecked := Ini.ReadBool('Voice', 'MicLipSyncOnly', False);
+      {   - configurable wake word: the stored list ('' = filter disabled
+        is a VALID stored value) lands in the edit + checkbox; missing keys
+        keep the avatar's own defaults ('chaos' / False). The live avatar
+        values are pushed through ApplyAiSettingsToChaos right after this
+        load pass, so a GChaos-created-before-panel start already carries
+        the persisted list. }
+      if FWakeWordEdit <> nil then
+        FWakeWordEdit.Text := Ini.ReadString('Voice', 'WakeWord', 'chaos');
+      if FWakeWordAlwaysCheck <> nil then
+        FWakeWordAlwaysCheck.IsChecked := Ini.ReadBool('Voice', 'WakeWordAlways', False);
+      { Model folders: exact stored path wins when it still exists, otherwise
+        the first scanned entry / empty. SelectModelEntry inserts the full
+        path (short display name) at the top when the scan did not know it. }
+      S := Ini.ReadString('Models', 'VoskModelDir', '');
+      if (S <> '') and DirectoryExists(S) and (FVoskCombo <> nil) then
+        SelectModelEntry(FVoskCombo, FVoskPaths, S);
+      S := Ini.ReadString('Models', 'PiperVoice', '');
+      if (S <> '') and ((DirectoryExists(S)) or FileExists(S)) and (FPiperCombo <> nil) then
+        SelectModelEntry(FPiperCombo, FPiperPaths, S);
+      if Assigned(GChaos) and (GChaos.AIClient <> nil) and (GChaos.AIClient.BaseURL <> '') then
+      begin
+        FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+        FModelEdit.Text := GChaos.AIClient.Model;
+        FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+      end
+      else
+      begin
+        FBaseUrlEdit.Text := Ini.ReadString('AI', 'BaseUrl', 'http://localhost:11434/v1/chat/completions');
+        FModelEdit.Text := Ini.ReadString('AI', 'Model', 'llama3.2');
+        FApiKeyEdit.Text := Ini.ReadString('AI', 'ApiKey', '');
+      end;
+      {   - Paket B: stored Piper speaker id (multi-speaker voices) - set
+        into the spin (Max still 99 at this point, the range sync follows
+        after the pipeline went live; the guard keeps this fill from
+        firing OnSpeakerSpinChange / a premature INI write). }
+      if FSpeakerSpin <> nil then
+        FSpeakerSpin.Value := Ini.ReadInteger('AI', 'PiperSpeakerId', 0);
+      {   - LLM master switch: default True (older ai.ini files without
+        the key keep chat on); pushed onto the avatar right here so the
+        AskAI guard is in effect before the first chat send. }
+      if FAiEnableCheck <> nil then
+        FAiEnableCheck.IsChecked := Ini.ReadBool('AI', 'Enabled', True);
+      {   - webcam section (face follow / auto glance): the checkboxes + the
+        interval spin mirror ai.ini [Webcam]; the GUARD keeps this fill from
+        firing the toggle handlers (they would stop/start the camera while
+        the panel is still building). Defaults: both off, 60 s interval.
+        ApplyAiSettingsToChaos pushes the values onto the avatar (and starts
+        the camera when face follow was on) right after the load pass. }
+      if FCamFaceFollowCheck <> nil then
+        FCamFaceFollowCheck.IsChecked := Ini.ReadBool('Webcam', 'FaceFollow', False);
+      if FCamAutoWatchCheck <> nil then
+        FCamAutoWatchCheck.IsChecked := Ini.ReadBool('Webcam', 'AutoWatch', False);
+      if FCamIntervalSpin <> nil then
+        FCamIntervalSpin.Value := Ini.ReadInteger('Webcam', 'AutoWatchSec', 60);
+      { '\n' -> real line break: the INI stores the prompt with escaped
+        breaks (see SaveAiSettings) so a multi-line prompt round-trips. }
+      S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
+      if Trim(S) = '' then
+        S := 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' +
+             'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' +
+             '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' +
+             '(max 2 sentences, no markdown or emojis). ' +
+             'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right).';
+      FSystemPromptEdit.Text := S;
+      I := Ini.ReadInteger('AI', 'MaxHistory', 10);
+      if Assigned(GChaos) and (GChaos.AIClient <> nil) then
+        GChaos.AIClient.MaxHistoryMessages := I;
+    finally
+      Ini.Free;
+    end;
+
+    { Startup hand-over: the loaded endpoint values go straight into the live
+      avatar client (independent of the voice toggles - text chat works with
+      the whole audio stack off), so the very first Ask / mic request already
+      runs against the ai.ini endpoint without waiting for the first
+      OnAiSettingChange. ApplyAiSettingsToChaos follows right after in
+      FormCreate and covers the toggle / pipeline side. }
+    if Assigned(GChaos) then
+    begin
+      GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+      {   - UI hook for automatic failover: the client queues this on
+        the main thread when a 429 switch happened, the combo + edits sync
+        through NotifyAiPresetChanged. Idempotent re-assignment, same
+        pattern as the event wiring inside EnsureAIClient. }
+      if GChaos.AIClient <> nil then
+        GChaos.AIClient.OnPresetChanged := NotifyAiPresetChanged;
+    end;
+  finally
+    FLoadingAiSettings := False;
+  end;
+end;
+
+procedure TForm2.SaveAiSettings;
+var
+  Ini: TMemIniFile;
+begin
+  { GUARD: never write ai.ini while LoadAiSettings is pushing values into
+    the controls - the intermediate control state would hit the file. }
+  if FLoadingAiSettings then
+    Exit;
+  Ini := TMemIniFile.Create(GetAiIniPath);
+  try
+    if FTtsEnableCheck <> nil then
+      Ini.WriteBool('Voice', 'TtsEnabled', FTtsEnableCheck.IsChecked);
+    if FSttEnableCheck <> nil then
+      Ini.WriteBool('Voice', 'SttEnabled', FSttEnableCheck.IsChecked);
+    if FMicLipSyncCheck <> nil then
+      Ini.WriteBool('Voice', 'MicLipSyncOnly', FMicLipSyncCheck.IsChecked);
+    {   - configurable wake word: the edit's raw text (comma list or '')
+      round-trips under [Voice] WakeWord; the always-flag beside it. The
+      avatar-side live values are the fallback so a rebuild without the
+      controls cannot lose the pick - same pattern as the webcam block. }
+    if FWakeWordEdit <> nil then
+      Ini.WriteString('Voice', 'WakeWord', FWakeWordEdit.Text)
+    else if Assigned(GChaos) then
+      Ini.WriteString('Voice', 'WakeWord', GChaos.WakeWord)
+    else
+      Ini.WriteString('Voice', 'WakeWord', 'chaos');
+    if FWakeWordAlwaysCheck <> nil then
+      Ini.WriteBool('Voice', 'WakeWordAlways', FWakeWordAlwaysCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Voice', 'WakeWordAlways', GChaos.WakeWordAlways)
+    else
+      Ini.WriteBool('Voice', 'WakeWordAlways', False);
+    if FVoskCombo <> nil then
+      Ini.WriteString('Models', 'VoskModelDir', SelectedVoskDir);
+    if FPiperCombo <> nil then
+      Ini.WriteString('Models', 'PiperVoice', SelectedPiperVoice);
+    if FBaseUrlEdit <> nil then
+      Ini.WriteString('AI', 'BaseUrl', FBaseUrlEdit.Text);
+    if FModelEdit <> nil then
+      Ini.WriteString('AI', 'Model', FModelEdit.Text);
+    if FApiKeyEdit <> nil then
+      Ini.WriteString('AI', 'ApiKey', FApiKeyEdit.Text);
+    {   - LLM master switch (AskAI guard); default True keeps older
+      ai.ini files without the key on the chat path. }
+      if Assigned(GChaos) then
+        Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled)
+      else if FAiEnableCheck <> nil then
+        Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked);
+
+    {   - webcam section: face follow flag, auto glance flag + its
+      interval (seconds, 15..300, default 60). A missing control (panel
+      not built yet) falls back to the avatar's live value / the defaults
+      so a rebuild can never lose the settings. }
+    if FCamFaceFollowCheck <> nil then
+      Ini.WriteBool('Webcam', 'FaceFollow', FCamFaceFollowCheck.IsChecked)
+    else if Assigned(GChaos) and (GChaos.Webcam <> nil) then
+      Ini.WriteBool('Webcam', 'FaceFollow', GChaos.Webcam.FaceFollowEnabled)
+    else
+      Ini.WriteBool('Webcam', 'FaceFollow', False);
+    if FCamAutoWatchCheck <> nil then
+      Ini.WriteBool('Webcam', 'AutoWatch', FCamAutoWatchCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Webcam', 'AutoWatch', GChaos.AutoCamWatchEnabled)
+    else
+      Ini.WriteBool('Webcam', 'AutoWatch', False);
+    if FCamIntervalSpin <> nil then
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', Round(FCamIntervalSpin.Value))
+    else if Assigned(GChaos) then
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', GChaos.AutoCamWatchIntervalSec)
+    else
+      Ini.WriteInteger('Webcam', 'AutoWatchSec', 60);
+    {   - Paket B: Piper speaker id round-trip (multi-speaker voices);
+       explicit branches instead of IfThen keep this free of the
+       Math/StrUtils overload ambiguity, and a missing spin falls back to
+       the avatar's live value so a panel rebuild cannot lose the pick. }
+    if FSpeakerSpin <> nil then
+      Ini.WriteInteger('AI', 'PiperSpeakerId', Round(FSpeakerSpin.Value))
+    else if Assigned(GChaos) then
+      Ini.WriteInteger('AI', 'PiperSpeakerId', GChaos.VoiceSpeakerId)
+    else
+      Ini.WriteInteger('AI', 'PiperSpeakerId', 0);
+    if FSystemPromptEdit <> nil then
+      { TMemo keeps real line breaks; TMemIniFile.WriteString would put RAW
+        CR/LF into the .ini and corrupt the file on the next read. Escape
+        to a literal '\n' token (round-tripped in LoadAiSettings). }
+      Ini.WriteString('AI', 'SystemPrompt', StringReplace(FSystemPromptEdit.Text, sLineBreak, '\n', [rfReplaceAll]));
+    Ini.UpdateFile;
+  finally
+    Ini.Free;
+  end;
+end;
+
+function TForm2.SelectedVoskDir: string;
+begin
+  { Current Vosk pick: the FULL path behind the combo's short display name,
+    or '' when nothing is chosen (STT simply stays off). }
+  Result := PathForComboIndex(FVoskCombo, FVoskPaths);
+end;
+
+function TForm2.SelectedPiperVoice: string;
+begin
+  { Current piper voice pick: the FULL path (folder or .onnx file) behind
+    the combo's short display name. }
+  Result := PathForComboIndex(FPiperCombo, FPiperPaths);
+end;
+
+procedure TForm2.ApplyAiSettingsToChaos;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { AI client on demand - INDEPENDENT of both voice toggles: text chat works
+    with the whole audio stack off. }
+  GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  {   - keep the failover notification wired after every (re)creation
+    of the client: EnsureAIClient may have created a fresh instance whose
+    OnPresetChanged is nil until this line runs. }
+  if GChaos.AIClient <> nil then
+    GChaos.AIClient.OnPresetChanged := NotifyAiPresetChanged;
+  {   - LLM master switch onto the avatar: False makes AskAI drop
+    chat requests (offline demos, no HTTP-429 quota noise) while voice /
+    direct speak keep working. }
+  GChaos.AiEnabled := (FAiEnableCheck <> nil) and FAiEnableCheck.IsChecked;
+  { Split activation: TTS and STT are handed to the avatar separately, so
+    each side lives/dies alone (TTS-only = engine + voice, no mic; STT-only =
+    mic + Vosk, answers as text + gestures). }
+  GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
+  GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
+  {   - configurable wake word onto the avatar (Voice tab): the edit / the
+    checkbox ARE the live source, the property write takes effect on the
+    next recognized utterance (no rebuild); a missing control (panel not
+    built yet / rebuild) falls back to the avatar's current value. }
+  if FWakeWordEdit <> nil then
+    GChaos.WakeWord := FWakeWordEdit.Text;
+  if FWakeWordAlwaysCheck <> nil then
+    GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
+  if FTtsEnableCheck.IsChecked or FSttEnableCheck.IsChecked then
+    { Hand the LIVE model picks over so the pipeline loads exactly what the
+      combos show (empty picks degrade to text chat + SAPI TTS). The heavy
+      ONNX load runs in the background task: the avatar keeps forming /
+      idling on the render thread while the model loads; "Piper TTS ready"
+      lands in the debug log from there. }
+    GChaos.ActivatePendingVoiceAsync(SelectedVoskDir, SelectedPiperVoice);
+  {   - Paket B: the stored speaker id rides along into the avatar BEFORE
+    the async voice load so the pipeline build picks it up, and the live
+    value lands on an already-running pipeline (a voice switch re-clamps
+    through SyncSpeakerRange once the new model is up). }
+  if FSpeakerSpin <> nil then
+    GChaos.VoiceSpeakerId := Round(FSpeakerSpin.Value)
+  else
+    GChaos.VoiceSpeakerId := 0;
+  { OBS lip-sync mode mirrors the pipeline live when it exists. }
+  if GChaos.VoicePipeline <> nil then
+    GChaos.VoicePipeline.MicLipSyncOnly := FMicLipSyncCheck.IsChecked;
+  {   - webcam: face follow / auto glance state from ai.ini onto the avatar
+    (the host's countdown timer reads AutoCamWatch* every second). Face
+    follow ON from a previous session also STARTS the camera right here -
+    the startup pass runs ~2.6 s after form creation, so the driver open
+    never competes with the mesh restore. A failed start (camera busy /
+    absent) leaves the checkbox on and logs the reason - the user retries
+    with one click. }
+  if GChaos.Webcam <> nil then
+  begin
+    GChaos.Webcam.FaceFollowEnabled := (FCamFaceFollowCheck <> nil) and FCamFaceFollowCheck.IsChecked;
+    {   - startup restore: the camera START runs on a background thread (a
+      cold driver open takes 0.5-2 s - the panel would visibly freeze if
+      ApplyAiSettingsToChaos blocked on it, and this method runs on EVERY
+      panel show / voice toggle, not only once at startup). The session
+      bracket lets the avatar's destructor wait for the open before it
+      frees the module; a failed start is logged for the retry click. }
+    if GChaos.Webcam.FaceFollowEnabled and (not GChaos.Webcam.Running) then
+    begin
+      GChaos.AppendDebugLog('Webcam face follow restored - starting camera in the background');
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Cam: TYutaniWebcam;
+        begin
+          Cam := nil;
+          if (GChaos <> nil) and (GChaos.Webcam <> nil) then
+            Cam := GChaos.Webcam;
+          if (Cam = nil) or (not Cam.BeginSession) then
+            Exit;
+          try
+            if Cam.FaceFollowEnabled and (not Cam.Running) then
+              if not Cam.Start(0) then
+                GChaos.AppendDebugLog('Webcam face follow: camera start failed - ' + Cam.LastStatus);
+          finally
+            Cam.EndSession;
+          end;
+        end).Start;
+    end;
+  end;
+  GChaos.AutoCamWatchEnabled := (FCamAutoWatchCheck <> nil) and FCamAutoWatchCheck.IsChecked;
+  if FCamIntervalSpin <> nil then
+    GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value)
+  else
+    GChaos.AutoCamWatchIntervalSec := 60;
+  {   - Paket B: clamp the spin against the CURRENT pipeline state - with
+    no pipeline up (both toggles off) the range stays wide, with one up it
+    reflects the loaded voice's num_speakers. }
+  SyncSpeakerRange;
+end;
+
+procedure TForm2.OnTtsEnableToggle(Sender: TObject);
+begin
+  { GUARD: skip the echo storm while LoadAiSettings fills the controls. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnSttEnableToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnMicLipSyncToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) and (GChaos.VoicePipeline <> nil) then
+    GChaos.VoicePipeline.MicLipSyncOnly := FMicLipSyncCheck.IsChecked;
+end;
+
+procedure TForm2.OnAiEnableToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle - the load pass re-checks the box from
+    ai.ini and must not re-save the file mid-load. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  { Straight onto the avatar: AskAI gates on AiEnabled, so unchecking
+    immediately silences the LLM (no 429 noise on offline demos) while
+    TTS / Direct Speak keep working untouched. }
+  if Assigned(GChaos) then
+    GChaos.AiEnabled := FAiEnableCheck.IsChecked;
+end;
+
+{==============================================================================
+    Webcam section handlers (AI tab)
+==============================================================================}
+procedure TForm2.OnCamFaceFollowToggle(Sender: TObject);
+var
+  Cam: TYutaniWebcam;
+begin
+  { GUARD: the load pass re-checks the box from ai.ini and must not re-save
+    the file mid-load (same pattern as the voice / LLM toggles). }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if not Assigned(GChaos) then
+    Exit;
+  Cam := GChaos.Webcam;
+  if Cam = nil then
+    Exit;
+  Cam.FaceFollowEnabled := FCamFaceFollowCheck.IsChecked;
+  if FCamFaceFollowCheck.IsChecked then
+  begin
+    { Start streaming on demand - ON A BACKGROUND THREAD (a cold driver
+      open takes 0.5-2 s, the checkbox click must not freeze the panel).
+      The hidden 1x1 capture window opens the driver on its own worker
+      thread; the render thread's gaze layer picks the face up through the
+      tracking snapshot automatically. A failed start (no camera / device
+      locked) is reported on the status label + debug log and the checkbox
+      stays checked - a retry is one click once the camera is free. }
+    if not Cam.Running then
+    begin
+      if FCamStatusLbl <> nil then
+        FCamStatusLbl.Text := 'Webcam: starting...';
+      GChaos.AppendDebugLog('Webcam face follow on - starting camera in the background');
+      TThread.CreateAnonymousThread(
+        procedure
+        var
+          Started: Boolean;
+          Status: string;
+        begin
+          Started := False;
+          Status := '';
+          if Cam.BeginSession then
+          try
+            if (not Cam.Running) and Cam.FaceFollowEnabled then
+            begin
+              Started := Cam.Start(0);
+              Status := Cam.LastStatus;
+            end;
+          finally
+            Cam.EndSession;
+          end;
+          TThread.Queue(nil,
+            procedure
+            begin
+              if Application.Terminated or (Form2 = nil) or (FCamStatusLbl = nil) then
+                Exit;
+              if Started then
+                FCamStatusLbl.Text := 'Webcam: starting...'
+              else
+                FCamStatusLbl.Text := 'Webcam: start failed - ' + Status;
+              if (GChaos <> nil) and (Status <> '') then
+              begin
+                if Started then
+                  GChaos.AppendDebugLog('Webcam face follow: camera start OK - tracking at 160x120')
+                else
+                  GChaos.AppendDebugLog('Webcam face follow: camera start FAILED - ' + Status);
+              end;
+            end);
+        end).Start;
+    end;
+  end
+  else
+  begin
+    { Follow off: stop the camera again (auto-glance probes it on demand
+      when its interval fires) so the LED goes dark immediately. Stop is
+      thread-safe and joins the worker; on a dead camera it is a no-op. }
+    Cam.Stop;
+    GChaos.AppendDebugLog('Webcam face follow off - camera stopped');
+    if FCamStatusLbl <> nil then
+      FCamStatusLbl.Text := 'Webcam: off';
+  end;
+end;
+
+procedure TForm2.OnCamAutoWatchToggle(Sender: TObject);
+begin
+  { GUARD as above. The countdown itself lives on the host form (Unit1's
+    one-second timer); the avatar's AutoCamWatch* properties are the shared
+    state this writes - the timer re-arms within one tick of the change. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+    GChaos.AutoCamWatchEnabled := FCamAutoWatchCheck.IsChecked;
+end;
+
+procedure TForm2.OnCamIntervalSpinChange(Sender: TObject);
+begin
+  { GUARD as above. Spin values clamp inside the avatar property (15..300);
+    the TSpinBox Min/Max keep the control itself in range already. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) and (FCamIntervalSpin <> nil) then
+    GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value);
+end;
+
+procedure TForm2.OnTestCamSnap(Sender: TObject);
+var
+  Cam: TYutaniWebcam;
+begin
+  { One-shot snapshot test: the capture (start -> one fresh frame -> stop,
+    up to ~3.5 s on a cold driver) runs on a background thread so the panel
+    never freezes; the result text is queued back to the MAIN thread. The
+    test is purely LOCAL - nothing is sent to the AI, no quota is spent.
+    The worker thread only touches the locally captured Cam reference
+    (session-bracketed, so the avatar's destructor waits for it) and the
+    queue closure reads the captured result strings + guards on the
+    GChaos global - never form fields from the worker thread. }
+  if not Assigned(GChaos) then
+    Exit;
+  Cam := GChaos.Webcam;
+  if Cam = nil then
+    Exit;
+  if FCamStatusLbl <> nil then
+    FCamStatusLbl.Text := 'Webcam: capturing test snap...';
+  GChaos.AppendDebugLog('Test Cam Snap pressed - on-demand snapshot (camera blinks on)');
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Img, Status: string;
+      KB: Double;
+    begin
+      Img := '';
+      Status := '';
+      { Outer session bracket: the avatar's destructor waits for this block
+        (CaptureFrameBase64 brackets itself, nesting just counts twice). }
+      if Cam.BeginSession then
+      try
+        Img := Cam.CaptureFrameBase64(640);
+        Status := Cam.LastStatus;
+      finally
+        Cam.EndSession;
+      end;
+      TThread.Queue(nil,
+        procedure
+        begin
+          if Application.Terminated or (Form2 = nil) or (FCamStatusLbl = nil) then
+            Exit;
+          if Img <> '' then
+          begin
+            { The data-URL overhead (~33%) is subtracted for a rough JPEG
+              size readout: (len - 23 header) * 3/4. }
+            KB := (Length(Img) - 23) * 0.75 / 1024.0;
+            FCamStatusLbl.Text := Format('Webcam: snap OK - %.1f KB JPEG (data URL)', [KB]);
+            if GChaos <> nil then
+              GChaos.AppendDebugLog(Format('Test Cam Snap: %.1f KB JPEG captured', [KB]));
+          end
+          else
+          begin
+            FCamStatusLbl.Text := 'Webcam: snap failed - ' + Status;
+            if GChaos <> nil then
+              GChaos.AppendDebugLog('Test Cam Snap FAILED - ' + Status);
+          end;
+        end);
+    end).Start;
+end;
+
+
+{==============================================================================
+    - AI provider presets + automatic 429 failover (AI & Voice tab)
+==============================================================================}
+
+procedure TForm2.RefreshAiPresetCombo;
+var
+  I: Integer;
+  P: TYutaniAiPreset;
+begin
+  { Refill from the client's preset ring. FLoadingPresets suppresses the
+    combo's OnChange while the items / selection are assigned - those are
+    programmatic writes, not user picks. Entry text: 'Name - Model' (the
+    model is what distinguishes two presets on the same provider); every
+    entry carries its ring index in Items.Objects so handler lookups stay
+    stable even while the client's ActivePresetIndex changes. }
+  if (FAiPresetCombo = nil) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  FLoadingPresets := True;
+  try
+    FAiPresetCombo.Clear;
+    FAiPresetCombo.Items.BeginUpdate;
+    try
+      for I := 0 to GChaos.AIClient.PresetCount - 1 do
+      begin
+        P := GChaos.AIClient.GetPreset(I);
+        if not P.Enabled then
+          Continue;
+        if P.Model <> '' then
+          FAiPresetCombo.Items.AddObject(P.Name + ' - ' + P.Model, TObject(I))
+        else
+          FAiPresetCombo.Items.AddObject(P.Name, TObject(I));
+      end;
+    finally
+      FAiPresetCombo.Items.EndUpdate;
+    end;
+    { Select the active preset: the combo holds only ENABLED entries, so a
+      disabled active preset simply has no row - ItemIndex stays -1 and the
+      next manual pick takes over. }
+    for I := 0 to FAiPresetCombo.Items.Count - 1 do
+      if Integer(FAiPresetCombo.Items.Objects[I]) = GChaos.AIClient.ActivePresetIndex then
+      begin
+        FAiPresetCombo.ItemIndex := I;
+        Break;
+      end;
+  finally
+    FLoadingPresets := False;
+  end;
+end;
+
+procedure TForm2.LoadAiPresets;
+begin
+  { Startup pass: the client loads its preset ring from ai.ini (migration
+    of the legacy [AI] endpoint + the six default templates included) and
+    the combo mirrors it. The endpoint edits follow in LoadAiSettings - it
+    runs with FLoadingAiSettings already set, and its EnsureAIClient call
+    below re-applies whatever preset the client activated. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  GChaos.AIClient.LoadPresets(GetAiIniPath);
+  { Failover flag mirrors the loaded ini value into the checkbox (guard
+    set: the assignment fires OnAutoFailoverToggle, which would otherwise
+    re-save mid-load). }
+  FLoadingPresets := True;
+  try
+    if FAutoFailoverCheck <> nil then
+      FAutoFailoverCheck.IsChecked := GChaos.AIClient.AutoFailover;
+  finally
+    FLoadingPresets := False;
+  end;
+  RefreshAiPresetCombo;
+end;
+
+procedure TForm2.OnAiPresetComboChange(Sender: TObject);
+var
+  RingIndex: Integer;
+begin
+  { GUARD: the fill pass in RefreshAiPresetCombo assigns ItemIndex
+    programmatically - not a user pick, nothing to apply or save. }
+  if FLoadingPresets or FLoadingAiSettings then
+    Exit;
+  if (FAiPresetCombo.ItemIndex < 0) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  { Ring index from the row's Objects slot (the combo shows enabled
+    presets only, its ItemIndex is NOT the ring index). Activating pushes
+    BaseURL / key / model into the live client AND the endpoint edits
+    below - the edits are the active preset's view. }
+  RingIndex := Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex]);
+  if GChaos.AIClient.ActivatePreset(RingIndex) then
+  begin
+    FLoadingAiSettings := True;
+    try
+      FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+      FModelEdit.Text := GChaos.AIClient.Model;
+      FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+    finally
+      FLoadingAiSettings := False;
+    end;
+    { Persist the new active index right away: a crash before the next
+      SaveAiSettings must not lose the switch. }
+    if GChaos.AIClient <> nil then
+      GChaos.AIClient.SavePresets(GetAiIniPath);
+    SaveAiSettings;
+  end;
+end;
+
+procedure TForm2.OnSavePresetClick(Sender: TObject);
+begin
+  { Save Preset: the endpoint edits overwrite the selected preset; the
+    ini follows immediately. No combo rebuild needed - name and model may
+    have changed though, so refresh for the label. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if (FAiPresetCombo.ItemIndex >= 0) and
+     GChaos.AIClient.SavePresetFromCurrent(Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex])) then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+  end;
+end;
+
+procedure TForm2.OnNewPresetClick(Sender: TObject);
+begin
+  { New: a preset cloned from the endpoint edits (the user typically edits
+    URL / key / model first, then presses New to keep the previous preset
+    intact). The fresh entry becomes active; combo + ini follow. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if GChaos.AIClient.AddPresetFromCurrent >= 0 then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+  end;
+end;
+
+procedure TForm2.OnDeletePresetClick(Sender: TObject);
+var
+  RingIndex: Integer;
+begin
+  { Delete: removes the selected preset from the ring; the client keeps
+    the endpoint valid (next usable preset becomes active). Combo + ini
+    follow; the endpoint edits refresh through the change notification. }
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  if FAiPresetCombo.ItemIndex < 0 then
+    Exit;
+  RingIndex := Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex]);
+  if GChaos.AIClient.DeletePreset(RingIndex) then
+  begin
+    GChaos.AIClient.SavePresets(GetAiIniPath);
+    RefreshAiPresetCombo;
+    { The edits mirror whatever preset the client switched to (or the
+      untouched endpoint when the deleted one was not active). }
+    FLoadingAiSettings := True;
+    try
+      FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+      FModelEdit.Text := GChaos.AIClient.Model;
+      FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+    finally
+      FLoadingAiSettings := False;
+    end;
+  end;
+end;
+
+procedure TForm2.OnAutoFailoverToggle(Sender: TObject);
+begin
+  { GUARD: LoadAiPresets assigns the checkbox from the ini - not a user
+    toggle. }
+  if FLoadingPresets or FLoadingAiSettings then
+    Exit;
+  if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  GChaos.AIClient.AutoFailover := FAutoFailoverCheck.IsChecked;
+  GChaos.AIClient.SavePresets(GetAiIniPath);
+end;
+
+procedure TForm2.NotifyAiPresetChanged(Sender: TObject; APresetIndex: Integer; const APresetName: string);
+begin
+  { Client callback after an AUTOMATIC failover switch (queued on the main
+    thread by the client): combo selection + endpoint edits follow the new
+    active preset, and the status label tells the user WHY the provider
+    changed (quota exhausted on the previous one). }
+  if (FAiPresetCombo = nil) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  RefreshAiPresetCombo;
+  FLoadingAiSettings := True;
+  try
+    FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
+    FModelEdit.Text := GChaos.AIClient.Model;
+    FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+  finally
+    FLoadingAiSettings := False;
+  end;
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Quota limit hit - switched to preset: ' + APresetName;
+end;
+
+procedure TForm2.OnVoskComboChange(Sender: TObject);
+begin
+  { GUARD: combo selections change while the INI pick is re-selected during
+    the load - those are not user picks. }
+  if FLoadingAiSettings then
+    Exit;
+  { Model picks are applied immediately: store AND re-apply, so a Vosk
+    model switch in the combo reaches the avatar without waiting for the
+    next activation (ApplyAiSettingsToChaos hands the new pick to
+    ActivatePendingVoice / the live pipeline). }
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnPiperComboChange(Sender: TObject);
+begin
+  { GUARD: see OnVoskComboChange. }
+  if FLoadingAiSettings then
+    Exit;
+  { Same immediate re-apply for the piper voice pick. }
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+  {   - Paket B: a DIFFERENT voice may carry a different speaker count -
+    re-clamp the spin range right after the new model went live (the
+    pipeline re-resolves the .onnx.json during the apply). }
+  SyncSpeakerRange;
+end;
+
+procedure TForm2.SyncSpeakerRange;
+var
+  Count: Integer;
+begin
+  {   - Paket B: clamps the Speaker ID spin box to the LOADED piper voice's
+    real range - GChaos.VoiceSpeakerCount reads the pipeline's num_speakers
+    (from the .onnx.json sidecar; 1 while no pipeline exists / the voice
+    has no sidecar, in which case Max stays the wide 99 so a JSON-less
+    multi-speaker model remains manually settable). Max(Count - 1, 99)
+    deliberately NEVER shrinks below 99: a single-speaker voice pins the
+    value to 0 on write anyway (the avatar clamps), so shrinking the UI
+    range would only lock the user out of ids a later voice offers. The
+    current value is pulled back into range (and pushed live if it moved).
+    Called from the 400 ms status timer (catches the async voice load) and
+    after every voice re-apply - writes ONLY when something actually moved,
+    so a steady state costs two integer compares. }
+  if (FSpeakerSpin = nil) or (GChaos = nil) then
+    Exit;
+  Count := GChaos.VoiceSpeakerCount;
+  if Count > 1 then
+  begin
+    if FSpeakerSpin.Max <> Count - 1 then
+      FSpeakerSpin.Max := Count - 1;
+  end
+  else if FSpeakerSpin.Max <> 99 then
+    FSpeakerSpin.Max := 99;
+  if FSpeakerSpin.Value > FSpeakerSpin.Max then
+    FSpeakerSpin.Value := FSpeakerSpin.Max;
+  { Mirror the live id (an out-of-range stored value clamps in the avatar,
+    the spin shows what actually plays) - writing the SAME value back
+    would fire OnChange and hit ai.ini; guard with a real comparison. }
+  if (GChaos.VoiceSpeakerId >= 0) and
+     (Round(FSpeakerSpin.Value) <> GChaos.VoiceSpeakerId) and
+     (GChaos.VoiceSpeakerId <= FSpeakerSpin.Max) then
+    FSpeakerSpin.Value := GChaos.VoiceSpeakerId;
+end;
+
+procedure TForm2.OnSpeakerSpinChange(Sender: TObject);
+begin
+  {   - Paket B: live write-through - the avatar forwards the id straight
+    into the running pipeline (next utterance speaks with the new persona,
+    no rebuild) and keeps it for the next pipeline build. The INI save is
+    guard-aware exactly like the other AI controls so LoadAiSettings' fill
+    cannot overwrite ai.ini with defaults. }
+  if FLoadingAiSettings then
+    Exit;
+  if GChaos <> nil then
+    GChaos.VoiceSpeakerId := Round(FSpeakerSpin.Value);
+  SaveAiSettings;
+end;
+
+procedure TForm2.OnBrowseVosk(Sender: TObject);
+var
+  Dir: string;
+begin
+  { Manual folder pick: ANY path / language works (the INI stores it, the
+    pipeline loads it), independent of the auto-scan folders. The combo
+    shows the short folder name, the parallel array keeps the full path. }
+  Dir := '';
+  if SelectDirectory('Select Vosk model folder', ExtractFilePath(ParamStr(0)), Dir) then
+  begin
+    SelectModelEntry(FVoskCombo, FVoskPaths, Dir);
+    SaveAiSettings;
+    ApplyAiSettingsToChaos;
+  end;
+end;
+
+procedure TForm2.OnBrowsePiper(Sender: TObject);
+var
+  Dir: string;
+begin
+  Dir := '';
+  if SelectDirectory('Select Piper voice folder (or .onnx parent)', ExtractFilePath(ParamStr(0)), Dir) then
+  begin
+    SelectModelEntry(FPiperCombo, FPiperPaths, Dir);
+    SaveAiSettings;
+    ApplyAiSettingsToChaos;
+  end;
+end;
+
+procedure TForm2.OnReloadModels(Sender: TObject);
+var
+  VoskSel, PiperSel: string;
+begin
+  { Keep the current picks across the re-scan. }
+  VoskSel := SelectedVoskDir;
+  PiperSel := SelectedPiperVoice;
+  FillModelCombos;
+  { Re-select the previously picked full paths (re-added on top when the
+    re-scan no longer lists them - e.g. an external drive vanished and the
+    pick should still survive in the INI). }
+  if (VoskSel <> '') and (DirectoryExists(VoskSel)) then
+    SelectModelEntry(FVoskCombo, FVoskPaths, VoskSel);
+  if (PiperSel <> '') and ((DirectoryExists(PiperSel)) or FileExists(PiperSel)) then
+    SelectModelEntry(FPiperCombo, FPiperPaths, PiperSel);
+end;
+
+procedure TForm2.OnDownloadVoskModels(Sender: TObject);
+begin
+  { Exact official Vosk model download page (alphacephei.com/vosk/models
+    lists every model archive). ShellExecute with 'open' launches the
+    default browser. }
+  ShellExecute(0, 'open', 'https://alphacephei.com/vosk/models', nil, nil, SW_SHOWNORMAL);
+end;
+
+procedure TForm2.OnDownloadPiperVoices(Sender: TObject);
+begin
+  { Exact official sherpa-onnx TTS model release page: the tts-models tag
+    on the k2-fsa/sherpa-onnx GitHub repository hosts the piper voice
+    archives (vits-piper-* folders) the auto-scan expects. }
+  ShellExecute(0, 'open', 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models', nil, nil, SW_SHOWNORMAL);
+end;
+
+{  : OnDownloadSherpaDlls is gone with its button - the
+  sherpa-onnx DLLs ship inside the release, nothing to fetch. }
+
+procedure TForm2.OnAskSend(Sender: TObject);
+begin
+  { Persist the endpoint fields before the request leaves the app: the
+    user may have typed a new Base URL / Model / Key straight into the
+    edits and pressed Enter or Send - without this save a crash or panel
+    close right after the request would lose the freshly typed config. }
+  if FVoskCombo <> nil then
+    SaveAiSettings;
+  if not Assigned(GChaos) then
+    Exit;
+  if Trim(FAskEdit.Text) = '' then
+    Exit;
+  { Works with or without voice: AskAI configures the client on demand. }
+  GChaos.AskAI(FAskEdit.Text);
+  FAskEdit.Text := '';
+end;
+
+procedure TForm2.OnAskKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+begin
+  { Enter sends the question; the key is consumed so no stray
+    newline/whitespace lands in the single-line edit. Only vkReturn is
+    checked - vkEnter does not exist on every FMX platform version, which
+    broke compilation (undefined identifier). }
+  if Key = vkReturn then
+  begin
+    Key := 0;
+    OnAskSend(Self);
+  end;
+end;
+
+procedure TForm2.OnTestTts(Sender: TObject);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  { Speaks a fixed sample through piper / SAPI so the voice chain is
+    testable without any AI round-trip. SpeakVoice logs the call into the
+    debug log, so a missing audio shows up in the Info / Debug tab. }
+  GChaos.SpeakVoice('Hello World');
+end;
+
+{==============================================================================
+  Direct Speak (Bypass LLM)
+==============================================================================}
+procedure TForm2.DoDirectSpeak(const AText: string);
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  if Trim(AText) = '' then
+    Exit;
+  { Straight into the avatar's voice - piper / GLaDOS when the pipeline is
+    up, SAPI fallback otherwise. SpeakVoice routes through
+    FVoicePipeline.Say, so the SAME machinery the AI answers use drives
+    this: lip-sync / speech forcefield pulse (uMouthOpen + the speech glow
+    term in the holo shader) automatically follow the voice's rhythm - no
+    LLM, no API key, no AI request. The call lands in the debug log like
+    every other speak trigger. }
+  GChaos.SpeakVoice(AText);
+  { Status feedback on the same label the AI flow uses, so a demo click is
+    visibly acknowledged even before the first syllable. }
+  if FStatusLabel <> nil then
+    FStatusLabel.Text := 'Status: Speaking (direct)';
+end;
+
+procedure TForm2.OnDirectSpeak(Sender: TObject);
+begin
+  if FDirectSpeakEdit = nil then
+    Exit;
+  { TMemo text may carry line breaks / trailing newline from Enter
+  handling - the pipeline wants one clean sentence, Trim strips the
+  breaks while keeping inner punctuation untouched. }
+  DoDirectSpeak(FDirectSpeakEdit.Text);
+end;
+
+procedure TForm2.OnDirectSpeakKeyDown(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+begin
+  { Enter speaks the memo's text right away; the key is consumed so no
+    stray newline lands in the multi-line memo. Ctrl+Enter inserts a
+    REAL line break for multi-sentence drafts instead (Shift check
+    keeps plain Enter as the speak trigger). Only vkReturn is checked -
+    vkEnter does not exist on every FMX platform version (same pattern
+    as OnAskKeyDown). }
+  if (Key = vkReturn) and not (ssCtrl in Shift) then
+  begin
+    Key := 0;
+    OnDirectSpeak(Self);
+  end;
+end;
+
+{  : the six OnPreset* implementations are gone together with their
+  buttons - the Auto Demo Loop's DEMO_LOOP_LINES pool serves the same
+  instant-demo purpose. OnPresetGpu (BuildGpuStatsLine user) stays: the
+  LIVE TEST row in the AI & Voice tab keeps its GPU stats sentence. }
+
+procedure TForm2.OnDirectStop(Sender: TObject);
+begin
+  { Stop asks the avatar's voice pipeline to halt: no in-flight model
+    load is cancelled (background setup finishes harmlessly), but the
+    speaking status resets and the avatar's mouth closes. Guarded
+    against a missing avatar so the tab never dereferences nil. }
+  if not Assigned(GChaos) then
+    Exit;
+  GChaos.StopSpeaking;
+end;
+
+procedure TForm2.OnDemoLoopToggle(Sender: TObject);
+begin
+  { Auto demo loop: the checkbox owns the timer's Enabled state; the
+    timer itself is created once with the panel and only fires while
+    the box is ticked, so unchecking stops future demos mid-cycle
+    without touching the current sentence. }
+  if FDemoLoopTimer <> nil then
+    FDemoLoopTimer.Enabled := (FDemoLoopCheck <> nil) and FDemoLoopCheck.IsChecked;
+  if FDemoLoopCheck.IsChecked then
+    OnDemoLoopTick(nil);
+end;
+
+procedure TForm2.OnDemoLoopTick(Sender: TObject);
+begin
+  { Every 8 seconds one random line from the internal GLaDOS / sci-fi
+    list - ideal for video recordings without any cloud LLM. The pick
+    is a plain Random() draw; InitInheritedPick kept FMX's random
+    seeding. }
+  if not Assigned(GChaos) then
+    Exit;
+  DoDirectSpeak(DEMO_LOOP_LINES[Random(Length(DEMO_LOOP_LINES))]);
+end;
+
+procedure TForm2.OnRotReset(Sender: TObject);
+begin
+  { Zeroes all six rotation axes on the avatar (each property setter
+    retargets the live SSBO), then mirrors the six tracks through the
+    normal sync so tracks, labels and avatar agree on 0 degrees. }
+  if not Assigned(GChaos) then
+    Exit;
+  GChaos.HeadRotX := 0;
+  GChaos.HeadRotY := 0;
+  GChaos.HeadRotZ := 0;
+  GChaos.CoreRotX := 0;
+  GChaos.CoreRotY := 0;
+  GChaos.CoreRotZ := 0;
+  SyncControlsFromChaos;
+end;
+
+function TForm2.BuildGpuStatsLine: string;
+var
+  GpuName: string;
+  Particles: Cardinal;
+begin
+  { Live values from the avatar: the detected GPU renderer (detection runs
+    at the first GL frame) and the particle count actually on the GPU right
+    now. Both fall back to neutral wording while detection has not landed
+    yet, so the preset never speaks an empty or broken sentence.
+     : its last caller (the Direct Speak preset button) is gone; the
+    function stays as the panel's live-stats sentence builder for future
+    callers - dead-code-clean would lose the neutral-fallback wording. }
+  GpuName := '';
+  Particles := 0;
+  if Assigned(GChaos) then
+  begin
+    GpuName := GChaos.GpuRendererName;
+    Particles := GChaos.ParticleCount;
+    { Count not yet materialized (detection / first frame pending): the
+      budget is the configured figure the cloud will reach, still a live
+      value - never a hard-coded demo number. Inside the same
+      Assigned(GChaos) scope, so a missing avatar degrades to zero below. }
+    if Particles = 0 then
+      Particles := GChaos.ParticleBudget;
+  end;
+  if (GpuName = '') or (GpuName = 'unknown') then
+    GpuName := 'your graphics card';
+  Result := Format('Currently running %d particles on %s.', [Integer(Particles), GpuName]);
+end;
+
+procedure TForm2.OnTestTtsMouth(Sender: TObject);
+begin
+  { Short, punchy test sentence: enough syllables to open the lips a few
+    times (plosives), short enough to re-fire while dragging a slider.
+    SpeakVoice routes through the same pipeline the AI answers use, so
+    the mouth forcefield reacts exactly as it will in real speech. }
+  if not Assigned(GChaos) then
+    Exit;
+  GChaos.SpeakVoice('Testing mouth movement. One, two, three.');
+end;
+
+procedure TForm2.OnAiSettingChange(Sender: TObject);
+begin
+  { GUARD: LoadAiSettings assigns the edit .Text values below - those are
+    programmatic writes, not user typing; without the guard each assignment
+    would fire this handler and SaveAiSettings (with partly stale controls). }
+  if FLoadingAiSettings then
+    Exit;
+  { Endpoint / prompt edits: persist and push into the live client. Fired
+    per keystroke through BOTH events - OnChange (classic, fires on focus
+    loss / programmatic change) and OnTyping (per keystroke on desktop FMX)
+    - so every intermediate state lands in ai.ini immediately; a tray quit
+    mid-typing cannot lose the config. The INI write is cheap enough. }
+  SaveAiSettings;
+  if Assigned(GChaos) then
+    GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  { Wake word edit / always-checkbox ride the same generic path: the comma
+    list (or '' = filter off) and the flag go live per keystroke / click,
+    the next recognized utterance is already gated by them. EnsureAIClient
+    above is idempotent, so the per-keystroke call stays cheap. }
+  if Assigned(GChaos) then
+  begin
+    if FWakeWordEdit <> nil then
+      GChaos.WakeWord := FWakeWordEdit.Text;
+    if FWakeWordAlwaysCheck <> nil then
+      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
+  end;
+end;
+
+procedure TForm2.OnAiKeyUp(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
+begin
+  { Copy-paste net: FMX OnTyping does not fire for clipboard inserts, so
+    the pasted value could sit in the edit for minutes without reaching
+    ai.ini. OnKeyUp catches those (a paste releases Ctrl+V = two key-ups)
+    and reuses the same persist + push path. Guard mirrors
+    OnAiSettingChange. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+    GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  { Same live push for pasted wake-word text (the paste is exactly the case
+    OnKeyUp exists for). }
+  if Assigned(GChaos) then
+  begin
+    if FWakeWordEdit <> nil then
+      GChaos.WakeWord := FWakeWordEdit.Text;
+    if FWakeWordAlwaysCheck <> nil then
+      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
+  end;
+end;
+
+procedure TForm2.OnCopyDebugLog(Sender: TObject);
+var
+  Svc: IFMXClipboardService;
+begin
+  { Copies the memo text to the clipboard (bug reports / sharing). Goes
+    through the platform clipboard service - TClipboard / memo methods are
+    kept out so it also works headless of any edit focus. Nil-safe on
+    platforms without a clipboard service. }
+  if (FDebugMemo = nil) or (FDebugMemo.Text = '') then
+    Exit;
+  if TPlatformServices.Current.SupportsPlatformService(IFMXClipboardService, Svc) then
+    Svc.SetClipboard(FDebugMemo.Text);
+end;
+
+procedure TForm2.OnClearDebugLog(Sender: TObject);
+begin
+  { Clears the mirror AND asks the avatar to reset its ring buffer (the
+    serial changes, so the next timer tick re-syncs the memo). }
+  if FDebugMemo <> nil then
+    FDebugMemo.Text := '';
+  if Assigned(GChaos) then
+    GChaos.ClearDebugLog;
+  FLastLogSerial := -1;
+end;
+
+end.
+
