@@ -34,13 +34,14 @@
 interface
 
 uses
-  Winapi.Windows, Winapi.ShellAPI, Winapi.WinSock2, System.SysUtils, System.Types,
-  System.Classes, System.Math, System.Math.Vectors, System.UITypes, System.SyncObjs,
-  System.IniFiles, System.IOUtils, System.Generics.Collections, System.Threading,
-  System.StrUtils, System.JSON, FMX.Types, FMX.Controls, FMX.Graphics, FMX.Forms,
-  FMX.Platform.Win, FMX.Skia, System.Skia, uSkiaCustomThreadedBase,
-  uSkiaAliveHighlighter, Yutani.MeshLoader, Yutani.PhotoTo3D, Yutani.AI.Client,
-  Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam;
+  Winapi.Windows, Winapi.ShellAPI, Winapi.WinSock2, System.SysUtils,
+  System.Types, System.Classes, System.Math, System.Math.Vectors, System.UITypes,
+  System.SyncObjs, System.IniFiles, System.IOUtils, System.Generics.Collections,
+  System.Threading, System.StrUtils, System.JSON, FMX.Types, FMX.Controls,
+  FMX.Graphics, FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia,
+  uSkiaCustomThreadedBase, uSkiaAliveHighlighter, Yutani.MeshLoader,
+  Yutani.PhotoTo3D, Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo,
+  Yutani.SystemSenses, Yutani.Webcam;
 
 const
   CHAOS_WIDTH = 236;
@@ -179,6 +180,7 @@ type
     shader branches): hsDarkmode = bioluminescent dark surface with the
     full HDR glow kept for eyes / inner core / speech, hsCartoon =
     cel-shaded quantized lighting with an ink outline at grazing edges. }
+
   THoloStyle = (hsHologram, hsAndroidCircuit, hsCyberMatrix, hsBlueprint, hsSolid, hsDarkmode, hsCartoon);
   { Selectable touch effect style. The Ord values map 1:1 onto the
     uTouchEffectStyle values the holo shader branches on:
@@ -186,9 +188,11 @@ type
     1 = Glow (no displacement, brightness lift inside the touch radius),
     2 = ColorFade (no displacement, colour blend into TouchEffectColor),
     3 = Ripple (soft concentric sine wave, Z displacement + shimmer). }
+
   TChaosTouchEffectStyle = (tesForcefield, tesGlow, tesColorFade, tesRipple);
   { Active particle source. The depth-map face is the legacy path; mesh,
     photo and hybrid route through the holo shader. }
+
   TChaosSource = (srcDepthMap, srcMesh, srcPhoto, srcHybrid);
 
   TParticleCPU = packed record
@@ -215,21 +219,25 @@ type
   {   - Paket B - touch poke zones: where the cursor rests on the avatar.
     tzEye = the upper/middle eye band (a "poke in the eye"), tzFace =
     anywhere else on the hologram face / body. }
+
   TAvatarTouchZone = (tzFace, tzEye);
   {   - Paket B - fired on the MAIN thread (TThread.Queue from the render
     thread's touch accumulation) when the cursor has been resting on the
     avatar long enough to trigger the AI: AZoneName is 'eye' or 'face',
     ADurationSec the unbroken touch duration in seconds. The host wires
     this to FAiClient.SendEvent; unassigned, the pokes stay unreported. }
+
   TAvatarTouchedEvent = procedure(Sender: TObject; const AZoneName: string; ADurationSec: Double) of object;
   { Physical (device / pixel) bounds of one attached monitor plus its
     primary flag - what SendToDisplay snaps the host window onto. }
+
   TChaosDisplayInfo = record
     Bounds: TRect;
     Primary: Boolean;
   end;
   { MONITORINFOEXW for the EnumDisplayMonitors callback; TChaosDisplayInfo
     is the trimmed public view the panel consumes. }
+
   TMonitorInfoEx = record
     cbSize: Cardinal;
     rcMonitor: TRect;
@@ -1835,6 +1843,7 @@ var
 
   { Extracts the trailing 0..100 integer after AVolumeWord ('lautstärke 40'
   / 'volume 65'); '' when the word is missing or the number is invalid. }
+
   function VolumeAfter(const AVolumeWord: string): string;
   var
     P: Integer;
@@ -2073,13 +2082,10 @@ const
     // world-space slit centre - both live in main()'s scope because the
     // spring block's lipDir test reads mCenter.y after the facial block
     // closed (upper lip pushes up, lower lip pushes down).
-    '  float mForce = 0.0;'#10 + '  vec2 mDir = vec2(0.0, 0.0);'#10 + '  vec2 mCenter = vec2(0.0, 0.0);'#10 + '  if (region == 1u && tgt.z > uHeadCenter.z) {'#10 + '    rel = (tgt - uHeadCenter.xyz) / uHeadSize.xyz;'#10 + '    float upperLipMask = smoothstep(0.15, 0.19, rel.y) * (1.0 - smoothstep(0.20, 0.215, rel.y)) * (1.0 - smoothstep(0.18, 0.22, abs(rel.x)));'#10 + '    tgt.y -= uMouthOpen * 0.008 * uHeadSize.y * upperLipMask;'#10 +
-    '    float lowerLipMask = smoothstep(0.202, 0.225, rel.y) * (1.0 - smoothstep(0.24, 0.40, abs(rel.x)));'#10 + '    float chinMask = smoothstep(0.225, 0.34, rel.y) * (1.0 - smoothstep(0.32, 0.50, abs(rel.x)));'#10 + '    float jawWeight = max(lowerLipMask, chinMask * 0.75);'#10 + '    vec3 jawPivot = vec3(uHeadCenter.x, uHeadCenter.y + 0.05 * uHeadSize.y, uHeadCenter.z - 0.18 * uHeadSize.z);'#10 +
-    // Jaw rotation at 20 % of the old amplitude: 0.11 stretched the chin
-    // unnaturally far down while speaking. The organic speech forcefield
-    // below now carries the visible mouth opening instead, so the rigid
-    // hinge only adds a subtle chin drop.
-    '    float jawAngle = uMouthOpen * 0.022 * jawWeight;'#10 + '    vec3 dj = tgt - jawPivot;'#10 + '    float ca = cos(jawAngle);'#10 + '    float sa = sin(jawAngle);'#10 + '    tgt.y = jawPivot.y + dj.y * ca + dj.z * sa;'#10 + '    tgt.z = jawPivot.z - dj.y * sa + dj.z * ca;'#10 + '    tgt.x -= (tgt.x - uHeadCenter.x) * uMouthOpen * 0.10 * lowerLipMask;'#10 + '    mouthSlit = smoothstep(0.16, 0.205, rel.y) * (1.0 - smoothstep(0.215, 0.26, rel.y)) * (1.0 - smoothstep(0.12, 0.21, abs(rel.x)));'#10 +
+    '  float mForce = 0.0;'#10 + '  vec2 mDir = vec2(0.0, 0.0);'#10 + '  vec2 mCenter = vec2(0.0, 0.0);'#10 + '  if (region == 1u && tgt.z > uHeadCenter.z) {'#10
+ + '    rel = (tgt - uHeadCenter.xyz) / uHeadSize.xyz;'#10 + '    float mouthY = uSpeechYOffset;'#10 + '    float subChinCutoff = 1.0 - smoothstep(mouthY + 0.08, mouthY + 0.15, rel.y);'#10 + '    float upperLipMask = smoothstep(mouthY - 0.05, mouthY - 0.01, rel.y) * (1.0 - smoothstep(mouthY, mouthY + 0.015, rel.y)) * (1.0 - smoothstep(0.16, 0.21, abs(rel.x)));'#10 + '    tgt.y -= uMouthOpen * 0.008 * uHeadSize.y * upperLipMask;'#10 +
+   '    float lowerLipMask = smoothstep(mouthY + 0.002, mouthY + 0.025, rel.y) * (1.0 - smoothstep(0.20, 0.34, abs(rel.x))) * subChinCutoff;'#10 + '    float chinMask = smoothstep(mouthY + 0.025, mouthY + 0.09, rel.y) * (1.0 - smoothstep(0.24, 0.38, abs(rel.x))) * subChinCutoff;'#10 + '    float jawWeight = max(lowerLipMask, chinMask * 0.65) * subChinCutoff;'#10 + '    vec3 jawPivot = vec3(uHeadCenter.x, uHeadCenter.y + (mouthY - 0.14) * uHeadSize.y, uHeadCenter.z - 0.18 * uHeadSize.z);'#10 +
+   '    float jawAngle = uMouthOpen * 0.022 * jawWeight;'#10 + '    vec3 dj = tgt - jawPivot;'#10 + '    float ca = cos(jawAngle);'#10 + '    float sa = sin(jawAngle);'#10 + '    tgt.y = jawPivot.y + dj.y * ca + dj.z * sa;'#10 + '    tgt.z = jawPivot.z - dj.y * sa + dj.z * ca;'#10 + '    tgt.x -= (tgt.x - uHeadCenter.x) * uMouthOpen * 0.06 * lowerLipMask;'#10 + '    mouthSlit = smoothstep(mouthY - 0.04, mouthY - 0.005, rel.y) * (1.0 - smoothstep(mouthY + 0.005, mouthY + 0.045, rel.y)) * (1.0 - smoothstep(0.12, 0.21, abs(rel.x))) * subChinCutoff;'#10 +
 // Package D - precise lip-slit forcefield (1:1 with the mouse hover
 // forcefield's feel, no jaw ballooning): an ultra-thin, flat field
 // that sits directly ON the lip slit. The radius (0.013 + 0.026 *
@@ -2091,13 +2097,13 @@ const
 // per-model mouth height still fits. mForce feeds the spring block
 // below (softening + the pure-Y lip impulse) and the speech glow;
 // mCenter is written here in main()'s scope for the lipDir test.
-    '    if (uMouthOpen > 0.01) {'#10 + '      mCenter = vec2(uHeadCenter.x + sin(uTime * 7.3) * 0.015 * uHeadSize.x, uHeadCenter.y + (uSpeechYOffset + cos(uTime * 11.1) * 0.005) * uHeadSize.y);'#10 +
+   '    if (uMouthOpen > 0.01) {'#10 + '      mCenter = vec2(uHeadCenter.x + sin(uTime * 7.3) * 0.015 * uHeadSize.x, uHeadCenter.y + (uSpeechYOffset + cos(uTime * 11.1) * 0.005) * uHeadSize.y);'#10 +
 //   - uMouthWidth drives the X falloff: 0.06 / width replaces
 // the fixed 0.24 squash (0.24 ≈ 0.06 / 0.25, the old default width),
 // so narrowing the mouth tightens the field horizontally and widening
 // opens the lip slit; the max(…, 0.05) guard keeps the division sane
 // at the slider's lower stop.
-    '      vec2 mDiff = vec2((tgt.x - mCenter.x) * (0.06 / max(uMouthWidth, 0.05)), tgt.y - mCenter.y);'#10 + '      float mDist = length(mDiff);'#10 + '      float mRadius = (0.013 + uMouthOpen * 0.026) * uHeadSize.y;'#10 + '      float mFalloff = smoothstep(mRadius, 0.0, mDist);'#10 + '      mForce = mFalloff;'#10 + '      mDir = mDiff;'#10 + '    }'#10 +
+   '      vec2 mDiff = vec2((tgt.x - mCenter.x) * (0.06 / max(uMouthWidth, 0.05)), tgt.y - mCenter.y);'#10 + '      float mDist = length(mDiff);'#10 + '      float mRadius = (0.013 + uMouthOpen * 0.026) * uHeadSize.y;'#10 + '      float mFalloff = smoothstep(mRadius, 0.0, mDist);'#10 + '      mForce = mFalloff;'#10 + '      mDir = mDiff;'#10 + '    }'#10 +
 // Emotion-dependent mouth corners: a narrow band just outside the
 // lips' x extent (|rel.x| > 0.10, within 0.05 of the speech
 // forcefield's own height) lets the face read an expression even
@@ -2105,27 +2111,27 @@ const
 // Alert (3) tightens them into a taut line, Thinking (1) skews the
 // face asymmetrically. Happy (2) stays untouched here - its emotion
 // preset already widens the mouth via MouthOpen.
-    '    if (abs(rel.x) > 0.10 && abs(rel.y - uSpeechYOffset) < 0.05) {'#10 + '      if (uEmotionMode == 0) {'#10 + '        tgt.y -= 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 3) {'#10 + '        tgt.y += 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 1) {'#10 + '        tgt.y -= 0.010 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x)) * sign(rel.x);'#10 + '      }'#10 + '    }'#10 + '  }'#10 + ''#10 +
+   '    if (abs(rel.x) > 0.10 && abs(rel.y - uSpeechYOffset) < 0.05) {'#10 + '      if (uEmotionMode == 0) {'#10 + '        tgt.y -= 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 3) {'#10 + '        tgt.y += 0.012 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x));'#10 + '      } else if (uEmotionMode == 1) {'#10 + '        tgt.y -= 0.010 * uHeadSize.y * smoothstep(0.10, 0.24, abs(rel.x)) * sign(rel.x);'#10 + '      }'#10 + '    }'#10 + '  }'#10 + ''#10 +
 // Speech energy: while the mouth is open, a multi-frequency voice wave
 // (two beating sines with spatial phase from rel.x) runs across the
 // parting lips, giving a holographic voice-modulation glow in the
 // aperture between upper and lower lip.
-    '  float speech = 0.0;'#10 + '  if (uMouthOpen > 0.02)'#10 + '    speech = mouthSlit * uMouthOpen * (0.5 + 0.5 * sin(uTime * 34.0 + rel.x * 26.0) * cos(uTime * 19.0 - rel.x * 14.0));'#10 +
+   '  float speech = 0.0;'#10 + '  if (uMouthOpen > 0.02)'#10 + '    speech = mouthSlit * uMouthOpen * (0.5 + 0.5 * sin(uTime * 34.0 + rel.x * 26.0) * cos(uTime * 19.0 - rel.x * 14.0));'#10 +
 // Speech-forcefield energy: exactly the displaced lip-slit particles
 // (mForce) glow at the package D field's flat 1.15 level, so the
 // forcefield reads as sound pressure radiating from the lips, not
 // just motion. The max() keeps the slit-based shimmer above and adds
 // on top.
-    '  speech = max(speech, mForce * uMouthOpen * 1.15);'#10 + ''#10 +
+   '  speech = max(speech, mForce * uMouthOpen * 1.15);'#10 + ''#10 +
 // Procedural inner-core points hug the head centre (0.55 shrink); a
 // custom core mesh keeps its own scale / offset placement.
-    '  if (innerCore && uCustomInnerMesh == 0) tgt *= 0.55;'#10 + ''#10 + '  bool visible = true;'#10 + '  bool falling = false;'#10 +
+   '  if (innerCore && uCustomInnerMesh == 0) tgt *= 0.55;'#10 + ''#10 + '  bool visible = true;'#10 + '  bool falling = false;'#10 +
 // Single shared projection: p2 / center are computed exactly once per
 // particle. Falling particles project after their gravity step; visible
 // particles before the spring integration, so the same screen
 // coordinates drive the mouse touch force below AND the pixel splat
 // further down - the second project3D call is gone.
-    '  vec2 p2 = vec2(0.0);'#10 + '  vec2 center = vec2(0.0);'#10 +
+   '  vec2 p2 = vec2(0.0);'#10 + '  vec2 center = vec2(0.0);'#10 +
 // Touch effect state shared by the style dispatch in the spring
 // branch below and the colour / glow consumers in the splat section
 // further down - hence declared here in main()'s scope, not inside
@@ -2135,13 +2141,13 @@ const
 // touchGlow / touchRippleGlow the per-style brightness additions.
 // All-zero (cursor outside, uMouseLocal parked at -9999, or falling
 // particles) is exactly neutral: every consumer reads 0.
-    '  float touchInfluence = 0.0;'#10 + '  float touchDist = 0.0;'#10 + '  vec2  touchDir = vec2(0.0, 1.0);'#10 + '  float touchGlow = 0.0;'#10 + '  float touchRippleGlow = 0.0;'#10 +
+   '  float touchInfluence = 0.0;'#10 + '  float touchDist = 0.0;'#10 + '  vec2  touchDir = vec2(0.0, 1.0);'#10 + '  float touchGlow = 0.0;'#10 + '  float touchRippleGlow = 0.0;'#10 +
 // State machine: 0 = forming (reveal up to build scanline), 2 = fading (drop below despawn scanline).
-    '  if (uState == 0) { if (tgt.y > uBuildScanY) visible = false; } else if (uState == 2) { if (pos.y <= uDespawnScanY) { if (vel.y < 1.0) vel.y = 240.0 + 140.0 * rand(float(idx)); falling = true; } }'#10 +
+   '  if (uState == 0) { if (tgt.y > uBuildScanY) visible = false; } else if (uState == 2) { if (pos.y <= uDespawnScanY) { if (vel.y < 1.0) vel.y = 240.0 + 140.0 * rand(float(idx)); falling = true; } }'#10 +
 // Falling: gravity carries the particle down and out of the viewport.
-    '  if (falling) {'#10 + '    vel.y += 700.0 * dt;'#10 + '    pos += vel * dt;'#10 + '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
+   '  if (falling) {'#10 + '    vel.y += 700.0 * dt;'#10 + '    pos += vel * dt;'#10 + '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
 // Otherwise spring toward target; add hover drift and per-style jitter.
-    '  } else if (visible) {'#10 + '    vec3 d = tgt - pos;'#10 + '    float stiff = 220.0;'#10 + '    float damp = 18.0;'#10 +
+   '  } else if (visible) {'#10 + '    vec3 d = tgt - pos;'#10 + '    float stiff = 220.0;'#10 + '    float damp = 18.0;'#10 +
 // Touch effects: while the cursor is over the control, the shared
 // influence falloff (smoothstep over the 58 px touch radius) drives
 // the selected uTouchEffectStyle variant - Forcefield keeps the
@@ -2151,14 +2157,14 @@ const
 // shared projection above (p2 / center) doubles as the screen-space
 // position; once the cursor moves on, everything eases organically
 // back into the face.
-    '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
+   '    p2 = project3D(pos);'#10 + '    center = toScreenFloat(p2);'#10 +
 // Touch effects: the shared screen-space distance to the cursor and
 // its butter-smooth influence falloff (smoothstep over the 58 px
 // touch radius) drive every style variant below. touchInfluence /
 // touchDist / touchDir stay at their neutral defaults (0 influence)
 // whenever the cursor is outside the control, so the colour / glow
 // consumers further down read exactly 0 and cost nothing.
-    '    if (uState <= 1) {'#10 + '      if (uMouseLocal.x > -9000.0) {'#10 + '        vec2 diff = center - uMouseLocal;'#10 + '        float dist = length(diff);'#10 + '        float radius = 58.0;'#10 + '        if (dist > 0.001) {'#10 + '          touchInfluence = smoothstep(radius, 0.0, dist);'#10 + '          if (touchInfluence > 0.0) {'#10 + '            touchDist = dist;'#10 + '            touchDir = diff / dist;'#10 +
+   '    if (uState <= 1) {'#10 + '      if (uMouseLocal.x > -9000.0) {'#10 + '        vec2 diff = center - uMouseLocal;'#10 + '        float dist = length(diff);'#10 + '        float radius = 58.0;'#10 + '        if (dist > 0.001) {'#10 + '          touchInfluence = smoothstep(radius, 0.0, dist);'#10 + '          if (touchInfluence > 0.0) {'#10 + '            touchDist = dist;'#10 + '            touchDir = diff / dist;'#10 +
 // Style 0 (Forcefield): the original behaviour kept exactly as it
 // was - particles within the radius are softly pushed away from the
 // cursor, carried along by its velocity and dented in Z, with the
@@ -2166,7 +2172,7 @@ const
 // The max() clamp on the pow() base only guards the float rounding
 // edge at dist == radius; inside this branch dist < radius already
 // holds because the smoothstep envelope above is > 0.
-    '            if (uTouchEffectStyle == 0) {'#10 + '              float falloff = pow(max(1.0 - dist / radius, 0.0), 1.5);'#10 + '              stiff *= (1.0 - 0.88 * falloff);'#10 + '              damp *= (1.0 - 0.55 * falloff);'#10 + '              vel.xy += touchDir * falloff * 1800.0 * dt;'#10 + '              vel.xy += uMouseVel * falloff * 3.5 * dt;'#10 + '              vel.z += falloff * 320.0 * dt;'#10 +
+   '            if (uTouchEffectStyle == 0) {'#10 + '              float falloff = pow(max(1.0 - dist / radius, 0.0), 1.5);'#10 + '              stiff *= (1.0 - 0.88 * falloff);'#10 + '              damp *= (1.0 - 0.55 * falloff);'#10 + '              vel.xy += touchDir * falloff * 1800.0 * dt;'#10 + '              vel.xy += uMouseVel * falloff * 3.5 * dt;'#10 + '              vel.z += falloff * 320.0 * dt;'#10 +
 // Style 3 (Ripple): an organically warped harmonic wave around the
 // cursor - not a sterile circle anymore. The polar angle around the
 // cursor drives two counter-rotating harmonics (3rd and 5th order,
@@ -2180,14 +2186,14 @@ const
 // -35 % at the centre) so the rings travel through the cloud instead
 // of fighting the return spring. touchRippleGlow rides the same warped
 // wave for the brightness shimmer in the splat section below.
-    '            } else if (uTouchEffectStyle == 3) {'#10 + '              float angle = atan(diff.y, diff.x);'#10 + '              float warp = sin(angle * 3.0 + uTime * 2.3) * 4.5 + cos(angle * 5.0 - uTime * 1.7) * 2.5;'#10 + '              float wave = sin((dist + warp) * 0.25 - uTime * 7.2);'#10 + '              float ring = wave * touchInfluence;'#10 + '              stiff *= (1.0 - 0.65 * touchInfluence);'#10 + '              damp  *= (1.0 - 0.35 * touchInfluence);'#10 +
-    '              vel.xy += touchDir * ring * 1150.0 * dt;'#10 + '              vel.z  += ring * 850.0 * dt;'#10 + '              touchRippleGlow = (0.5 + 0.5 * wave) * touchInfluence;'#10 + '            }'#10 + '          }'#10 +
+   '            } else if (uTouchEffectStyle == 3) {'#10 + '              float angle = atan(diff.y, diff.x);'#10 + '              float warp = sin(angle * 3.0 + uTime * 2.3) * 4.5 + cos(angle * 5.0 - uTime * 1.7) * 2.5;'#10 + '              float wave = sin((dist + warp) * 0.25 - uTime * 7.2);'#10 + '              float ring = wave * touchInfluence;'#10 + '              stiff *= (1.0 - 0.65 * touchInfluence);'#10 + '              damp  *= (1.0 - 0.35 * touchInfluence);'#10 +
+   '              vel.xy += touchDir * ring * 1150.0 * dt;'#10 + '              vel.z  += ring * 850.0 * dt;'#10 + '              touchRippleGlow = (0.5 + 0.5 * wave) * touchInfluence;'#10 + '            }'#10 + '          }'#10 +
 // Styles 1 (Glow) and 2 (ColorFade) deliberately leave position and
 // velocity untouched - no displacement at all; they act purely on
 // brightness / colour in the splat section below via
 // touchInfluence / touchGlow, which fade smoothly back to neutral
 // as the cursor moves away.
-    '        }'#10 + '      }'#10 + '    }'#10 + '    touchGlow = (uTouchEffectStyle == 1) ? touchInfluence : 0.0;'#10 +
+   '        }'#10 + '      }'#10 + '    }'#10 + '    touchGlow = (uTouchEffectStyle == 1) ? touchInfluence : 0.0;'#10 +
 // Package D - lip-slit forcefield physics, 1:1 with the mouse hover
 // forcefield's pattern: inside the slit's tight radial falloff the
 // return spring yields (up to -90 % at the centre - the mouse
@@ -2200,14 +2206,14 @@ const
 // normalize() on the offset (the sign test is exact), so there is no
 // black-hole centre to guard against either. The vel.y form presses
 // the lips apart exactly like the mouse hover parts the surface.
-    '    if (uState <= 1 && mForce > 0.0) {'#10 +
+   '    if (uState <= 1 && mForce > 0.0) {'#10 +
 //   - uMouthForce scales both the spring softening (capped at
 // 1.0 so an overdrive force can never INVERT the spring into a
 // repulsion) and the vertical lip impulse linearly.
-    '      stiff *= (1.0 - 0.90 * mForce * min(uMouthForce, 1.0));'#10 + '      float lipDir = (tgt.y >= mCenter.y) ? 1.0 : -1.0;'#10 + '      vel.y += lipDir * mForce * uMouthOpen * 3400.0 * uMouthForce * dt;'#10 + '    }'#10 + '    vel += (d * stiff - vel * damp) * dt;'#10 + '    pos += vel * dt;'#10 + '    if (uState == 1) {'#10 + '      vec3 hover = vec3(sin(uTime * 1.3 + float(idx) * 0.37),'#10 + '                        cos(uTime * 1.1 + float(idx) * 0.53), 0.0) * 0.4;'#10 +
-    '      pos += hover * dt;'#10 + '    }'#10 + '    pos += vec3(rand(float(idx) + uTime) - 0.5,'#10 + '                rand(float(idx) * 1.7 + uTime) - 0.5,'#10 + '                rand(float(idx) * 2.3 + uTime) - 0.5) * uJitter;'#10 + '    if (uHoloStyle == 2) {'#10 + '      pos += vec3(rand(float(idx) * 0.5 + uTime * 0.7) - 0.5,'#10 + '                  rand(float(idx) * 0.9 + uTime * 0.5) - 0.5, 0.0) * 0.9;'#10 + '    }'#10 + '  }'#10 +
+   '      stiff *= (1.0 - 0.90 * mForce * min(uMouthForce, 1.0));'#10 + '      float lipDir = (tgt.y >= mCenter.y) ? 1.0 : -1.0;'#10 + '      vel.y += lipDir * mForce * uMouthOpen * 3400.0 * uMouthForce * dt;'#10 + '    }'#10 + '    vel += (d * stiff - vel * damp) * dt;'#10 + '    pos += vel * dt;'#10 + '    if (uState == 1) {'#10 + '      vec3 hover = vec3(sin(uTime * 1.3 + float(idx) * 0.37),'#10 + '                        cos(uTime * 1.1 + float(idx) * 0.53), 0.0) * 0.4;'#10 +
+   '      pos += hover * dt;'#10 + '    }'#10 + '    pos += vec3(rand(float(idx) + uTime) - 0.5,'#10 + '                rand(float(idx) * 1.7 + uTime) - 0.5,'#10 + '                rand(float(idx) * 2.3 + uTime) - 0.5) * uJitter;'#10 + '    if (uHoloStyle == 2) {'#10 + '      pos += vec3(rand(float(idx) * 0.5 + uTime * 0.7) - 0.5,'#10 + '                  rand(float(idx) * 0.9 + uTime * 0.5) - 0.5, 0.0) * 0.9;'#10 + '    }'#10 + '  }'#10 +
 // Write back position and velocity.
-    '  P[idx].px = pos.x; P[idx].py = pos.y; P[idx].pz = pos.z;'#10 + '  P[idx].vx = vel.x; P[idx].vy = vel.y; P[idx].vz = vel.z;'#10 + '  if (!visible) return;'#10 + ''#10 +
+   '  P[idx].px = pos.x; P[idx].py = pos.y; P[idx].pz = pos.z;'#10 + '  P[idx].vx = vel.x; P[idx].vy = vel.y; P[idx].vz = vel.z;'#10 + '  if (!visible) return;'#10 + ''#10 +
 //   v0.7 - glitch burst: while uGlitch > 0.01 the cloud tears into
 // horizontal scanline bands. The band index
 // floor(tgt.y * 0.14 + floor(uTime * 28.0)) re-seeds every ~36 ms, and
@@ -2218,30 +2224,30 @@ const
 // (glitchSpike, ~1.5 % of the cloud per re-seed) are consumed by the
 // colour section below. center.x shifts BEFORE the cull / splat below,
 // so the whole particle kernel jumps with its band.
-    '  float glitchFlick = 0.0;'#10 + '  float glitchSpike = 0.0;'#10 + '  if (uGlitch > 0.01) {'#10 + '    float band = floor(tgt.y * 0.14 + floor(uTime * 28.0));'#10 + '    center.x += (rand(band * 1.37 + 11.0) * 2.0 - 1.0) * mix(18.0, 40.0, rand(band * 2.91 + 7.0)) * uGlitch;'#10 + '    glitchFlick = 0.5 + 0.5 * sin(uTime * 47.0 + band * 3.1);'#10 + '    glitchSpike = step(0.985, rand(float(idx) * 3.7 + floor(uTime * 28.0)));'#10 + '  }'#10 + ''#10 +
+   '  float glitchFlick = 0.0;'#10 + '  float glitchSpike = 0.0;'#10 + '  if (uGlitch > 0.01) {'#10 + '    float band = floor(tgt.y * 0.14 + floor(uTime * 28.0));'#10 + '    center.x += (rand(band * 1.37 + 11.0) * 2.0 - 1.0) * mix(18.0, 40.0, rand(band * 2.91 + 7.0)) * uGlitch;'#10 + '    glitchFlick = 0.5 + 0.5 * sin(uTime * 47.0 + band * 3.1);'#10 + '    glitchSpike = step(0.985, rand(float(idx) * 3.7 + floor(uTime * 28.0)));'#10 + '  }'#10 + ''#10 +
 // Project to screen and cull particles outside the viewport.
-    '  vec3 normal = decodeNormal(P[idx].pad0, P[idx].pad1);'#10 +
+   '  vec3 normal = decodeNormal(P[idx].pad0, P[idx].pad1);'#10 +
 // Project to screen and cull particles outside the viewport. p2/center
 // were already computed above (before the spring for visible
 // particles, after the gravity step for falling ones) - no second
 // project3D call. Eye particles no longer shift separately: they
 // rotate rigidly with the head, so isEye now only drives the
 // dim-blink below.
-    '  ivec2 basePx = ivec2(round(center));'#10 + '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
+   '  ivec2 basePx = ivec2(round(center));'#10 + '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
 // Rim light from the surface normal; facing fades the body, rim highlights edges.
 // Rim edge factor: the exponent shapes the falloff (2.0 = squared), so
 // it doubles as the "rim power" knob; inner-core particles take their
 // exponent from uInnerAppearance.w.
-    '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
+   '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
 // Core/glow radius scales with particle count so coverage stays even.
-    '  float density = float(uParticleCount);'#10 + '  float coreRadius, glowRadius;'#10 + '  if (density < 5000.0) {'#10 + '    float t = clamp(density / 5000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(2.5, 1.6, t);'#10 + '    glowRadius = mix(9.0, 7.0, t);'#10 + '  } else if (density > 50000.0) {'#10 + '    float t = clamp((density - 50000.0) / 200000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(1.2, 0.6, t);'#10 + '    glowRadius = mix(4.0, 1.0, t);'#10 + '  } else {'#10 + '    coreRadius = 1.2;'#10 + '    glowRadius = 4.0;'#10 + '  }'#10 +
+   '  float density = float(uParticleCount);'#10 + '  float coreRadius, glowRadius;'#10 + '  if (density < 5000.0) {'#10 + '    float t = clamp(density / 5000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(2.5, 1.6, t);'#10 + '    glowRadius = mix(9.0, 7.0, t);'#10 + '  } else if (density > 50000.0) {'#10 + '    float t = clamp((density - 50000.0) / 200000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(1.2, 0.6, t);'#10 + '    glowRadius = mix(4.0, 1.0, t);'#10 + '  } else {'#10 + '    coreRadius = 1.2;'#10 + '    glowRadius = 4.0;'#10 + '  }'#10 +
 // Inner-core particles scale their kernels with uInnerAppearance.y so
 // the brain keeps a denser look independent of the shell size knob.
-    '  float sizeScale = innerCore ? uInnerAppearance.y : uParticleSize;'#10 + '  coreRadius *= sizeScale;'#10 + '  glowRadius *= sizeScale;'#10 +
+   '  float sizeScale = innerCore ? uInnerAppearance.y : uParticleSize;'#10 + '  coreRadius *= sizeScale;'#10 + '  glowRadius *= sizeScale;'#10 +
 // Solid / Darkmode / Cartoon: larger kernels let neighbouring particles
 // merge into a continuous closed surface (Part B2 - 1.45x splat radius,
 // 1.35x glow), so the three shaded styles read as solid 3D forms.
-    '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
+   '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
 // Base colour shared by every style: a $FE alpha byte marks a per-part
 // or inner-core tint written by the CPU; photo vertex colours carry
 // $FF with a non-white RGB; anything else falls back to uFaceColor.
@@ -2252,13 +2258,13 @@ const
 // classic uFaceColor path; the packed sample is also decoded here so
 // the style branches below (Solid / Darkmode / Cartoon) can light a
 // textured surface instead of the flat face colour.
-    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 + ''#10 + // '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
+   '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 + ''#10 + // '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
 //   - subtile mood accents: ONLY the eye particles, the mouth-slit
 // speech wave and (further below) the rim light drift toward the mood
 // colour. The tint amount is capped at uMoodTintStrength (0 when no mood
 // accent is active), so with the strength eased to 0 this whole block is
 // an exact no-op and the preset colours survive untouched.
-    '  float moodTint = 0.0;'#10 + '  if (uMoodTintStrength > 0.001) {'#10 + '    if (isEye)'#10 + '      moodTint = uMoodTintStrength;'#10 + '    else if (speech > 0.001)'#10 + '      moodTint = uMoodTintStrength * clamp(speech, 0.0, 1.0);'#10 + '  }'#10 + '  if (moodTint > 0.0)'#10 + '    col.rgb = mix(col.rgb, uMoodAccentTint, moodTint);'#10 + ''#10 +
+   '  float moodTint = 0.0;'#10 + '  if (uMoodTintStrength > 0.001) {'#10 + '    if (isEye)'#10 + '      moodTint = uMoodTintStrength;'#10 + '    else if (speech > 0.001)'#10 + '      moodTint = uMoodTintStrength * clamp(speech, 0.0, 1.0);'#10 + '  }'#10 + '  if (moodTint > 0.0)'#10 + '    col.rgb = mix(col.rgb, uMoodAccentTint, moodTint);'#10 + ''#10 +
 // Touch effects on colour: Style 2 (ColorFade) blends the particle
 // colour softly into the chosen TouchEffectColor inside the
 // cursor's influence and fades it back out toward the base colour
@@ -2266,138 +2272,108 @@ const
 // no hard edge by construction. Style 1 (Glow) tints the lifted
 // brightness toward the accent colour as well, so the glow reads
 // in the user's chosen colour instead of plain white.
-    '  if (touchInfluence > 0.0) {'#10 + '    if (uTouchEffectStyle == 2)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, touchInfluence);'#10 + '    else if (uTouchEffectStyle == 1)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, 0.35 * touchInfluence);'#10 + '  }'#10 + ''#10 +
+   '  if (touchInfluence > 0.0) {'#10 + '    if (uTouchEffectStyle == 2)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, touchInfluence);'#10 + '    else if (uTouchEffectStyle == 1)'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, 0.35 * touchInfluence);'#10 + '  }'#10 + ''#10 +
 // Flicker, inner-core pulse, style modulation, and final alpha; fade out smoothly while falling.
 // Eye particles dim smoothly with uEyeOpeness so a blink reads as a
 // holographic fade-out / fade-in instead of a geometric lid drop; the
 // 0.28 floor keeps closed eyes as a soft glow rather than dark holes.
 // The speech pulse adds the mouth-zone energy shimmer.
-    '  float flick = 0.90 + 0.10 * sin(uTime * 14.0 + float(idx) * 1.31);'#10 +
+   '  float flick = 0.90 + 0.10 * sin(uTime * 14.0 + float(idx) * 1.31);'#10 +
 // Solid style dampens the scanline flicker so the merged kernels read
 // as one cohesive shaded form instead of a shimmering cloud.
-    '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye) baseIntensity *= uEyeBrightness; baseIntensity += 0.30 * speech;'#10 + ''#10 +
+   '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye) baseIntensity *= uEyeBrightness; baseIntensity += 0.30 * speech;'#10 + ''#10 +
 // ---- style-specific surface modulation on top of the shared base ----
 // Hologram: subtle horizontal scanlines plus a soft rim-light edge.
-    '  if (uHoloStyle == 0) {'#10 + '    col.rgb *= 0.82 + 0.18 * sin(tgt.y * 0.9 - uTime * 4.0);'#10 + '    baseIntensity += rim * 0.35;'#10 + '  } else if (uHoloStyle == 1 && !isEye) {'#10 +
+   '  if (uHoloStyle == 0) {'#10 + '    col.rgb *= 0.82 + 0.18 * sin(tgt.y * 0.9 - uTime * 4.0);'#10 + '    baseIntensity += rim * 0.35;'#10 + '  } else if (uHoloStyle == 1 && !isEye) {'#10 +
 // Android circuit: an angular Manhattan + 45-degree trace grid with
 // via nodes etched over the skin / armor; travelling data pulses light
 // the traces up in the accent colour.
-    '    vec2 gp = tgt.xy * 0.14 + vec2(tgt.z * 0.06, -tgt.z * 0.06);'#10 + '    float trace = min(abs(fract(gp.x) - 0.5), abs(fract(gp.y) - 0.5));'#10 + '    float diag = abs(fract(gp.x + gp.y) - 0.5);'#10 + '    float lineMask = 1.0 - smoothstep(0.03, 0.07, min(trace, diag));'#10 + '    float via = 1.0 - smoothstep(0.08, 0.14, length(fract(gp) - 0.5));'#10 + '    float pulseWave = smoothstep(0.65, 1.0, sin(uTime * 4.5 - (tgt.y * 0.12 + abs(tgt.x) * 0.10)));'#10 + '    float circuit = max(lineMask, via);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, circuit * 0.65);'#10 + '    baseIntensity += circuit * (0.35 + 0.85 * pulseWave);'#10 + '  } else if (uHoloStyle == 2) {'#10 +
+   '    vec2 gp = tgt.xy * 0.14 + vec2(tgt.z * 0.06, -tgt.z * 0.06);'#10 + '    float trace = min(abs(fract(gp.x) - 0.5), abs(fract(gp.y) - 0.5));'#10 + '    float diag = abs(fract(gp.x + gp.y) - 0.5);'#10 + '    float lineMask = 1.0 - smoothstep(0.03, 0.07, min(trace, diag));'#10 + '    float via = 1.0 - smoothstep(0.08, 0.14, length(fract(gp) - 0.5));'#10 + '    float pulseWave = smoothstep(0.65, 1.0, sin(uTime * 4.5 - (tgt.y * 0.12 + abs(tgt.x) * 0.10)));'#10 + '    float circuit = max(lineMask, via);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, circuit * 0.65);'#10 + '    baseIntensity += circuit * (0.35 + 0.85 * pulseWave);'#10 + '  } else if (uHoloStyle == 2) {'#10 +
 // Cyber matrix: quantized vertical column streams, each with its own
 // speed and phase; the bright leading heads tint toward the accent
 // colour while the columns micro-jitter horizontally.
-    '    float colId = floor(tgt.x * 0.35);'#10 + '    float stream = fract(tgt.y * 0.04 - uTime * (0.8 + 0.6 * fract(sin(colId * 91.7) * 43758.5)) + fract(sin(colId * 17.3) * 12345.6));'#10 + '    float head = smoothstep(0.75, 1.0, stream);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, head);'#10 + '    baseIntensity += head * 0.5;'#10 + '  } else if (uHoloStyle == 3) {'#10 +
+   '    float colId = floor(tgt.x * 0.35);'#10 + '    float stream = fract(tgt.y * 0.04 - uTime * (0.8 + 0.6 * fract(sin(colId * 91.7) * 43758.5)) + fract(sin(colId * 17.3) * 12345.6));'#10 + '    float head = smoothstep(0.75, 1.0, stream);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, head);'#10 + '    baseIntensity += head * 0.5;'#10 + '  } else if (uHoloStyle == 3) {'#10 +
 // Blueprint: crisp topographic contour rings along Y and Z; the
 // interior fill dims to 0.35 while contour lines and strong rim edges
 // glow in the accent colour.
-    '    float ringY = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.y * 0.18) - 0.5));'#10 + '    float ringZ = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.z * 0.18) - 0.5));'#10 + '    float grid = max(ringY, ringZ);'#10 + '    float contour = max(grid, rim * 0.9);'#10 + '    baseIntensity *= mix(0.35, 1.0, contour);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, contour * 0.85);'#10 + '  } else if (uHoloStyle == 4) {'#10 +
+   '    float ringY = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.y * 0.18) - 0.5));'#10 + '    float ringZ = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.z * 0.18) - 0.5));'#10 + '    float grid = max(ringY, ringZ);'#10 + '    float contour = max(grid, rim * 0.9);'#10 + '    baseIntensity *= mix(0.35, 1.0, contour);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, contour * 0.85);'#10 + '  } else if (uHoloStyle == 4) {'#10 +
 // Solid - Textured Sculpture (Part B3): albedo from the .glb texture /
 // baseColorFactor sample (texel, $FD mark) when present, else uFaceColor.
 // Soft 3-point lighting (key above, fill front, back/rim), a gentle
 // Blinn-Phong specular and a subtle Fresnel rim let the closed surface
 // read as a lit sculpture while keeping the hologram flicker calm.
-    '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 +
-    '    vec3 keyDir   = normalize(vec3(-0.35, 0.75, 0.55));'#10 +
-    '    vec3 fillDir  = normalize(vec3( 0.40, 0.15, 0.80));'#10 +
-    '    vec3 backDir  = normalize(vec3( 0.30, 0.55, -0.75));'#10 +
-    '    vec3 viewDir  = vec3(0.0, 0.0, 1.0);'#10 +
-    '    float ndl = clamp(dot(normal, keyDir), 0.0, 1.0) * 0.62 +'#10 +
-    '                clamp(dot(normal, fillDir), 0.0, 1.0) * 0.28 +'#10 +
-    '                clamp(dot(normal, backDir), 0.0, 1.0) * 0.10;'#10 +
-    '    vec3 halfV = normalize(keyDir + viewDir);'#10 +
-    '    float spec = pow(max(dot(normal, halfV), 0.0), 24.0) * 0.35;'#10 +
-    '    float fres = pow(1.0 - clamp(dot(normal, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 +
-    '    col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 +
-    '    baseIntensity *= (0.55 + 0.55 * ndl);'#10 +
-    '    baseIntensity += rim * 0.28;'#10 +
-    '  } else if (uHoloStyle == 5) {'#10 +
+   '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '    vec3 keyDir   = normalize(vec3(-0.35, 0.75, 0.55));'#10 + '    vec3 fillDir  = normalize(vec3( 0.40, 0.15, 0.80));'#10 + '    vec3 backDir  = normalize(vec3( 0.30, 0.55, -0.75));'#10 + '    vec3 viewDir  = vec3(0.0, 0.0, 1.0);'#10 + '    float ndl = clamp(dot(normal, keyDir), 0.0, 1.0) * 0.62 +'#10 + '                clamp(dot(normal, fillDir), 0.0, 1.0) * 0.28 +'#10 + '                clamp(dot(normal, backDir), 0.0, 1.0) * 0.10;'#10 +
+   '    vec3 halfV = normalize(keyDir + viewDir);'#10 + '    float spec = pow(max(dot(normal, halfV), 0.0), 24.0) * 0.35;'#10 + '    float fres = pow(1.0 - clamp(dot(normal, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 + '    col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 + '    baseIntensity *= (0.55 + 0.55 * ndl);'#10 + '    baseIntensity += rim * 0.28;'#10 + '  } else if (uHoloStyle == 5) {'#10 +
 // Darkmode - Black Obsidian (Part B4): the shell renders as deep polished
 // black obsidian with sharp glassy speculars and a silky rim in the
 // accent colour; the eyes, inner core and speech energy keep their FULL
 // HDR glow so they shine sharply out of the black surface.
-    '    if (!isEye && !innerCore) {'#10 +
-    '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 +
-    '      float spec = pow(max(dot(normal, normalize(vec3(0.35, -0.55, 0.75))), 0.0), 32.0);'#10 +
-    '      col.rgb = obsidian * (0.35 + 0.65 * clamp(dot(normal, vec3(0.0, 0.6, 0.8)), 0.0, 1.0));'#10 +
-    '      col.rgb += spec;'#10 +
-    '      col.rgb += pow(rim, 2.2) * uAccentColor.rgb * 0.65;'#10 +
-    '      baseIntensity = mix(0.35, 1.05, clamp(dot(normal, vec3(0.0, 0.6, 0.8)), 0.0, 1.0));'#10 +
-    '    }'#10 +
-    '    baseIntensity += rim * 0.20;'#10 +
-    '  } else if (uHoloStyle == 6) {'#10 +
+   '    if (!isEye && !innerCore) {'#10 + '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 +
+// Cull rear-facing and back-of-head particles by Z depth and normal
+// direction so the back skull cannot bleed through the face. uHeadSize.z
+// is the full head depth, so half of it is the radius-equivalent Z extent.
+   '      float zRel = (pos.z - uHeadCenter.z) / max(uHeadSize.z * 0.5, 0.001);'#10 + '      float zFrontMask = smoothstep(-0.12, 0.22, zRel) * smoothstep(-0.15, 0.20, normal.z);'#10 +
+// Front-facing contour rim covering cheeks, nose bridge, brow, and chin
+// (+Z): a band between the dead-frontal plane and the silhouette edge;
+// outerEdge keeps only a faint accent trace of the classic silhouette rim.
+   '      float frontZ = clamp(normal.z, 0.0, 1.0);'#10 + '      float frontRim = smoothstep(0.12, 0.72, frontZ) * (1.0 - smoothstep(0.68, 0.98, frontZ));'#10 + '      float outerEdge = pow(rim, 2.4) * zFrontMask;'#10 +
+// Frontal-top specular catchlight for polished obsidian ridges.
+   '      vec3 frontKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '      float spec = pow(max(dot(normal, frontKeyDir), 0.0), 26.0) * zFrontMask;'#10 +
+// Base obsidian shading keyed to a viewer-facing light; the cull mask
+// zeroes culled back-head particles so they drop out in the splat gate.
+   '      float ndlFront = clamp(dot(normal, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 + '      col.rgb = obsidian * (0.20 + 0.80 * ndlFront);'#10 + '      col.rgb += spec * mix(vec3(0.85, 0.92, 1.0), uAccentColor.rgb, 0.35);'#10 + '      col.rgb += (frontRim * 0.95 + outerEdge * 0.22) * uAccentColor.rgb * uRimLightStrength * zFrontMask;'#10 + '      baseIntensity = (mix(0.25, 1.0, ndlFront) + frontRim * 0.65 * uRimLightStrength) * zFrontMask;'#10 +
+// Eyes: cull the back hemisphere of the eyeball sphere and attenuate the
+// far eye when the head turns so it fades behind the nose bridge instead
+// of bleeding through; the inner core keeps its full HDR glow.
+   '    } else {'#10 + '      if (isEye) {'#10 + '        float zEyeRel = (pos.z - uHeadCenter.z) / max(uHeadSize.z * 0.5, 0.001);'#10 + '        float eyeFrontHemisphere = smoothstep(-0.08, 0.25, normal.z);'#10 + '        float eyeDepthVis = smoothstep(0.02, 0.32, zEyeRel);'#10 + '        float eyeVis = eyeFrontHemisphere * eyeDepthVis;'#10 + '        baseIntensity = (baseIntensity + rim * 0.25) * eyeVis;'#10 + '        col.rgb *= mix(0.15, 1.0, eyeVis);'#10 + '      } else {'#10 + '        baseIntensity += rim * 0.25;'#10 + '      }'#10 + '    }'#10 + '  } else if (uHoloStyle == 6) {'#10 +
 // Cartoon - Cel-Shading + Black Ink Outline (Part B5): the albedo (texel
 // or uFaceColor) is quantized into 3 hard cel steps on ndotl, a crisp
 // anime highlight steps at 0.92 spec, and grazing edges (rim > 0.58) get
 // the dark ink outline vec3(0.02, 0.02, 0.04) - while eyes and speech
 // energy stay bright.
-    '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 +
-    '    vec3 lightDir = normalize(vec3(-0.3, 0.65, 0.7));'#10 +
-    '    float ndotl = clamp(dot(normal, lightDir), 0.0, 1.0);'#10 +
-    '    vec3 halfV = normalize(lightDir + vec3(0.0, 0.0, 1.0));'#10 +
-    '    float spec = pow(max(dot(normal, halfV), 0.0), 32.0);'#10 +
-    '    float toon = (ndotl > 0.55) ? 1.15 : ((ndotl > 0.15) ? 0.78 : 0.42);'#10 +
-    '    col.rgb = albedo * toon + step(0.92, spec) * 0.45;'#10 +
-    '    baseIntensity *= mix(0.45, 1.15, toon);'#10 +
-    '    if (!isEye && rim > 0.58) {'#10 +
-    '      col.rgb = vec3(0.02, 0.02, 0.04);'#10 +
-    '      baseIntensity *= 1.25;'#10 +
-    '    }'#10 +
-    '  } else {'#10 +
+   '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '    vec3 lightDir = normalize(vec3(-0.3, 0.65, 0.7));'#10 + '    float ndotl = clamp(dot(normal, lightDir), 0.0, 1.0);'#10 + '    vec3 halfV = normalize(lightDir + vec3(0.0, 0.0, 1.0));'#10 + '    float spec = pow(max(dot(normal, halfV), 0.0), 32.0);'#10 + '    float toon = (ndotl > 0.55) ? 1.15 : ((ndotl > 0.15) ? 0.78 : 0.42);'#10 + '    col.rgb = albedo * toon + step(0.92, spec) * 0.45;'#10 + '    baseIntensity *= mix(0.45, 1.15, toon);'#10 + '    if (!isEye && rim > 0.58) {'#10 + '      col.rgb = vec3(0.02, 0.02, 0.04);'#10 + '      baseIntensity *= 1.25;'#10 + '    }'#10 + '  } else {'#10 +
 // Unknown style id: plain rim edge boost only.
-    '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 +
+   '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 +
 //   - mood accent on the rim light: silhouette-edge particles drift
 // toward the mood colour in proportion to their rim weight (clamped: rim
 // already carries uRimLightStrength and may exceed 1). Eyes and speech
 // particles are excluded here - they already took their tint above, so
 // nothing double-blends.
-    '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 +
+   '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 +
 //   v0.7 - glitch colour ride: the accent-colour strobe and the
 // brightness surge scale with the decaying uGlitch, and the rare
 // glitchSpike particles get their own short glow burst (added AFTER the
 // style branches so every style glitches identically). At uGlitch <=
 // 0.01 both glitchFlick and glitchSpike are 0, so this block is an
 // exact no-op and costs nothing.
-    '  if (uGlitch > 0.01) {'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, 0.45 * uGlitch * glitchFlick);'#10 + '    baseIntensity *= 1.0 + 1.3 * uGlitch * glitchFlick;'#10 + '    baseIntensity += glitchSpike * 2.4 * uGlitch;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
+   '  if (uGlitch > 0.01) {'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, 0.45 * uGlitch * glitchFlick);'#10 + '    baseIntensity *= 1.0 + 1.3 * uGlitch * glitchFlick;'#10 + '    baseIntensity += glitchSpike * 2.4 * uGlitch;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
 // Touch effects on brightness: Style 1 (Glow) lifts the luminance
 // softly inside the influence radius (1.0 + influence-scaled boost);
 // Style 3 (Ripple) adds the subtle shimmer riding its sine wave.
 // Both scale with the smoothstep influence so they fade out
 // butter-smooth with no hard rim at the touch border.
-    '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 +
+   '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 +
 // Splat a core+glow kernel into uOutput with premultiplied-alpha compositing.
-    '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 +
+   '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 +
 // Glow-kernel softness: the denominator fraction widens the falloff;
 // inner-core particles take theirs from uInnerAppearance.z.
-    '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 +
+   '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 +
 //   - Part B2: src/dst/outA/outRGB are declared once before the splat loop
 // so both the closed-surface branch (4/5/6) and the classic additive path
 // assign them without re-declaring inside the loop body.
-    '  vec4 src = vec4(0.0);'#10 + '  vec4 dst = vec4(0.0);'#10 + '  float outA = 0.0;'#10 + '  vec3 outRGB = vec3(0.0);'#10 +
-    '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 +
-    '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 +
+   '  vec4 src = vec4(0.0);'#10 + '  vec4 dst = vec4(0.0);'#10 + '  float outA = 0.0;'#10 + '  vec3 outRGB = vec3(0.0);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 +
 //   - Part B2 closed-surface coverage: Solid / Darkmode / Cartoon splash
 // a DENSE alpha (core kernel alone, saturating near the centre) but a
 // clamped, non-additive intensity so overlapping kernels blend into a
 // continuous surface instead of blowing out into additive white. The
 // classic (core + glow) * baseIntensity path stays untouched for every
 // other style.
-    '      float a;'#10 +
-    '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) {'#10 +
-    '        a = clamp(core * min(baseIntensity + 0.30, 1.0), 0.0, 1.0);'#10 +
-    '        if (a <= 0.02) continue;'#10 +
-    '        src = vec4(col.rgb * a, a);'#10 +
-    '        dst = imageLoad(uOutput, px);'#10 +
-    '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 +
-    '        outRGB = clamp(max(dst.rgb, src.rgb) * 0.72 + min(dst.rgb, src.rgb) * 0.28, 0.0, outA);'#10 +
-    '      } else {'#10 +
-    '        a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 +
-    '        if (a <= 0.004) continue;'#10 +
-    '        src = vec4(col.rgb * a, a);'#10 +
-    '        dst = imageLoad(uOutput, px);'#10 +
-    '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 +
-    '        outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 +
-    '      }'#10 +
-    '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
+   '      float a;'#10 + '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) {'#10 +
+// Darkmode only: culled back-head particles have baseIntensity == 0 from
+// the zFrontMask gate above, so skipping them here keeps them fully
+// transparent before the 0.30 coverage floor can resurrect their alpha.
+   '        if (uHoloStyle == 5 && baseIntensity <= 0.01) continue;'#10 + '        a = clamp(core * min(baseIntensity + 0.30, 1.0), 0.0, 1.0);'#10 + '        if (a <= 0.02) continue;'#10 + '        src = vec4(col.rgb * a, a);'#10 + '        dst = imageLoad(uOutput, px);'#10 + '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '        outRGB = clamp(max(dst.rgb, src.rgb) * 0.72 + min(dst.rgb, src.rgb) * 0.28, 0.0, outA);'#10 + '      } else {'#10 +
+   '        a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '        if (a <= 0.004) continue;'#10 + '        src = vec4(col.rgb * a, a);'#10 + '        dst = imageLoad(uOutput, px);'#10 + '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '        outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      }'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
 
 //==============================================================================
 // Construct / Destroy
@@ -2765,6 +2741,7 @@ end;
 {==============================================================================
   Info / Debug live log
 ==============================================================================}
+
 procedure TSkChaos.AppendDebugLog(const AMsg: string);
 const
   MAX_LOG_LINES = 500;
@@ -2839,6 +2816,7 @@ end;
 {==============================================================================
   AI client + voice pipeline integration
 ==============================================================================}
+
 procedure TSkChaos.EnsureAIClient(const ABaseURL, AModel, AApiKey, ASystemPrompt: string);
 begin
   { On-demand creation - independent of the voice toggles: pure text chat
@@ -3717,8 +3695,7 @@ begin
     POLICY (this function), so a caller can reuse the matcher for other text
     channels later. Side effects stay OUT of the matcher: waking (Spawn)
     happens in HandleSpeechFinal only. }
-  NeedsWord := (Trim(FWakeWord) <> '')
-    and (FWakeWordAlways or (FState in [csFading, csFinished]));
+  NeedsWord := (Trim(FWakeWord) <> '') and (FWakeWordAlways or (FState in [csFading, csFinished]));
   if not NeedsWord then
     Exit(True);
   Matched := WakeWordInText(AText, FWakeWord);
@@ -4900,8 +4877,7 @@ begin
     FGpuCaps := DetectGPUCapabilities(True);
     FGpuInfoText := FormatGPUReport(FGpuCaps);
     FGpuRecommendedParticles := FGpuCaps.RecommendedParticles;
-    AppendDebugLog(Format('GPU detected: %s (tier %s, compute score %.2f ms)',
-      [FGpuCaps.Renderer, FGpuCaps.TierName, FGpuCaps.BenchmarkTimeMs]));
+    AppendDebugLog(Format('GPU detected: %s (tier %s, compute score %.2f ms)', [FGpuCaps.Renderer, FGpuCaps.TierName, FGpuCaps.BenchmarkTimeMs]));
   except
     on E: Exception do
     begin
@@ -5407,6 +5383,7 @@ end;
   sin(0)=0. The mixed angle is not exactly the angle-weighted original, but
   the visual deviation is bounded (<1 % at mid weights) and it is exact at
   both ends. Called once per frame on the render thread. }
+
 procedure TSkChaos.UploadTrigUniforms(ALocY, ALocX: Integer);
 var
   RotY, RotX, Wy: Single;
@@ -6202,6 +6179,7 @@ end;
   (Eye_Eye_0, EyeScleraReflect, MeniscusEyeSpec, Eye_L, Eye_R, ...) but
   neither "lash" nor "brow", so eyelashes and eyebrows keep their normal
   rendering and only the eyeball / sclera meshes blink. }
+
 function IsEyeMeshName(const AName: string): Boolean;
 var
   LowName: string;
@@ -6221,8 +6199,7 @@ end;
 function GlbReadU32(const B: TBytes; Off: Integer): Cardinal; inline;
 begin
   { glTF is little-endian; TBytes is byte-indexed so no alignment worry. }
-  Result := Cardinal(B[Off]) or (Cardinal(B[Off + 1]) shl 8) or
-    (Cardinal(B[Off + 2]) shl 16) or (Cardinal(B[Off + 3]) shl 24);
+  Result := Cardinal(B[Off]) or (Cardinal(B[Off + 1]) shl 8) or (Cardinal(B[Off + 2]) shl 16) or (Cardinal(B[Off + 3]) shl 24);
 end;
 
 function GlbReadU16(const B: TBytes; Off: Integer): Word; inline;
@@ -6297,8 +6274,7 @@ end;
 { Reads accessor[Idx] as a VEC2 float buffer: resolves accessors[Idx] ->
   bufferView -> BIN slice, honours byteStride, fills UVx/UVy (one entry per
   vertex). True when count > 0 and the slice decoded. }
-function GlbReadAccessorVec2(const Accessors, BufferViews: TJSONArray;
-  const Bin: TBytes; Idx: Integer; out UVx, UVy: TArray<Single>): Boolean;
+function GlbReadAccessorVec2(const Accessors, BufferViews: TJSONArray; const Bin: TBytes; Idx: Integer; out UVx, UVy: TArray<Single>): Boolean;
 var
   Acc, Bv: TJSONObject;
   Count, ByteOff, ByteLen, BvIdx, AccOff, Stride, I: Integer;
@@ -6329,8 +6305,7 @@ begin
     Stride := Bv.Values['byteStride'].AsType<Integer>
   else
     Stride := 8;
-  if (Bin = nil) or (Stride < 8) or (AccOff < 0) or
-    (AccOff + Count * Stride > Length(Bin)) then
+  if (Bin = nil) or (Stride < 8) or (AccOff < 0) or (AccOff + Count * Stride > Length(Bin)) then
     Exit;
   SetLength(UVx, Count);
   SetLength(UVy, Count);
@@ -6345,8 +6320,7 @@ end;
 { Reads accessor[Idx] as a triangle index list (5123 = u16, 5125 = u32,
   5121 = u8). Indices lands one Integer per triangle corner; empty when the
   accessor is not usable. }
-procedure GlbReadAccessorIndices(const Accessors, BufferViews: TJSONArray;
-  const Bin: TBytes; Idx: Integer; out Indices: TArray<Integer>);
+procedure GlbReadAccessorIndices(const Accessors, BufferViews: TJSONArray; const Bin: TBytes; Idx: Integer; out Indices: TArray<Integer>);
 var
   Acc, Bv: TJSONObject;
   Count, ByteOff, ByteLen, BvIdx, AccOff, Stride, I: Integer;
@@ -6414,11 +6388,7 @@ end;
   identical color, stable result). glTF UV origin is top-left, v grows
   downward. Falls back to the material's baseColorFactor when no texture
   was decoded. }
-procedure GlbSampleTriangleColors(Tri0, Tri1, Tri2: Integer;
-  const UVx, UVy: TArray<Single>; VCount: Integer;
-  const TexRGBA: TArray<Cardinal>; TexW, TexH: Integer;
-  HasFactor: Boolean; FactorColor: Cardinal;
-  var PointColors: TArray<Cardinal>);
+procedure GlbSampleTriangleColors(Tri0, Tri1, Tri2: Integer; const UVx, UVy: TArray<Single>; VCount: Integer; const TexRGBA: TArray<Cardinal>; TexW, TexH: Integer; HasFactor: Boolean; FactorColor: Cardinal; var PointColors: TArray<Cardinal>);
 var
   Corner, PtIdx, Row, Col: Integer;
   U, V: Single;
@@ -6426,8 +6396,10 @@ begin
   for Corner := 0 to 2 do
   begin
     case Corner of
-      0: PtIdx := Tri0;
-      1: PtIdx := Tri1;
+      0:
+        PtIdx := Tri0;
+      1:
+        PtIdx := Tri1;
     else
       PtIdx := Tri2;
     end;
@@ -6465,8 +6437,7 @@ var
   UVAccessorIdx, IdxAccessorIdx, CompType, VCount: Integer;
   UVx, UVy: TArray<Single>;
   Indices: TArray<Integer>;
-  TexW, TexH,
-  Tri0, Tri1, Tri2, Row, Col: Integer;
+  TexW, TexH, Tri0, Tri1, Tri2, Row, Col: Integer;
   HasFactor: Boolean;
 begin
   FMeshPointColors := nil;
@@ -6520,8 +6491,7 @@ begin
               A := Byte(EnsureRange(Round(BcfArr.Items[3].AsType<Single> * 255), 0, 255))
             else
               A := 255;
-            BaseColorFactors[I] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or
-              (Cardinal(G) shl 8) or Cardinal(B);
+            BaseColorFactors[I] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or (Cardinal(G) shl 8) or Cardinal(B);
           end;
         end;
       end;
@@ -6538,51 +6508,50 @@ begin
     if Doc.Values['images'] is TJSONArray then
       Images := Doc.Values['images'] as TJSONArray;
     if Images <> nil then
-    for I := 0 to Images.Count - 1 do
-    begin
-      if not (Images.Items[I] is TJSONObject) then
-        Continue;
-      if (Images.Items[I] as TJSONObject).Values['bufferView'] = nil then
-        Continue;
-      BufViewIdx := (Images.Items[I] as TJSONObject).Values['bufferView'].AsType<Integer>;
-      if (BufferViews = nil) or (BufViewIdx < 0) or (BufViewIdx >= BufferViews.Count) then
-        Continue;
-      if not (BufferViews.Items[BufViewIdx] is TJSONObject) then
-        Continue;
-      Obj := BufferViews.Items[BufViewIdx] as TJSONObject;
-      ByteOff := Obj.Values['byteOffset'].AsType<Integer>;
-      ByteLen := Obj.Values['byteLength'].AsType<Integer>;
-      if (Bin = nil) or (ByteOff < 0) or (ByteLen <= 0) or (ByteOff + ByteLen > Length(Bin)) then
-        Continue;
-      SetLength(Enc, ByteLen);
-      System.Move(Bin[ByteOff], Enc[0], ByteLen);
-      Img := TSkImage.MakeFromEncoded(Enc);
-      if Img = nil then
-        Continue;
-      TexW := Img.Width;
-      TexH := Img.Height;
-      if (TexW <= 0) or (TexH <= 0) then
-        Continue;
-      SetLength(Pixels, TexW * TexH * 4);
-      ImgInfo := TSkImageInfo.Create(TexW, TexH, TSkColorType.BGRA8888, TSkAlphaType.Premul);
+      for I := 0 to Images.Count - 1 do
+      begin
+        if not (Images.Items[I] is TJSONObject) then
+          Continue;
+        if (Images.Items[I] as TJSONObject).Values['bufferView'] = nil then
+          Continue;
+        BufViewIdx := (Images.Items[I] as TJSONObject).Values['bufferView'].AsType<Integer>;
+        if (BufferViews = nil) or (BufViewIdx < 0) or (BufViewIdx >= BufferViews.Count) then
+          Continue;
+        if not (BufferViews.Items[BufViewIdx] is TJSONObject) then
+          Continue;
+        Obj := BufferViews.Items[BufViewIdx] as TJSONObject;
+        ByteOff := Obj.Values['byteOffset'].AsType<Integer>;
+        ByteLen := Obj.Values['byteLength'].AsType<Integer>;
+        if (Bin = nil) or (ByteOff < 0) or (ByteLen <= 0) or (ByteOff + ByteLen > Length(Bin)) then
+          Continue;
+        SetLength(Enc, ByteLen);
+        System.Move(Bin[ByteOff], Enc[0], ByteLen);
+        Img := TSkImage.MakeFromEncoded(Enc);
+        if Img = nil then
+          Continue;
+        TexW := Img.Width;
+        TexH := Img.Height;
+        if (TexW <= 0) or (TexH <= 0) then
+          Continue;
+        SetLength(Pixels, TexW * TexH * 4);
+        ImgInfo := TSkImageInfo.Create(TexW, TexH, TSkColorType.BGRA8888, TSkAlphaType.Premul);
       { TSkImageInfo is a plain record (no owner to free - the panel-side
         code at InitGLResources uses it exactly this way, without .Free). }
-      if not Img.ReadPixels(ImgInfo, @Pixels[0], TexW * 4, 0, 0) then
-        Continue;
-      SetLength(TexRGBA, TexW * TexH);
-      for J := 0 to TexW * TexH - 1 do
-      begin
-        B := Pixels[J * 4];
-        G := Pixels[J * 4 + 1];
-        R := Pixels[J * 4 + 2];
-        A := Pixels[J * 4 + 3];
-        TexRGBA[J] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or
-          (Cardinal(G) shl 8) or Cardinal(B);
-      end;
+        if not Img.ReadPixels(ImgInfo, @Pixels[0], TexW * 4, 0, 0) then
+          Continue;
+        SetLength(TexRGBA, TexW * TexH);
+        for J := 0 to TexW * TexH - 1 do
+        begin
+          B := Pixels[J * 4];
+          G := Pixels[J * 4 + 1];
+          R := Pixels[J * 4 + 2];
+          A := Pixels[J * 4 + 3];
+          TexRGBA[J] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or (Cardinal(G) shl 8) or Cardinal(B);
+        end;
       { First decodable image wins; further images (normal maps etc.) stay
         unread - albedo is what the particle colors need. }
-      Break;
-    end;
+        Break;
+      end;
 
     { ---- 3. TEXCOORD_0 resampling onto the mesh points ---------------------
       Walks the FIRST mesh's primitives (the same mesh the loader emitted
@@ -6599,9 +6568,9 @@ begin
       Meshes := Doc.Values['meshes'] as TJSONArray;
     if (Meshes = nil) or (Meshes.Count = 0) or not (Meshes.Items[0] is TJSONObject) then
       Exit;
-   Prims := nil;
-if (Meshes.Items[0] as TJSONObject).Values['primitives'] is TJSONArray then
-  Prims := (Meshes.Items[0] as TJSONObject).Values['primitives'] as TJSONArray;
+    Prims := nil;
+    if (Meshes.Items[0] as TJSONObject).Values['primitives'] is TJSONArray then
+      Prims := (Meshes.Items[0] as TJSONObject).Values['primitives'] as TJSONArray;
 
     if (Prims = nil) or not (Prims is TJSONArray) or (Prims.Count = 0) then
       Exit;
@@ -6651,8 +6620,7 @@ if (Meshes.Items[0] as TJSONObject).Values['primitives'] is TJSONArray then
         if (IdxAccessorIdx >= 0) and (IdxAccessorIdx < Accessors.Count) then
           GlbReadAccessorIndices(Accessors, BufferViews, Bin, IdxAccessorIdx, Indices);
       end;
-      HasFactor := (MatIdxArr[I] >= 0) and (MatIdxArr[I] < Length(BaseColorFactors)) and
-        (BaseColorFactors[MatIdxArr[I]] <> 0);
+      HasFactor := (MatIdxArr[I] >= 0) and (MatIdxArr[I] < Length(BaseColorFactors)) and (BaseColorFactors[MatIdxArr[I]] <> 0);
       if Length(Indices) >= 3 then
       begin
         K := 0;
@@ -6661,10 +6629,8 @@ if (Meshes.Items[0] as TJSONObject).Values['primitives'] is TJSONArray then
           Tri0 := Indices[K];
           Tri1 := Indices[K + 1];
           Tri2 := Indices[K + 2];
-          if (Tri0 >= 0) and (Tri0 < VCount) and (Tri1 >= 0) and (Tri1 < VCount) and
-            (Tri2 >= 0) and (Tri2 < VCount) then
-            GlbSampleTriangleColors(Tri0, Tri1, Tri2, UVx, UVy, VCount, TexRGBA, TexW, TexH,
-              HasFactor, BaseColorFactors[MatIdxArr[I]], FMeshPointColors);
+          if (Tri0 >= 0) and (Tri0 < VCount) and (Tri1 >= 0) and (Tri1 < VCount) and (Tri2 >= 0) and (Tri2 < VCount) then
+            GlbSampleTriangleColors(Tri0, Tri1, Tri2, UVx, UVy, VCount, TexRGBA, TexW, TexH, HasFactor, BaseColorFactors[MatIdxArr[I]], FMeshPointColors);
           K := K + 3;
         end;
       end
@@ -8078,11 +8044,14 @@ begin
   end;
   FInnerMeshFile := AFileName;
   FInnerMeshResult := NewResult;
-  { Loading a core mesh implies the inner layer is wanted; the rebuild
-    emits its points into the head right away. }
-  FInnerCore := True;
+  { Only auto-enable InnerCore when the user explicitly picked a mesh
+    interactively; during preset restore, the preset's own InnerCore flag
+    wins so a saved "off" state stays off while keeping the mesh loaded. }
+  if not FLoadingPreset then
+    FInnerCore := True;
   RebuildTargetCloud;
   NotifyActivity;
+
 end;
 
 procedure TSkChaos.ClearInnerMesh;
@@ -8326,6 +8295,7 @@ end;
   pattern as the GL entry points above - declared here, resolved by the
   Windows loader, no extra uses entry needed. SetWindowPos and its
   SWP_* flags come from Winapi.Windows (already in uses). }
+
 function EnumDisplayMonitors(hdc: hdc; lprcClip: PRect; lpfnEnum: TMonitorEnumProc; dwData: NativeInt): LongBool; stdcall; external user32 name 'EnumDisplayMonitors';
 
 function GetMonitorInfoW(hMonitor: THandle; lpmi: PMonitorInfoEx): LongBool; stdcall; external user32 name 'GetMonitorInfoW';
@@ -8334,6 +8304,7 @@ function GetMonitorInfoW(hMonitor: THandle; lpmi: PMonitorInfoEx): LongBool; std
   SetWindowPos expects, so no logical / physical conversion (and no
   double-scaling on mixed-DPI desktops) ever happens between the
   enumeration and the move. }
+
 procedure TSkChaos.AddDisplay(const AInfo: TMonitorInfoEx);
 var
   N: Integer;
@@ -8349,6 +8320,7 @@ end;
   so borrowing Self without locking is safe. BOOL/stdcall signature with
   PRect (NOT LPRECT - that type name is not FMX-safe in older Delphi
   versions) matches the WinAPI MONITORENUMPROC contract exactly. }
+
 function ChaosEnumDisplaysProc(hMonitor: THandle; hdcMonitor: hdc; lprcMonitor: PRect; dwData: NativeInt): BOOL; stdcall;
 var
   Info: TMonitorInfoEx;
