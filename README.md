@@ -113,6 +113,8 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
 - `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.
 - `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with DPI-aware bounds protection, full-resolution on-demand screen capture, human-like Bézier cursor movement, and live Windows Taskbar / `Alt+Tab` DWM hologram previews.
       
+<img width="448" height="501" alt="Unbenannt" src="https://github.com/user-attachments/assets/97a950e3-a88a-4a1b-9292-8852d7848040" />
+     
              
 
 🖥️ Finally, a real purpose for those tiny secondary screens built into laptops (ThinkBook Plus Gen3, ZenBook ScreenPad & co.)        
