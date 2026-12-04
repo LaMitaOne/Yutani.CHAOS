@@ -39,7 +39,7 @@ interface
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
-  FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
+  FMX.Platform, FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
   FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo, FMX.Layouts,
   Yutani.Chaos.Skia.GPU, Yutani.AI.Client, Yutani.Webcam;
 
@@ -137,6 +137,13 @@ type
     OnDirectorSideBarCam hook - same cycle-free pattern as the Screen
     button's vision hook. }
     FCamBtn: TRectangle;
+    {   - clipboard send trigger: compact 'Clip' button DIRECTLY beside Cam
+    in the send / vision row - reads the clipboard text (IFMXClipboard
+    service), prepends the input edit's text as an instruction when it is
+    non-empty (UserPrompt + CRLF + ClipText) and sends the combined turn
+    through the avatar's AskAI / DoSend path. Empty clipboard AND empty
+    input logs a hint instead of sending nothing. }
+    FClipBtn: TRectangle;
     { Own dark popup selector shared by Dock / Screen / Mode / Emotion /
       AI Preset. FPopupKind routes the row click, FPopupActiveTag marks the
       currently selected row with the teal accent. }
@@ -281,6 +288,10 @@ type
       are detected centrally inside TSkChaos.AskAI, so the typed/spoken
       path needs no detector of its own here. }
     procedure DoCamSend(const AText: string);
+    {   - clipboard send: reads the clipboard text, combines it with the
+    input edit's text (non-empty -> instruction line above the payload)
+    and sends the turn to the AI through DoSend's ask-mode routing. }
+    procedure DoClipSend;
     {   - webcam face-follow toggle (Follow button, beside Speaker): flips
       Webcam.FaceFollowEnabled on the avatar, opens/closes the camera
       (async on ON - a cold driver open takes 0.5-2 s and must not freeze
@@ -483,6 +494,13 @@ const
   {   - webcam face-follow toggle (Follow, directly beside Speaker):
     fires DoToggleFollow. }
   TAG_FOLLOW = 27;
+  {   - clipboard send button (Clip, directly beside Cam in the send /
+    vision row): reads the system clipboard's text through the FMX
+    clipboard service, combines it with the input edit's text (when
+    non-empty, as an instruction line above the clipboard payload) and
+    sends the combined turn to the AI - one click turns a copied log /
+    error / article into an avatar question. }
+  TAG_CLIPBOARD = 28;
 
   { Popup kinds. }
   PK_DOCK = 0;
@@ -1520,7 +1538,7 @@ begin
     The old wide rectangular Settings button is gone; TAG_SETTINGS still
     routes through ButtonClick. }
   FDockBtn := MakeBtn('Float', TAG_DOCK, ButtonClick);
-  FScreenBtn := MakeBtn('Screen', TAG_SCREEN, ButtonClick);
+  FScreenBtn := MakeBtn('Monitor', TAG_SCREEN, ButtonClick);
   FSpawnBtn := MakeBtn('Spawn', TAG_SPAWN, ButtonClick);
 
   { Round settings mini button (top right, LEFT of pin + close): dark 22 px
@@ -1636,6 +1654,10 @@ begin
     button; the row splits four ways in Relayout (Send / Screen / Cam /
     Stop). }
   FCamBtn := MakeBtn('Cam', TAG_CAM, ButtonClick);
+  {   - clipboard trigger DIRECTLY beside Cam: one compact 'Clip' button;
+    the send / vision row splits five ways in Relayout (Send / Screen /
+    Cam / Clip / Stop). }
+  FClipBtn := MakeBtn('Clip', TAG_CLIPBOARD, ButtonClick);
   FStatusLbl := TLabel.Create(Self);
   FStatusLbl.Parent := FBackRect;
   FStatusLbl.Text := 'Status: Idle';
@@ -2025,6 +2047,8 @@ begin
         else
           DoCamSend('Look into the webcam and tell me what you see.');
       end;
+    TAG_CLIPBOARD:
+      DoClipSend;
     TAG_POS:
       ShowPopup(PK_POS, PosItems, -1, FPosBtn);
     {   - Paket B - Piper speaker selection: popup rows 0..
@@ -2243,6 +2267,48 @@ begin
     if Chaos <> nil then
       Chaos.AskAI(Txt);
   end;
+end;
+
+procedure TDirectorSideBarForm.DoClipSend;
+var
+  ClipText, UserPrompt: string;
+  Svc: IFMXClipboardService;
+begin
+  {   - clipboard send: reads the SYSTEM clipboard through the FMX
+  platform service (TPlatformServices.Current.SupportsPlatformService -
+  nil-safe on platforms without one), combines it with the input edit's
+  text and sends the turn through the same ask-mode routing DoSend uses.
+  Combination rule (exactly as specified):
+    * input non-empty -> UserPrompt + CRLF + ClipText (the input is the
+      instruction, the clipboard is the payload),
+    * input empty    -> ClipText alone.
+  Empty clipboard logs a hint (and still sends the instruction alone when
+  the user typed one - a 'Clip' press after typing a question is just an
+  unusual Send). The input edit is consumed like every other send path,
+  the combined turn lands in the chat mirror first. }
+  ClipText := '';
+  if TPlatformServices.Current.SupportsPlatformService(IFMXClipboardService, Svc) then
+    ClipText := Svc.GetClipboard.ToString;
+  ClipText := Trim(ClipText);
+  UserPrompt := Trim(FInputEdit.Text);
+  if (ClipText = '') and (UserPrompt = '') then
+  begin
+    AppendChat('Clipboard is empty - nothing to send.', True);
+    Exit;
+  end;
+  if (UserPrompt <> '') and (ClipText <> '') then
+    UserPrompt := UserPrompt + #13#10 + ClipText
+  else if ClipText <> '' then
+    UserPrompt := ClipText;
+  { Consume the input line and mirror the turn, mirroring DoSend's flow
+    minus its keyword detectors (a clipboard payload should never trigger
+    the screen-vision phrase net by accident). }
+  FInputEdit.Text := '';
+  AppendChat('You: ' + Copy(UserPrompt, 1, 300), False);
+  if Chaos <> nil then
+    Chaos.AskAI(UserPrompt)
+  else
+    AppendChat('Avatar not available - clipboard text not sent.', True);
 end;
 
 procedure TDirectorSideBarForm.DoStop;
@@ -2561,13 +2627,15 @@ begin
       Y := Y + 36;
       {   - Paket 5: portrait send row gets the Screen button as the
         second (narrow) button and the Cam button DIRECTLY beside it; the
-        38% / 22% / 15% / 25% split keeps 'Send' and 'Stop' readable on
-        narrow panels while 'Screen' and 'Cam' stay wide enough for their
-        captions. }
-      FSendBtn.SetBounds(X, Y, (W - 26) * 0.38, 26);
-      FVisionBtn.SetBounds(X + (W - 26) * 0.38 + 3, Y, (W - 26) * 0.22 - 4, 26);
-      FCamBtn.SetBounds(X + (W - 26) * 0.60 + 3, Y, (W - 26) * 0.15 - 4, 26);
-      FStopBtn.SetBounds(X + (W - 26) * 0.75 + 3, Y, (W - 26) * 0.25 - 3, 26);
+        Clip button squeezes in beside Cam. The 32% / 18% / 13% / 13% /
+        24% split keeps 'Send' and 'Stop' readable on narrow panels while
+        'Screen', 'Cam' and 'Clip' stay wide enough for their captions
+        (the three-letter buttons only need their word + one px padding). }
+      FSendBtn.SetBounds(X, Y, (W - 26) * 0.32, 26);
+      FVisionBtn.SetBounds(X + (W - 26) * 0.32 + 3, Y, (W - 26) * 0.18 - 4, 26);
+      FCamBtn.SetBounds(X + (W - 26) * 0.50 + 3, Y, (W - 26) * 0.13 - 4, 26);
+      FClipBtn.SetBounds(X + (W - 26) * 0.63 + 3, Y, (W - 26) * 0.13 - 4, 26);
+      FStopBtn.SetBounds(X + (W - 26) * 0.76 + 3, Y, (W - 26) * 0.24 - 3, 26);
       Y := Y + 32;
       { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10. }
       FEmotionBtn.SetBounds(X, Y, W - 20, 26);
@@ -2606,12 +2674,15 @@ begin
       FChatMemo.SetBounds(X, Y + 32, W * 0.55 - 14, Max(H - Y - 110, 60));
       FInputEdit.SetBounds(X, H - 72, W * 0.55 - 14, 30);
       {   - Paket 5 + webcam: the Screen button squeezes between Send and
-        Stop, the compact Cam button DIRECTLY beside Screen - the send row
-        splits 38% / 22% / 15% / 25% so 'Send' and 'Stop' stay readable. }
-      FSendBtn.SetBounds(X, H - 36, (W * 0.55 - 26) * 0.38, 26);
-      FVisionBtn.SetBounds(X + (W * 0.55 - 26) * 0.38 + 3, H - 36, (W * 0.55 - 26) * 0.22 - 4, 26);
-      FCamBtn.SetBounds(X + (W * 0.55 - 26) * 0.60 + 3, H - 36, (W * 0.55 - 26) * 0.15 - 4, 26);
-      FStopBtn.SetBounds(X + (W * 0.55 - 26) * 0.75 + 6, H - 36, (W * 0.55 - 26) * 0.25 - 6, 26);
+        Stop, the compact Cam button DIRECTLY beside Screen and Clip beside
+        Cam - the send row splits 32% / 18% / 13% / 13% / 24% so 'Send' and
+        'Stop' stay readable and the three compact triggers keep their
+        captions. }
+      FSendBtn.SetBounds(X, H - 36, (W * 0.55 - 26) * 0.32, 26);
+      FVisionBtn.SetBounds(X + (W * 0.55 - 26) * 0.32 + 3, H - 36, (W * 0.55 - 26) * 0.18 - 4, 26);
+      FCamBtn.SetBounds(X + (W * 0.55 - 26) * 0.50 + 3, H - 36, (W * 0.55 - 26) * 0.13 - 4, 26);
+      FClipBtn.SetBounds(X + (W * 0.55 - 26) * 0.63 + 3, H - 36, (W * 0.55 - 26) * 0.13 - 4, 26);
+      FStopBtn.SetBounds(X + (W * 0.55 - 26) * 0.76 + 6, H - 36, (W * 0.55 - 26) * 0.24 - 6, 26);
       X := W * 0.55 + 6;
       {   - Fix 6: status label at the TOP of the right column, full
         column width, ~22 px - same prominent spot as the portrait
@@ -2940,6 +3011,16 @@ begin
   DarkenOneStyledControl(FChatMemo);
   DarkenOneStyledControl(FInputEdit);
   DarkenStyledControls;
+  {   - dock caption fix on show: a sidebar RESTORED as docked from ai.ini
+    starts with the 'Float' caption BuildControls stamped on it (SetMode's
+    caption refresh only runs for interactive dock changes) - this pass
+    re-derives BOTH captions from the live state, so a docked restore shows
+    'Dock: Left' / 'Dock: Right' instead of a lying 'Float'. The Mode
+    button gets the same treatment for symmetry: its caption was built from
+    the pre-INI FAskMode default, while LoadState already read the stored
+    mode - one refresh covers both. }
+  SetBtnCaption(FDockBtn, ModeCaption(FMode));
+  SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
   RefreshSpawnCaption;
   RefreshPresetCaption;
   RefreshEmotionCaption;

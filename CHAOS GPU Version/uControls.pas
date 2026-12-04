@@ -168,6 +168,15 @@ type
     FTtsEnableCheck: TCheckBox;
     FSttEnableCheck: TCheckBox;
     FMicLipSyncCheck: TCheckBox;
+    {   - configurable wake word (Voice tab): the edit holds the comma-
+      separated word list ('chaos' / 'chaos, computer, hey chaos' / ''
+      disables the filter), the checkbox mirrors WakeWordAlways (demand
+      the word even while awake). Persisted in ai.ini [Voice] WakeWord /
+      WakeWordAlways and pushed live onto GChaos through
+      ApplyAiSettingsToChaos. }
+    FWakeWordLbl: TLabel;
+    FWakeWordEdit: TEdit;
+    FWakeWordAlwaysCheck: TCheckBox;
     {   - LLM master switch (AskAI guard on the avatar): False drops
       chat requests before the HTTP client fires, so offline demos stay
       free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
@@ -307,6 +316,18 @@ type
     procedure OnTtsEnableToggle(Sender: TObject);
     procedure OnSttEnableToggle(Sender: TObject);
     procedure OnMicLipSyncToggle(Sender: TObject);
+    {   - configurable wake word (Voice tab): the edit / checkbox handlers
+      persist through SaveAiSettings and push the live value onto the
+      avatar's WakeWord / WakeWordAlways properties - the gate takes effect
+      on the very NEXT recognized utterance, no pipeline rebuild needed. }
+    {   - configurable wake word (Voice tab): FWakeWordEdit /
+      FWakeWordAlwaysCheck hook the SAME generic change / key handlers the
+      endpoint edits use (OnAiSettingChange / OnTyping / OnExit /
+      OnAiKeyUp), so the comma list persists per keystroke and pushes
+      live onto GChaos.WakeWord / .WakeWordAlways exactly like BaseURL /
+      Model / ApiKey / SystemPrompt do. OnAiSettingChange and OnAiKeyUp
+      apply the wake-word values after the (idempotent) EnsureAIClient
+      pass. }
     {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
@@ -1116,6 +1137,34 @@ begin
       recognized text is never sent to the AI. }
     FMicLipSyncCheck := AddCheck(62, 'Mic Lip-Sync Only (OBS Mode)', False);
     FMicLipSyncCheck.OnChange := OnMicLipSyncToggle;
+    {   - configurable wake word (Voice tab), right below Mic Lip-Sync Only:
+      the edit takes the comma-separated list ('chaos' default), the
+      checkbox below it mirrors WakeWordAlways. Both hook the SAME generic
+      handlers the endpoint edits use (OnAiSettingChange / OnTyping /
+      OnExit / OnAiKeyUp), so typing persists per keystroke and pushes
+      live onto GChaos in OnAiSettingChange / OnAiKeyUp. 'Empty = always
+      listen' goes into the label so the '' case is a documented,
+      deliberate choice - not a blank bug. }
+    FWakeWordLbl := AddLabel('Wake Word(s) (comma-separated, empty = always listen):');
+    FWakeWordEdit := TEdit.Create(Self);
+    FWakeWordEdit.Parent := FCurrentTab;
+    FWakeWordEdit.Position.X := CTRL_X;
+    FWakeWordEdit.Position.Y := FNextY;
+    FWakeWordEdit.Width := CTRL_W - 200;
+    FWakeWordEdit.TextPrompt := 'chaos';
+    FWakeWordEdit.Text := 'chaos';
+    FWakeWordEdit.OnChange := OnAiSettingChange;
+    FWakeWordEdit.OnTyping := OnAiSettingChange;
+    FWakeWordEdit.OnExit := OnAiSettingChange;
+    FWakeWordEdit.OnKeyUp := OnAiKeyUp;
+    FWakeWordAlwaysCheck := TCheckBox.Create(Self);
+    FWakeWordAlwaysCheck.Parent := FCurrentTab;
+    FWakeWordAlwaysCheck.Position.X := CTRL_X + CTRL_W - 190;
+    FWakeWordAlwaysCheck.Position.Y := FNextY;
+    FWakeWordAlwaysCheck.Width := 190;
+    FWakeWordAlwaysCheck.Text := 'Require Wake Word while awake';
+    FWakeWordAlwaysCheck.OnChange := OnAiSettingChange;
+    FNextY := FNextY + 34;
     {   - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
       (Mouth Y / Mouth force / Mouth width + Test TTS row): this tab stays
       about the pipeline / models, the mouth geometry tuning lives with
@@ -3150,6 +3199,16 @@ begin
       FTtsEnableCheck.IsChecked := Ini.ReadBool('Voice', 'TtsEnabled', Ini.ReadBool('Voice', 'Enabled', False));
       FSttEnableCheck.IsChecked := Ini.ReadBool('Voice', 'SttEnabled', Ini.ReadBool('Voice', 'Enabled', False) and Ini.ReadBool('Voice', 'MicEnabled', True));
       FMicLipSyncCheck.IsChecked := Ini.ReadBool('Voice', 'MicLipSyncOnly', False);
+      {   - configurable wake word: the stored list ('' = filter disabled
+        is a VALID stored value) lands in the edit + checkbox; missing keys
+        keep the avatar's own defaults ('chaos' / False). The live avatar
+        values are pushed through ApplyAiSettingsToChaos right after this
+        load pass, so a GChaos-created-before-panel start already carries
+        the persisted list. }
+      if FWakeWordEdit <> nil then
+        FWakeWordEdit.Text := Ini.ReadString('Voice', 'WakeWord', 'chaos');
+      if FWakeWordAlwaysCheck <> nil then
+        FWakeWordAlwaysCheck.IsChecked := Ini.ReadBool('Voice', 'WakeWordAlways', False);
       { Model folders: exact stored path wins when it still exists, otherwise
         the first scanned entry / empty. SelectModelEntry inserts the full
         path (short display name) at the top when the scan did not know it. }
@@ -3248,6 +3307,22 @@ begin
       Ini.WriteBool('Voice', 'SttEnabled', FSttEnableCheck.IsChecked);
     if FMicLipSyncCheck <> nil then
       Ini.WriteBool('Voice', 'MicLipSyncOnly', FMicLipSyncCheck.IsChecked);
+    {   - configurable wake word: the edit's raw text (comma list or '')
+      round-trips under [Voice] WakeWord; the always-flag beside it. The
+      avatar-side live values are the fallback so a rebuild without the
+      controls cannot lose the pick - same pattern as the webcam block. }
+    if FWakeWordEdit <> nil then
+      Ini.WriteString('Voice', 'WakeWord', FWakeWordEdit.Text)
+    else if Assigned(GChaos) then
+      Ini.WriteString('Voice', 'WakeWord', GChaos.WakeWord)
+    else
+      Ini.WriteString('Voice', 'WakeWord', 'chaos');
+    if FWakeWordAlwaysCheck <> nil then
+      Ini.WriteBool('Voice', 'WakeWordAlways', FWakeWordAlwaysCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Voice', 'WakeWordAlways', GChaos.WakeWordAlways)
+    else
+      Ini.WriteBool('Voice', 'WakeWordAlways', False);
     if FVoskCombo <> nil then
       Ini.WriteString('Models', 'VoskModelDir', SelectedVoskDir);
     if FPiperCombo <> nil then
@@ -3343,6 +3418,14 @@ begin
     mic + Vosk, answers as text + gestures). }
   GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
   GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
+  {   - configurable wake word onto the avatar (Voice tab): the edit / the
+    checkbox ARE the live source, the property write takes effect on the
+    next recognized utterance (no rebuild); a missing control (panel not
+    built yet / rebuild) falls back to the avatar's current value. }
+  if FWakeWordEdit <> nil then
+    GChaos.WakeWord := FWakeWordEdit.Text;
+  if FWakeWordAlwaysCheck <> nil then
+    GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
   if FTtsEnableCheck.IsChecked or FSttEnableCheck.IsChecked then
     { Hand the LIVE model picks over so the pipeline loads exactly what the
       combos show (empty picks degrade to text chat + SAPI TTS). The heavy
@@ -4159,6 +4242,17 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  { Wake word edit / always-checkbox ride the same generic path: the comma
+    list (or '' = filter off) and the flag go live per keystroke / click,
+    the next recognized utterance is already gated by them. EnsureAIClient
+    above is idempotent, so the per-keystroke call stays cheap. }
+  if Assigned(GChaos) then
+  begin
+    if FWakeWordEdit <> nil then
+      GChaos.WakeWord := FWakeWordEdit.Text;
+    if FWakeWordAlwaysCheck <> nil then
+      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
+  end;
 end;
 
 procedure TForm2.OnAiKeyUp(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
@@ -4173,6 +4267,15 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  { Same live push for pasted wake-word text (the paste is exactly the case
+    OnKeyUp exists for). }
+  if Assigned(GChaos) then
+  begin
+    if FWakeWordEdit <> nil then
+      GChaos.WakeWord := FWakeWordEdit.Text;
+    if FWakeWordAlwaysCheck <> nil then
+      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
+  end;
 end;
 
 procedure TForm2.OnCopyDebugLog(Sender: TObject);

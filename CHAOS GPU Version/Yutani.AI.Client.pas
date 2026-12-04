@@ -245,6 +245,11 @@ const
     + '[spawn] to reappear, [open_controls] to show the settings panel, '
     + '[close] to shut the application down (only after the user clearly confirmed it), '
     + '[open_app:name] to launch a start-menu program (only after the user clearly confirmed it). '
+    + 'You can remote-control the local MRX media player with [mrx:command] tags: '
+    + '[mrx:MRPLAY], [mrx:MRSTOP], [mrx:MRBACKWARD], [mrx:MRFORWARD], [mrx:MRFULLSCREEN], '
+    + '[mrx:MRSETVOL<0..100>] (e.g. [mrx:MRSETVOL40]), and [mrx:MRSEARCH<title>] to search a title. '
+    + 'You can play audio chimes with [synth:kind] tags: [synth:beep], [synth:bell], [synth:epiano], '
+    + '[synth:supersaw], [synth:pluck], [synth:midi:<0..127>] or [synth:sf2]. '
     + 'When the user clearly confirms a pending question, append [confirm_yes]; '
     + 'when they decline, append [confirm_no]. '
     + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, '
@@ -254,8 +259,13 @@ const
   { Mandatory opening gesture tags (parsed first, fired as the gesture event). }
   ALLOWED_TAGS: array[0..5] of string = ('neutral', 'nod', 'shake', 'tilt', 'think', 'alert');
   {  - optional control tags the parser strips from the text and fires
-    as action events (same OnActionTag channel the gesture tags use). }
-  CONTROL_TAGS: array[0..12] of string = ('look_left', 'look_right', 'look_up', 'look_down', 'look_user', 'despawn', 'spawn', 'open_controls', 'close', 'confirm_yes', 'confirm_no', 'open_app', 'click');
+    as action events (same OnActionTag channel the gesture tags use).
+    mrx / synth are parameterized exactly like open_app: the RAW text
+    after the colon rides along ('mrx:MRPLAY', 'mrx:MRSEARCHpink floyd',
+    'synth:beep', 'synth:midi:60') and the avatar-side dispatcher
+    interprets it - the client never needs the MRX protocol or the synth
+    kinds, it only fires the tag. }
+  CONTROL_TAGS: array[0..14] of string = ('look_left', 'look_right', 'look_up', 'look_down', 'look_user', 'despawn', 'spawn', 'open_controls', 'close', 'confirm_yes', 'confirm_no', 'open_app', 'click', 'mrx', 'synth');
   { ----  - provider presets + automatic 429 failover ----------------
     FAILOVER_COOLDOWN_SEC: how long a preset stays parked after a quota /
     rate-limit rejection before it becomes a failover candidate again

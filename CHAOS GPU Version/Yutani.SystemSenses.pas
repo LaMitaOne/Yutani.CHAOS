@@ -30,7 +30,7 @@ unit Yutani.SystemSenses;
  *        plus suspicious processes running straight out of %TEMP%
  *        (SUSPICIOUS_TEMP_EXE:<name>).
  *      * Startup hygiene (once at first poll): free space on C:\, OneDrive
- *        folder redirection and a software-OpenGL renderer (gtMinimal).
+ *        folder redirection and a software-OpenGL renderer (gtFallback).
  *
  *    Layer 2 - Compact AI context summary (BuildAiContextSnapshot):
  *      one token-sparing line the AI client appends to the system prompt,
@@ -173,7 +173,14 @@ type
     FOSDisplay: string;
     FScreenWidth, FScreenHeight: Integer;
     FGpuRenderer: string;
-    FGpuTier: TGpuTier;
+    { GPU tier exactly as Yutani.GPUInfo classifies it: TGPUQualityTier =
+      (gtFallback, gtLowIGPU, gtMidIGPU, gtDedicatedGPU) - the field keeps
+      the detected tier so the snapshot can name it without re-reading the
+      (immutable after init) caps record. }
+    FGpuTier: TGPUQualityTier;
+    { BenchmarkTimeMs from the GPUInfo micro-benchmark (ms for 10x 262K
+      compute dispatches; -1 = never run). Kept in the Double form the
+      record declares, not re-rounded to an Integer score. }
     FGpuComputeScoreMS: Double;
     FHardwareClass: string;
     FHardwareNote: string;
@@ -192,8 +199,8 @@ type
     procedure SampleFullscreenLocked;
     procedure SampleProcessesLocked;
     { One-shot hardware detection + startup hygiene (guarded by FLock). }
-    procedure DetectHardwareLocked(const AGpuCaps: TGpuCapabilities);
-    procedure StartupHygieneLocked(const AGpuCaps: TGpuCapabilities);
+    procedure DetectHardwareLocked(const AGpuCaps: TGPUCapabilities);
+    procedure StartupHygieneLocked(const AGpuCaps: TGPUCapabilities);
     { Formatted uptime in hours/minutes from the raw tick count. }
     function UptimeTextLocked: string;
     { Guarded getters for the public properties. }
@@ -217,13 +224,13 @@ type
       'SUSPICIOUS_TEMP_EXE:foo.exe', 'ON_BATTERY', 'POWER_AC',
       'LOAD_NORMAL') whenever a STATE CHANGE happened - at most one event
       per call, further queued events surface on the following calls. }
-    function Poll(const AGpuCaps: TGpuCapabilities; out AReflexEvent: string): Boolean;
+    function Poll(const AGpuCaps: TGPUCapabilities; out AReflexEvent: string): Boolean;
 
     { ---- Layer 2: compact context summary for the AI ------------------------
       One token-sparing single line (plus the HardwareNote) describing the
       machine, load, power, screen, time of day, active tools and fullscreen
       state. Thread-safe; refresh cheap enough for every system prompt. }
-    function BuildAiContextSnapshot(const AGpuCaps: TGpuCapabilities): string;
+    function BuildAiContextSnapshot(const AGpuCaps: TGPUCapabilities): string;
 
     { True while SHQueryUserNotificationState reports a busy / D3D fullscreen
       / presentation mode state - the host may dim or calm the avatar. }
@@ -251,6 +258,14 @@ function YutaniTimeOfDayText(out AHour: Integer): string;
   LongDayNames would follow the OS locale instead. }
 function YutaniWeekdayName(ADate: TDateTime): string;
 
+{ Short tier label for a TGPUQualityTier exactly as Yutani.GPUInfo names
+  its classes ('Fallback', 'Low iGPU', 'Mid iGPU', 'Dedicated GPU') - the
+  one-line summary the AI snapshot prints as '(Tier: ...)'. The long
+  wording (with the parenthetical explanation) lives in the caps record's
+  own TierName field, which is not always at hand at the call sites that
+  only kept the enum. }
+function YutaniGpuTierName(ATier: TGPUQualityTier): string;
+
 implementation
 
 const
@@ -277,6 +292,26 @@ end;
 function YutaniWeekdayName(ADate: TDateTime): string;
 begin
   Result := YUTANI_DAY_NAMES[DayOfWeek(ADate)];
+end;
+
+function YutaniGpuTierName(ATier: TGPUQualityTier): string;
+begin
+  { Short labels aligned with the TGPUQualityTier order Yutani.GPUInfo
+    declares (gtFallback, gtLowIGPU, gtMidIGPU, gtDedicatedGPU); the
+    case-based form (no array indexed by the enum) keeps it robust even
+    if GPUInfo later grows more members. }
+  case ATier of
+    gtFallback:
+      Result := 'Fallback';
+    gtLowIGPU:
+      Result := 'Low iGPU';
+    gtMidIGPU:
+      Result := 'Mid iGPU';
+    gtDedicatedGPU:
+      Result := 'Dedicated GPU';
+  else
+    Result := 'Unknown';
+  end;
 end;
 
 function YutaniTimeOfDayText(out AHour: Integer): string;
@@ -361,7 +396,11 @@ begin
   FOSDisplay := '';
   FScreenWidth := 0;
   FScreenHeight := 0;
-  FGpuTier := gtUnknown;
+  { gtFallback is the lowest real TGPUQualityTier value (= the GPUInfo
+    'no GL 4.3 compute / software renderer' bucket) and therefore the
+    correct pre-detection default: before the first Poll the hardware is
+    simply not classified yet. }
+  FGpuTier := gtFallback;
   FGpuComputeScoreMS := -1;
   FActiveTools := '';
   FDiskFreeGB := -1;
@@ -604,7 +643,7 @@ begin
   end;
 end;
 
-procedure TYutaniSystemSenses.DetectHardwareLocked(const AGpuCaps: TGpuCapabilities);
+procedure TYutaniSystemSenses.DetectHardwareLocked(const AGpuCaps: TGPUCapabilities);
 var
   SI: TSystemInfo;
   Cores, RamGB100: Integer;
@@ -632,19 +671,21 @@ begin
   RamGB100 := Integer((FTotalRamMB * 100 + 512) div 1024);
   RamGB := RamGB100 / 100;
   FGpuRenderer := AGpuCaps.Renderer;
-  FGpuTier := AGpuCaps.Tier;
-  FGpuComputeScoreMS := AGpuCaps.ComputeScoreMS;
+  FGpuTier := AGpuCaps.QualityTier;
+  FGpuComputeScoreMS := AGpuCaps.BenchmarkTimeMs;
   { Honest classification: GPU tier first (the renderer string is the most
     reliable signal), then CPU cores / RAM as sanity floors. A 'High' tier
     with a 2-core / 4 GB host is still no workstation - and a potato GPU on
-    a 16 GB machine stays a potato. }
+    a 16 GB machine stays a potato. The tier ladder mirrors the real
+    TGPUQualityTier order: gtFallback = software / no-compute potato,
+    gtLowIGPU = weak iGPU, gtMidIGPU = balanced, gtDedicatedGPU = fast. }
   Cores := FCores;
   Score := 0;
-  if FGpuTier = gtMinimal then
+  if FGpuTier = gtFallback then
     Score := Score - 4
-  else if FGpuTier = gtLow then
+  else if FGpuTier = gtLowIGPU then
     Score := Score - 2
-  else if FGpuTier = gtHigh then
+  else if FGpuTier = gtDedicatedGPU then
     Score := Score + 3;
   if Cores >= 8 then
     Score := Score + 1
@@ -661,15 +702,15 @@ begin
   else
     FHardwareClass := 'mid-range PC';
   { Character hint per class (spec wording preserved verbatim). }
-  if (FGpuTier = gtMinimal) or (FGpuTier = gtLow) or (Score <= -2) then
+  if (FGpuTier = gtFallback) or (FGpuTier = gtLowIGPU) or (Score <= -2) then
     FHardwareNote := NOTE_POTATO
-  else if FGpuTier = gtHigh then
+  else if FGpuTier = gtDedicatedGPU then
     FHardwareNote := NOTE_HIGHEND
   else
     FHardwareNote := NOTE_MIDRANGE;
 end;
 
-procedure TYutaniSystemSenses.StartupHygieneLocked(const AGpuCaps: TGpuCapabilities);
+procedure TYutaniSystemSenses.StartupHygieneLocked(const AGpuCaps: TGPUCapabilities);
 var
   FreeAvail, Total, TotalFree: UInt64;
   Desktop: string;
@@ -677,7 +718,8 @@ begin
   { One-shot startup diagnostics - they only feed the AI snapshot, never a
     reflex: free space on C:\, OneDrive folder redirection in the user
     profile and whether the GPU detection landed on a software renderer
-    (gtMinimal = llvmpipe / GDI class - worth a dry remark). }
+    (gtFallback / IsSoftwareAdapter = llvmpipe / GDI class - worth a dry
+    remark). }
   if YutaniGetDiskFreeSpaceExW('C:\', FreeAvail, Total, TotalFree) then
     FDiskFreeGB := Round((TotalFree / (1024.0 * 1024.0 * 1024.0)) * 10) / 10
   else
@@ -685,7 +727,7 @@ begin
   Desktop := YutaniRegReadString(HKEY_CURRENT_USER,
     'Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders', 'Desktop');
   FOneDriveRedirect := Pos('OneDrive', Desktop) > 0;
-  FSoftwareRenderer := AGpuCaps.Tier = gtMinimal;
+  FSoftwareRenderer := (AGpuCaps.QualityTier = gtFallback) or AGpuCaps.IsSoftwareAdapter;
 end;
 
 function TYutaniSystemSenses.UptimeTextLocked: string;
@@ -704,7 +746,7 @@ end;
 
 { ---- public entry points ------------------------------------------------------- }
 
-function TYutaniSystemSenses.Poll(const AGpuCaps: TGpuCapabilities; out AReflexEvent: string): Boolean;
+function TYutaniSystemSenses.Poll(const AGpuCaps: TGPUCapabilities; out AReflexEvent: string): Boolean;
 var
   NowMS: UInt64;
 begin
@@ -749,7 +791,7 @@ begin
   end;
 end;
 
-function TYutaniSystemSenses.BuildAiContextSnapshot(const AGpuCaps: TGpuCapabilities): string;
+function TYutaniSystemSenses.BuildAiContextSnapshot(const AGpuCaps: TGPUCapabilities): string;
 var
   Cpu, Renderer, TierName, HWClass, HWNote, OS, Up, Tools: string;
   RamGB, FreeGB: Double;
@@ -771,9 +813,14 @@ begin
     Renderer := FGpuRenderer;
     if Renderer = '' then
       Renderer := AGpuCaps.Renderer;
-    TierName := TGpuTierNames[FGpuTier];
-    if FGpuTier = gtUnknown then
-      TierName := TGpuTierNames[AGpuCaps.Tier];
+    { Tier name: GPUInfo already formats it ('Fallback (CPU / Software /
+      No GL 4.3 Compute)', 'Dedicated / High-Speed GPU', ...) - take the
+      detected field, fall back to the caps record's TierName when the
+      one-shot detection has not cached a tier yet (constructor default
+      gtFallback with an empty renderer means 'not classified'). }
+    TierName := YutaniGpuTierName(FGpuTier);
+    if (FGpuTier = gtFallback) and (AGpuCaps.QualityTier <> gtFallback) then
+      TierName := AGpuCaps.TierName;
     HWClass := FHardwareClass;
     HWNote := FHardwareNote;
     Build := FOSBuild;

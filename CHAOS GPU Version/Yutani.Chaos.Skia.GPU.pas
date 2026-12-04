@@ -1,6 +1,6 @@
 ﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
- *  Yutani C.H.A.O.S. Skia GPU v0.51 - Holographic AI Desktop Overlay
+ *  Yutani C.H.A.O.S. Skia GPU v0.52 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
  *  Module : Yutani.Chaos.Skia.GPU
  *  Type   : GPU-Accelerated Holographic AI Interface & Desktop Canvas
@@ -34,10 +34,10 @@
 interface
 
 uses
-  Winapi.Windows, Winapi.ShellAPI, System.SysUtils, System.Types, System.Classes,
-  System.Math, System.Math.Vectors, System.UITypes, System.SyncObjs,
+  Winapi.Windows, Winapi.ShellAPI, Winapi.WinSock2, System.SysUtils, System.Types,
+  System.Classes, System.Math, System.Math.Vectors, System.UITypes, System.SyncObjs,
   System.IniFiles, System.IOUtils, System.Generics.Collections, System.Threading,
-  System.StrUtils, FMX.Types, FMX.Controls, FMX.Graphics, FMX.Forms,
+  System.StrUtils, System.JSON, FMX.Types, FMX.Controls, FMX.Graphics, FMX.Forms,
   FMX.Platform.Win, FMX.Skia, System.Skia, uSkiaCustomThreadedBase,
   uSkiaAliveHighlighter, Yutani.MeshLoader, Yutani.PhotoTo3D, Yutani.AI.Client,
   Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam;
@@ -50,7 +50,13 @@ const
     pool simply grows; the tier recommendation logic is untouched). }
   PARTICLE_MAX = 2000000;
   DEFAULT_PARTICLE_BUDGET = 250000;
-  SSBO_PARTICLE_SIZE = 52;
+  {   - 64-byte particle stride: the .glb texture upgrade grew the SSBO
+    struct by a fourth 16-byte word (color/flags/pad0/pad1 + colPacked/
+    pad2/pad3 after the 36 bytes of position/velocity/target floats), so
+    the std430 array stride is an exact multiple of 16 now - both the
+    GLSL declaration and TParticleCPU keep this same layout, and
+    SSBO_PARTICLE_SIZE must match SizeOf(TParticleCPU) byte for byte. }
+  SSBO_PARTICLE_SIZE = 64;
   DEPTH_MAP_STEP = 10;
   { Kill switch for the zero-copy persistent-mapped readback. Defaults to
     False: several AMD OpenGL drivers (e.g. Vega iGPU on Windows) do not
@@ -127,6 +133,38 @@ const
   AUTO_DIM_ALPHA = 0.22;
   AUTO_DIM_SPEED = 8.0;
 
+  {   - MRX Player remote control over UDP: the exact protocol port the MRX
+    player listens on, and the two targets every command packet goes to -
+    loopback (same PC, the player running alongside this avatar) plus the
+    classic 192.168.0.x home-network broadcast so a player on another box
+    hears it too. Sending NEVER binds port 1777 (that is the player's bind),
+    so the helper coexists with a running player on the same machine. }
+  MRX_UDP_PORT = 1777;
+  MRX_UDP_HOST_LOCAL = '127.0.0.1';
+  MRX_UDP_HOST_BROADCAST = '192.168.0.255';
+
+{   - MRX Player remote control: fires one UDP datagram carrying ACmd (the
+  exact protocol command, e.g. 'MRPLAY', 'MRSTOP', 'MRSETVOL50',
+  'MRSEARCHquery') to 127.0.0.1:1777 AND to 192.168.0.255:1777. Plain
+  sendto() on a fresh socket per call - no bind, no connect, no receive -
+  which is exactly why it works alongside the running player: the player
+  OWNS port 1777 inbound, this side only sends. Zero dependencies beyond
+  Winapi.WinSock2: WSAStartup once per process, socket, sendto, close.
+  Returns True when at least the loopback datagram left the socket. Never
+  raises - an unreachable broadcast is silently skipped (sendto to a
+  broadcast address may error on networks that block it; the local one is
+  the one that matters). }
+function SendMrxUdpCommand(const ACmd: string): Boolean;
+
+{   - Parses an MRX voice / chat trigger ('mrx play', 'mrx stop', 'mrx
+  vollbild', 'mrx suche titel', 'mrx lautstärke 40', 'mrx volume 65',
+  also with the word mrx at the END or plain 'mrplay' style): returns the
+  exact protocol command ('MRPLAY' / 'MRSTOP' / 'MRBACKWARD' / ... /
+  'MRSETVOL40' / 'MRSEARCHtitel') or '' when the text contains no MRX
+  trigger. Public so the sidebar / typed chat could reuse the same
+  German + English phrase list the voice path uses. }
+function MrxCommandFromText(const AText: string): string;
+
 type
   TChaosState = (csIdle, csForming, csActive, csFading, csFinished);
 
@@ -160,6 +198,14 @@ type
     Color: Cardinal;
     Flags: Cardinal;
     Pad0, Pad1: Cardinal;
+    {   - .glb texture / material color: the sampled RGBA byte (0 = no
+      sample, the holo shader falls back to uFaceColor) written by the
+      GLB loader's barycentric UV sampler. Packed after the normal pads
+      so the record lands at exactly 64 bytes - the 16-byte std430
+      alignment BOTH sides need (GLSL: 9 floats + color/flags/pad0/pad1/
+      colPacked/pad2/pad3 = 36 + 7*4 = 64; stride 64 = 4 * 16). }
+    ColPacked: Cardinal;
+    Pad2, Pad3: Cardinal;
   end;
 
 type
@@ -747,6 +793,14 @@ type
     FMeshBase: TArray<TMeshParticlePoint>;
     FMeshScale: Single;
     FMeshFlipY: Boolean;
+    {   - .glb texture / material sampling (Part B1): parallel to
+      FMeshResult.Points, one packed Cardinal RGBA per point (0 = not
+      sampled, the shader falls back to uFaceColor). Filled by
+      ExtractGlbTextureColors right after the mesh loader ran, from the
+      first embedded PNG/JPEG image (barycentric UV interpolation) and /
+      or pbrMetallicRoughness.baseColorFactor. Rebuilt together with the
+      points on every LoadMeshFile / reload. }
+    FMeshPointColors: TArray<Cardinal>;
     FMorphWeights: TArray<Single>;
     FActiveSequence: Integer;
     FAnimTime: Double;
@@ -789,6 +843,18 @@ type
       Both off keep the pipeline away entirely - pure text chat. }
     FVoiceTtsEnabled: Boolean;
     FVoiceSttEnabled: Boolean;
+    {   - configurable wake word: comma-separated word list ('chaos' by
+      default; 'chaos, computer, hey chaos' matches ANY of them), '' disables
+      wake-word filtering entirely (every utterance reaches the AI - the
+      old behaviour). WakeWordAlways=True demands the word even while the
+      avatar is awake; the default False listens directly when awake /
+      active (State not in [csFading, csFinished]) and only requires the
+      word to wake the despawned / sleeping avatar. Both persisted by the
+      panel in ai.ini [Voice] WakeWord / WakeWordAlways and live-writable
+      through the properties below. Read on the audio worker thread's
+      marshalled handler only, so no lock is needed. }
+    FWakeWord: string;
+    FWakeWordAlways: Boolean;
     { Deferred wiring: ActivatePendingVoice is called from the controls panel
       after the user saved model paths to the INI; it sets up the pipeline and
       wires its events. Kept public so the panel can call it explicitly. }
@@ -1107,6 +1173,17 @@ type
     function FindOwnerForm: TForm;
     procedure ApplyStayOnTop;
     procedure BuildMeshTargets(const APoints: TArray<TMeshParticlePoint>);
+    {   - Part B1: .glb texture / material color extraction. Parses the
+      .glb container (12-byte header + JSON chunk + BIN chunk), decodes the
+      first embedded PNG/JPEG image via TSkImage.MakeFromEncoded +
+      ReadPixels into an RGBA byte buffer, reads the
+      pbrMetallicRoughness.baseColorFactor of each material and resamples
+      every mesh point's color by barycentric interpolation of the
+      TEXCOORD_0 UVs into FMeshPointColors (0 = no sample for that
+      point). Completely self-contained: the external Yutani.MeshLoader
+      unit stays untouched, nothing is taken away when the model has no
+      images / UVs / materials. }
+    procedure ExtractGlbTextureColors(const AFileName: string);
     { Folds the head min/max fields into FHeadCenter / FHeadSize and clamps
       the size components to >= 1 so the shader's rel = (tgt - center) / size
       division can never blow up on a degenerate (flat) dimension. Called at
@@ -1274,6 +1351,18 @@ type
       the pipeline; otherwise the status returns to Idle after the
       gestures. }
     procedure AskAI(const AText: string);
+    {   - configurable wake word helpers (see FWakeWord): SplitWakeWords
+      parses the comma list, WakeWordInText is the pure matcher,
+      PassesWakeWordGate is the policy gate HandleSpeechFinal applies
+      before AskAI (word needed while sleeping / with Always on). }
+    function SplitWakeWords(const AValue: string): TArray<string>;
+    function WakeWordInText(const AText, AWords: string): Boolean;
+    function PassesWakeWordGate(const AText: string): Boolean;
+    {   - dispatcher for the [synth:*] audio-tool family (see the pipeline's
+      SynthPlay* methods): routes the already-split argument into the right
+      chime, notes the call in the log and no-ops on missing DLLs. Called
+      from HandleAICommandTag only. }
+    procedure HandleSynthCommandTag(const AArg: string);
     {   - Webcam vision trigger detection ("schau mich an", "guck mich an",
       "sieh mich an", "look at me", "who am i", "wie sehe ich aus", ...):
       True for chat / voice turns that want the user SEEN. AskAI routes
@@ -1325,6 +1414,11 @@ type
     { Split toggles + pipeline access for the controls panel. }
     property VoiceTtsEnabled: Boolean read FVoiceTtsEnabled write SetVoiceTtsEnabled;
     property VoiceSttEnabled: Boolean read FVoiceSttEnabled write SetVoiceSttEnabled;
+    {   - configurable wake word (see the field block above): the panel's
+      Voice tab writes the live list / always-flag through these; the
+      audio-thread handler reads them after each marshalled final result. }
+    property WakeWord: string read FWakeWord write FWakeWord;
+    property WakeWordAlways: Boolean read FWakeWordAlways write FWakeWordAlways;
     property VoicePipeline: TYutaniVoicePipeline read FVoicePipeline;
     property AIClient: TYutaniAIClient read FAIClient;
     {   - The zero-dependency webcam module (local face tracking + on-demand
@@ -1661,6 +1755,158 @@ implementation
 var
   VoiceInitLock: TObject = nil;
   VoiceInitShuttingDown: Boolean = False;
+  {   - MRX UDP state: WSAStartup runs ONCE per process (the first command
+    lazily brings the socket layer up), failures latch so a dead WinSock
+    never retries on every command. }
+  MrxWsaStarted: Boolean = False;
+  MrxWsaFailed: Boolean = False;
+
+function SendMrxUdpCommand(const ACmd: string): Boolean;
+var
+  WsaData: TWSAData;
+  Sock: TSocket;
+  AddrLocal, AddrBcast: TSockAddrIn;
+  BufA: AnsiString;
+  NLocal: Integer;
+  { setsockopt needs a typed option buffer: Winapi.WinSock2 declares the
+    optval parameter as var Integer-compatible pointer, so a literal '1'
+    string (old WinShoe idiom) fails dcc64's type check (E2008). Passing
+    the address of a real Integer with SizeOf is the form the modern
+    translation compiles cleanly. }
+  OptVal: Integer;
+begin
+  { Zero-dependency UDP send: one datagram with the exact protocol string
+    to loopback first (same-PC player), then to the 192.168.0.255 broadcast
+    (player on another home-network box). Fresh socket per call, SO_BROADCAST
+    for the second datagram, no bind anywhere - the MRX player owns port 1777
+    inbound on its side, this helper is a pure sender and can therefore run
+    alongside the player on the SAME machine. Errors on the broadcast leg
+    (networks blocking 255-addresses) do not fail the call when loopback
+    went out. }
+  Result := False;
+  if Trim(ACmd) = '' then
+    Exit;
+  if MrxWsaFailed then
+    Exit;
+  if not MrxWsaStarted then
+  begin
+    FillChar(WsaData, SizeOf(WsaData), 0);
+    if WSAStartup($0202, WsaData) <> 0 then
+    begin
+      MrxWsaFailed := True;
+      Exit;
+    end;
+    MrxWsaStarted := True;
+  end;
+  { Ansi buffer: the protocol is plain ASCII commands ('MRPLAY', ...),
+    a WideChar sendto would double the bytes. }
+  BufA := AnsiString(ACmd);
+  Sock := socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if Sock = INVALID_SOCKET then
+    Exit;
+  try
+    FillChar(AddrLocal, SizeOf(AddrLocal), 0);
+    AddrLocal.sin_family := AF_INET;
+    AddrLocal.sin_port := htons(MRX_UDP_PORT);
+    AddrLocal.sin_addr.S_addr := inet_addr(MRX_UDP_HOST_LOCAL);
+    NLocal := sendto(Sock, BufA[1], Length(BufA), 0, PSockAddr(@AddrLocal), SizeOf(AddrLocal));
+    Result := (NLocal = Length(BufA));
+    { Broadcast leg: enable it on this socket, aim at 192.168.0.255. A
+      refused / unroutable broadcast (different subnet) is logged as a
+      soft miss - the loopback datagram already did the same-PC job. }
+    try
+      AddrBcast := AddrLocal;
+      AddrBcast.sin_addr.S_addr := inet_addr(MRX_UDP_HOST_BROADCAST);
+      OptVal := 1;
+      if setsockopt(Sock, SOL_SOCKET, SO_BROADCAST, PAnsiChar(@OptVal), SizeOf(OptVal)) = 0 then
+        sendto(Sock, BufA[1], Length(BufA), 0, PSockAddr(@AddrBcast), SizeOf(AddrBcast));
+    except
+      { setsockopt / sendto are plain integer returns and never raise; this
+        net only guards a hypothetical WinSock translation quirk. }
+    end;
+  finally
+    closesocket(Sock);
+  end;
+end;
+
+function MrxCommandFromText(const AText: string): string;
+var
+  Low: string;
+
+  { Extracts the trailing 0..100 integer after AVolumeWord ('lautstärke 40'
+  / 'volume 65'); '' when the word is missing or the number is invalid. }
+  function VolumeAfter(const AVolumeWord: string): string;
+  var
+    P: Integer;
+    NumTxt: string;
+    Val: Integer;
+  begin
+    Result := '';
+    P := Pos(AVolumeWord, Low);
+    if P = 0 then
+      Exit;
+    NumTxt := Trim(Copy(Low, P + Length(AVolumeWord), MaxInt));
+    if (NumTxt = '') or (not TryStrToInt(NumTxt, Val)) then
+      Exit;
+    if (Val < 0) or (Val > 100) then
+      Exit;
+    Result := 'MRSETVOL' + IntToStr(Val);
+  end;
+
+  { Extracts the search term after ASearchWord ('suche', 'search', 'finde',
+  'find') -> 'MRSEARCH<term>'; '' when nothing follows the word. }
+  function SearchAfter(const ASearchWord: string): string;
+  var
+    P: Integer;
+    Term: string;
+  begin
+    Result := '';
+    P := Pos(ASearchWord, Low);
+    if P = 0 then
+      Exit;
+    Term := Trim(Copy(Low, P + Length(ASearchWord), MaxInt));
+    if Term = '' then
+      Exit;
+    Result := 'MRSEARCH' + Term;
+  end;
+
+begin
+  { Direct German / English voice & chat triggers. The trigger word 'mrx'
+  (or 'mrx player') must appear; the mapped command follows it (or precedes
+  it - 'spiel was auf mrx' style also matches because every probe is a plain
+  substring test on the lower-cased text, exactly like the webcam phrase
+  detector). Returns the EXACT protocol command, '' when no trigger hit. }
+  Result := '';
+  Low := LowerCase(Trim(AText));
+  if Pos('mrx', Low) = 0 then
+    Exit;
+  { Transport / playback verbs. }
+  if Pos('play', Low) > 0 then
+    Exit('MRPLAY');
+  if Pos('stop', Low) > 0 then
+    Exit('MRSTOP');
+  if (Pos('back', Low) > 0) or (Pos('zuruck', Low) > 0) or (Pos('rück', Low) > 0) then
+    Exit('MRBACKWARD');
+  if (Pos('forward', Low) > 0) or (Pos('vor', Low) > 0) or (Pos('vorwärts', Low) > 0) then
+    Exit('MRFORWARD');
+  if (Pos('fullscreen', Low) > 0) or (Pos('vollbild', Low) > 0) or (Pos('vollbildschirm', Low) > 0) then
+    Exit('MRFULLSCREEN');
+  { Volume first needs the number parse, then falls through to nothing when
+    the word is there but the value is malformed. }
+  Result := VolumeAfter('lautstärke');
+  if Result = '' then
+    Result := VolumeAfter('volume');
+  if Result <> '' then
+    Exit;
+  { Search: German 'suche <titel>' / English 'search <term>' / 'finde'. }
+  Result := SearchAfter('suche ');
+  if Result = '' then
+    Result := SearchAfter('search ');
+  if Result = '' then
+    Result := SearchAfter('finde ');
+  if Result = '' then
+    Result := SearchAfter('find ');
+end;
 { ----   - SHGetKnownFolderPath import ------------------------------------
   Shell32 exports it since Vista, but the older Winapi.ShellAPI translation
   units do not declare it (the newer ones gate the declaration behind
@@ -1690,7 +1936,7 @@ const
     // GLSL 4.30 compute shader - one work item per particle.
     '#version 430 core'#10 + 'layout(local_size_x = 256) in;'#10 +
     // Particle pool in a std430 SSBO; uOutput is the RGBA8 splat target.
-    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
+    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
     // CPU uniforms: timing, resolution, state machine, look/pivot, palette.
     'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform int   uState;'#10 + 'uniform float uChaosLevel;'#10 + 'uniform float uMouthOpen;'#10 + 'uniform float uEyeOpeness;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uEmotionMode;'#10 + 'uniform vec4  uFaceColor;'#10 + 'uniform vec4  uEyeColor;'#10 + 'uniform vec4  uMouthColor;'#10 + 'uniform vec4  uAccentColor;'#10 +
     // uTrigY/uTrigX: cos/sin of the neck-pivot rotation at the smoothstep
@@ -1735,7 +1981,7 @@ const
     // GLSL 4.30 compute shader - holo-style renderer, one work item per particle.
     '#version 430 core'#10 + 'layout(local_size_x = 256) in;'#10 +
     // Particle pool in a std430 SSBO; uOutput is the RGBA8 splat target.
-    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
+    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
     // CPU uniforms: timing, resolution, state machine, look/pivot, style, palette.
     'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 +
     //   v0.7 - glitch burst strength (0 = off, 1 = full): while it decays
@@ -1992,15 +2238,21 @@ const
 // Inner-core particles scale their kernels with uInnerAppearance.y so
 // the brain keeps a denser look independent of the shell size knob.
     '  float sizeScale = innerCore ? uInnerAppearance.y : uParticleSize;'#10 + '  coreRadius *= sizeScale;'#10 + '  glowRadius *= sizeScale;'#10 +
-// Solid style: larger kernels let neighbouring particles merge into a
-// continuous translucent surface.
-    '  if (uHoloStyle == 4) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
+// Solid / Darkmode / Cartoon: larger kernels let neighbouring particles
+// merge into a continuous closed surface (Part B2 - 1.45x splat radius,
+// 1.35x glow), so the three shaded styles read as solid 3D forms.
+    '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
 // Base colour shared by every style: a $FE alpha byte marks a per-part
 // or inner-core tint written by the CPU; photo vertex colours carry
 // $FF with a non-white RGB; anything else falls back to uFaceColor.
 // Speaking mouth particles drift toward the accent colour in step with
 // the speech pulse.
-    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + ''#10 + // '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
+//   - Part B1: colPacked ($FD alpha mark) carries the .glb texture /
+// baseColorFactor sample. Albedo = colPacked when present, else the
+// classic uFaceColor path; the packed sample is also decoded here so
+// the style branches below (Solid / Darkmode / Cartoon) can light a
+// textured surface instead of the flat face colour.
+    '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 + ''#10 + // '  col.rgb = mix(col.rgb, uAccentColor.rgb, 0.50 * speech);'#10 +
 //   - subtile mood accents: ONLY the eye particles, the mouth-slit
 // speech wave and (further below) the rim light drift toward the mood
 // colour. The tint amount is capped at uMoodTintStrength (0 when no mood
@@ -2023,7 +2275,7 @@ const
     '  float flick = 0.90 + 0.10 * sin(uTime * 14.0 + float(idx) * 1.31);'#10 +
 // Solid style dampens the scanline flicker so the merged kernels read
 // as one cohesive shaded form instead of a shimmering cloud.
-    '  if (uHoloStyle == 4) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye) baseIntensity *= uEyeBrightness; baseIntensity += 0.30 * speech;'#10 + ''#10 +
+    '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) flick = mix(flick, 1.0, 0.85);'#10 + '  float pulse = innerCore ? (0.6 + 0.4 * sin(uTime * 6.0 + float(idx) * 0.21)) : 1.0;'#10 + ''#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * facing * flick * (innerCore ? uInnerAppearance.x : uGlowIntensity);'#10 + '  if (isEye) baseIntensity *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye) baseIntensity *= uEyeBrightness; baseIntensity += 0.30 * speech;'#10 + ''#10 +
 // ---- style-specific surface modulation on top of the shared base ----
 // Hologram: subtle horizontal scanlines plus a soft rim-light edge.
     '  if (uHoloStyle == 0) {'#10 + '    col.rgb *= 0.82 + 0.18 * sin(tgt.y * 0.9 - uTime * 4.0);'#10 + '    baseIntensity += rim * 0.35;'#10 + '  } else if (uHoloStyle == 1 && !isEye) {'#10 +
@@ -2039,23 +2291,58 @@ const
 // interior fill dims to 0.35 while contour lines and strong rim edges
 // glow in the accent colour.
     '    float ringY = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.y * 0.18) - 0.5));'#10 + '    float ringZ = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.z * 0.18) - 0.5));'#10 + '    float grid = max(ringY, ringZ);'#10 + '    float contour = max(grid, rim * 0.9);'#10 + '    baseIntensity *= mix(0.35, 1.0, contour);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, contour * 0.85);'#10 + '  } else if (uHoloStyle == 4) {'#10 +
-// Solid: directional studio shading from the mesh normal (key light
-// from above, fill from the front) plus a crisp rim highlight, so the
-// dense surface reads as a lit 3D form.
-    '    float topLight = clamp(0.55 - normal.y * 0.45, 0.25, 1.25);'#10 + '    float frontLight = clamp(normal.z * 0.65 + 0.45, 0.25, 1.2);'#10 + '    baseIntensity *= topLight * frontLight;'#10 + '    baseIntensity += rim * 0.45;'#10 + '  } else if (uHoloStyle == 5) {'#10 +
-// Darkmode (bioluminescent): the ordinary shell dims to a dark, silky
-// shimmer (22 % intensity, 45 % colour) while eyes, the inner core and
-// the speech energy keep their FULL HDR glow (their branches above
-// never enter this dimming) - they read as glowing organs on a midnight
-// surface. The rim stays at 0.45 so the silhouette edge carries a faint
-// bioluminescent outline.
-    '    if (!isEye && !innerCore) {'#10 + '      baseIntensity *= 0.22;'#10 + '      col.rgb *= 0.45;'#10 + '    }'#10 + '    baseIntensity += rim * 0.45;'#10 + '  } else if (uHoloStyle == 6) {'#10 +
-// Cartoon (cel-shaded + ink outline): the continuous facing term is
-// quantized into three hard steps (floor(facing * 3 + 0.2) / 2.5 lands
-// on ~0.08 / 0.48 / 0.88) so the surface reads as flat cel bands;
-// grazing rim edges darken 88 % for the ink contour while the outline
-// particles themselves brighten 30 %, a classic toon rim line.
-    '    float cel = floor(facing * 3.0 + 0.2) / 2.5;'#10 + '    baseIntensity *= mix(0.35, 1.25, cel);'#10 + '    if (!isEye && rim > 0.65 * uRimLightStrength) {'#10 + '      col.rgb *= 0.12;'#10 + '      baseIntensity *= 1.3;'#10 + '    }'#10 + '  } else {'#10 +
+// Solid - Textured Sculpture (Part B3): albedo from the .glb texture /
+// baseColorFactor sample (texel, $FD mark) when present, else uFaceColor.
+// Soft 3-point lighting (key above, fill front, back/rim), a gentle
+// Blinn-Phong specular and a subtle Fresnel rim let the closed surface
+// read as a lit sculpture while keeping the hologram flicker calm.
+    '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 +
+    '    vec3 keyDir   = normalize(vec3(-0.35, 0.75, 0.55));'#10 +
+    '    vec3 fillDir  = normalize(vec3( 0.40, 0.15, 0.80));'#10 +
+    '    vec3 backDir  = normalize(vec3( 0.30, 0.55, -0.75));'#10 +
+    '    vec3 viewDir  = vec3(0.0, 0.0, 1.0);'#10 +
+    '    float ndl = clamp(dot(normal, keyDir), 0.0, 1.0) * 0.62 +'#10 +
+    '                clamp(dot(normal, fillDir), 0.0, 1.0) * 0.28 +'#10 +
+    '                clamp(dot(normal, backDir), 0.0, 1.0) * 0.10;'#10 +
+    '    vec3 halfV = normalize(keyDir + viewDir);'#10 +
+    '    float spec = pow(max(dot(normal, halfV), 0.0), 24.0) * 0.35;'#10 +
+    '    float fres = pow(1.0 - clamp(dot(normal, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 +
+    '    col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 +
+    '    baseIntensity *= (0.55 + 0.55 * ndl);'#10 +
+    '    baseIntensity += rim * 0.28;'#10 +
+    '  } else if (uHoloStyle == 5) {'#10 +
+// Darkmode - Black Obsidian (Part B4): the shell renders as deep polished
+// black obsidian with sharp glassy speculars and a silky rim in the
+// accent colour; the eyes, inner core and speech energy keep their FULL
+// HDR glow so they shine sharply out of the black surface.
+    '    if (!isEye && !innerCore) {'#10 +
+    '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 +
+    '      float spec = pow(max(dot(normal, normalize(vec3(0.35, -0.55, 0.75))), 0.0), 32.0);'#10 +
+    '      col.rgb = obsidian * (0.35 + 0.65 * clamp(dot(normal, vec3(0.0, 0.6, 0.8)), 0.0, 1.0));'#10 +
+    '      col.rgb += spec;'#10 +
+    '      col.rgb += pow(rim, 2.2) * uAccentColor.rgb * 0.65;'#10 +
+    '      baseIntensity = mix(0.35, 1.05, clamp(dot(normal, vec3(0.0, 0.6, 0.8)), 0.0, 1.0));'#10 +
+    '    }'#10 +
+    '    baseIntensity += rim * 0.20;'#10 +
+    '  } else if (uHoloStyle == 6) {'#10 +
+// Cartoon - Cel-Shading + Black Ink Outline (Part B5): the albedo (texel
+// or uFaceColor) is quantized into 3 hard cel steps on ndotl, a crisp
+// anime highlight steps at 0.92 spec, and grazing edges (rim > 0.58) get
+// the dark ink outline vec3(0.02, 0.02, 0.04) - while eyes and speech
+// energy stay bright.
+    '    vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 +
+    '    vec3 lightDir = normalize(vec3(-0.3, 0.65, 0.7));'#10 +
+    '    float ndotl = clamp(dot(normal, lightDir), 0.0, 1.0);'#10 +
+    '    vec3 halfV = normalize(lightDir + vec3(0.0, 0.0, 1.0));'#10 +
+    '    float spec = pow(max(dot(normal, halfV), 0.0), 32.0);'#10 +
+    '    float toon = (ndotl > 0.55) ? 1.15 : ((ndotl > 0.15) ? 0.78 : 0.42);'#10 +
+    '    col.rgb = albedo * toon + step(0.92, spec) * 0.45;'#10 +
+    '    baseIntensity *= mix(0.45, 1.15, toon);'#10 +
+    '    if (!isEye && rim > 0.58) {'#10 +
+    '      col.rgb = vec3(0.02, 0.02, 0.04);'#10 +
+    '      baseIntensity *= 1.25;'#10 +
+    '    }'#10 +
+    '  } else {'#10 +
 // Unknown style id: plain rim edge boost only.
     '    baseIntensity += rim * 0.3;'#10 + '  }'#10 + ''#10 +
 //   - mood accent on the rim light: silhouette-edge particles drift
@@ -2081,8 +2368,36 @@ const
     '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 +
 // Glow-kernel softness: the denominator fraction widens the falloff;
 // inner-core particles take theirs from uInnerAppearance.z.
-    '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 +
-    '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '      if (a <= 0.004) continue;'#10 + '      vec4 src = vec4(col.rgb * a, a);'#10 + '      vec4 dst = imageLoad(uOutput, px);'#10 + '      float outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '      vec3 outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
+    '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 +
+//   - Part B2: src/dst/outA/outRGB are declared once before the splat loop
+// so both the closed-surface branch (4/5/6) and the classic additive path
+// assign them without re-declaring inside the loop body.
+    '  vec4 src = vec4(0.0);'#10 + '  vec4 dst = vec4(0.0);'#10 + '  float outA = 0.0;'#10 + '  vec3 outRGB = vec3(0.0);'#10 +
+    '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 +
+    '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 +
+//   - Part B2 closed-surface coverage: Solid / Darkmode / Cartoon splash
+// a DENSE alpha (core kernel alone, saturating near the centre) but a
+// clamped, non-additive intensity so overlapping kernels blend into a
+// continuous surface instead of blowing out into additive white. The
+// classic (core + glow) * baseIntensity path stays untouched for every
+// other style.
+    '      float a;'#10 +
+    '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) {'#10 +
+    '        a = clamp(core * min(baseIntensity + 0.30, 1.0), 0.0, 1.0);'#10 +
+    '        if (a <= 0.02) continue;'#10 +
+    '        src = vec4(col.rgb * a, a);'#10 +
+    '        dst = imageLoad(uOutput, px);'#10 +
+    '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 +
+    '        outRGB = clamp(max(dst.rgb, src.rgb) * 0.72 + min(dst.rgb, src.rgb) * 0.28, 0.0, outA);'#10 +
+    '      } else {'#10 +
+    '        a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 +
+    '        if (a <= 0.004) continue;'#10 +
+    '        src = vec4(col.rgb * a, a);'#10 +
+    '        dst = imageLoad(uOutput, px);'#10 +
+    '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 +
+    '        outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 +
+    '      }'#10 +
+    '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
 
 //==============================================================================
 // Construct / Destroy
@@ -2282,6 +2597,14 @@ begin
   FVoiceSttEnabled := False;
   FPendingVoiceActivation := False;
   FVoiceStatusText := 'Idle';
+  {   - configurable wake word: comma-separated list ('chaos' default;
+    'chaos, computer, hey chaos' works too), '' disables the filter (every
+    utterance reaches the AI). WakeWordAlways forces the word even while
+    awake; the default (False) listens directly when the avatar is awake /
+    active and only demands the word to WAKE the sleeping states. Both are
+    pushed from the panel's Voice tab through ai.ini [Voice]. }
+  FWakeWord := 'chaos';
+  FWakeWordAlways := False;
   {   - webcam: the module itself is cheap (locks + events, no device is
     touched until Start) so it always exists; FaceFollowEnabled /
     AutoCamWatch state arrive from ai.ini through ApplyAiSettingsToChaos /
@@ -2539,6 +2862,8 @@ begin
 end;
 
 procedure TSkChaos.AskAI(const AText: string);
+var
+  MrxCmd: string;
 begin
   if Trim(AText) = '' then
     Exit;
@@ -2551,6 +2876,28 @@ begin
   begin
     AppendDebugLog('AI request ignored (LLM disabled): "' + Copy(Trim(AText), 1, 80) + '"');
     Exit;
+  end;
+  {   - MRX Player direct trigger (voice AND chat, one place): 'mrx play',
+    'mrx stop', 'mrx vollbild', 'mrx suche <titel>', 'mrx lautstärke 40'
+    ... fire the matching UDP command straight away and return - no LLM
+    round-trip, no quota, instant reaction. The detection is the SAME
+    phrase list MrxCommandFromText uses for the [mrx:<command>] tag path,
+    so both channels behave identically. Only a hit with a non-empty
+    command intercepts; anything else ('was ist mrx?') flows on to the AI
+    so questions ABOUT the player are still answered by the model. }
+  if Pos('mrx', LowerCase(AText)) > 0 then
+  begin
+    MrxCmd := MrxCommandFromText(AText);
+    if MrxCmd <> '' then
+    begin
+      AppendDebugLog('MRX direct trigger: ' + MrxCmd);
+      if SendMrxUdpCommand(MrxCmd) then
+        SpeakVoice('Befehl gesendet.')
+      else
+        AppendDebugLog('MRX UDP send failed (WinSock down or unreachable)');
+      NotifyActivity;
+      Exit;
+    end;
   end;
   { The AI is usable without any voice/audio stack: EnsureAIClient creates
     the client on demand with the last-saved endpoint configuration. }
@@ -2683,10 +3030,16 @@ begin
     (uMouthOpen = 0 stops the lip forcefield) and the status resets to
     Idle. If the live pipeline keeps speaking through this, the remedy
     is a Stop method in Yutani.Audio.Pipeline called here - its unit is
-    not part of this package's scope. }
+    not part of this package's scope.
+      - the synth & SoundFont tools (YutaniAudioSynth inside the pipeline
+    unit) get their own hard stop here: SynthStopAll cuts every sedai
+    voice AND tears the tsf waveOut stream down, so a Stop press ends
+    chimes as instantly as speech. Safe while no pipeline exists. }
   AppendDebugLog('StopSpeaking');
   if FVoicePipeline <> nil then
     FVoicePipeline.Say('');
+  if FVoicePipeline <> nil then
+    FVoicePipeline.SynthStopAll;
   FMouthOpen := 0.0;
   FVoiceStatusText := 'Idle';
   NotifyActivity;
@@ -3275,8 +3628,101 @@ begin
       Exit;
     end;
   end;
+  {   - configurable wake word gate: runs AFTER the confirmation intercept
+    (a parked 'close' still needs its explicit yes/no words - those are not
+    wake words) and BEFORE AskAI. Rules:
+      * WakeWord = ''  -> filter disabled, everything passes (old behaviour).
+      * Word required and matched -> if the avatar is sleeping
+        (FState in [csFading, csFinished]) Spawn re-forms it first; the text
+        still goes to AskAI (the wake word may be part of a sentence like
+        'chaos, was ist das?').
+      * Word required and NOT matched -> the utterance is ignored silently
+        (one debug line) - never an AI round-trip, never a spoken reply. }
+  if not PassesWakeWordGate(AText) then
+  begin
+    AppendDebugLog('Wake word gate: utterance ignored (no configured word in "' + Copy(Trim(AText), 1, 80) + '")');
+    Exit;
+  end;
+  { Matched while sleeping: the word WAKES the avatar (Spawn re-forms the
+    hologram) and the utterance still goes to the AI - 'chaos, was ist das?'
+    both brings the hologram back AND answers the question. The state check
+    happens again here because PassesWakeWordGate is also True for an
+    already-awake avatar (no word needed then). }
+  if (Trim(FWakeWord) <> '') and (FState in [csFading, csFinished]) then
+  begin
+    AppendDebugLog('Wake word matched - re-spawning the sleeping avatar');
+    Spawn;
+  end;
   FVoiceStatusText := 'Thinking';
   AskAI(AText);
+end;
+
+function TSkChaos.SplitWakeWords(const AValue: string): TArray<string>;
+var
+  Parts: TArray<string>;
+  I: Integer;
+begin
+  { Comma-separated list -> trimmed non-empty lower-cased entries. 'chaos,
+  computer, hey chaos' becomes ['chaos','computer','hey chaos']; 'chaos'
+  becomes ['chaos']; '' becomes an EMPTY array (the caller reads that as
+  'filter disabled'). }
+  Result := [];
+  if Trim(AValue) = '' then
+    Exit;
+  Parts := AValue.Split([',']);
+  for I := 0 to High(Parts) do
+    if Trim(Parts[I]) <> '' then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := LowerCase(Trim(Parts[I]));
+    end;
+end;
+
+function TSkChaos.WakeWordInText(const AText, AWords: string): Boolean;
+var
+  Words: TArray<string>;
+  I: Integer;
+  Low: string;
+begin
+  { True when ANY word of the comma list appears in the text (whole-word,
+    case-insensitive, punctuation-tolerant). 'hey chaos' matches
+    'hey chaos, wie gehts' but not 'chaosig' - the separators make it a
+    word-boundary match. }
+  Result := False;
+  Low := LowerCase(Trim(AText));
+  Low := StringReplace(Low, '!', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, '.', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ',', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, '?', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ';', ' ', [rfReplaceAll]);
+  Low := StringReplace(Low, ':', ' ', [rfReplaceAll]);
+  Words := SplitWakeWords(AWords);
+  for I := 0 to High(Words) do
+    if (Pos(' ' + Words[I] + ' ', ' ' + Low + ' ') > 0) or (Low = Words[I]) then
+      Exit(True);
+end;
+
+function TSkChaos.PassesWakeWordGate(const AText: string): Boolean;
+var
+  NeedsWord: Boolean;
+  Matched: Boolean;
+begin
+  { The whole wake-word policy in one place, so HandleSpeechFinal (and any
+    future caller) sees one truth:
+      * '' list or SttEnabled off               -> pass (filter disabled).
+      * WakeWordAlways=True                     -> word needed in EVERY state.
+      * sleeping (csFading / csFinished)        -> word needed to wake up.
+      * awake (anything else)                   -> pass, listen directly.
+    The MATCH itself (WakeWordInText) is deliberately separated from the
+    POLICY (this function), so a caller can reuse the matcher for other text
+    channels later. Side effects stay OUT of the matcher: waking (Spawn)
+    happens in HandleSpeechFinal only. }
+  NeedsWord := (Trim(FWakeWord) <> '')
+    and (FWakeWordAlways or (FState in [csFading, csFinished]));
+  if not NeedsWord then
+    Exit(True);
+  Matched := WakeWordInText(AText, FWakeWord);
+  Result := Matched;
 end;
 
 procedure TSkChaos.HandleAIThinking(Sender: TObject);
@@ -4017,7 +4463,82 @@ begin
     end;
     Exit;
   end;
+  {   - MRX Player remote control: [mrx:<command>] carries the EXACT protocol
+    command the model wants ('MRPLAY', 'MRSTOP', 'MRSETVOL40',
+    'MRSEARCHpink floyd', ...) - the raw text after the single colon, taken
+    verbatim (NOT lower-cased beyond what the dispatcher already did: the
+    protocol words are case-tolerant uppercase, and a lower-cased
+    'mrplay' is normalized right here). One UDP datagram per tag; the
+    helper handles loopback + broadcast and reports through the log. }
+  if LowTag = 'mrx' then
+  begin
+    if Arg <> '' then
+    begin
+      AppendDebugLog('AI command: mrx "' + Arg + '"');
+      { Normalize the protocol word to the canonical upper-case form the
+        player expects ('mrplay' from a lower-cased tag -> 'MRPLAY'). }
+      if SendMrxUdpCommand(UpperCase(Copy(Arg, 1, 8)) + Copy(Arg, 9, MaxInt)) then
+        SpeakVoice('Befehl gesendet.')
+      else
+        AppendDebugLog('MRX UDP send failed (WinSock down or unreachable)');
+    end
+    else
+      AppendDebugLog('mrx tag without a command - ignored');
+    Exit;
+  end;
+  {   - optional synth & SoundFont tools: [synth:beep|bell|epiano|supersaw|
+    pluck|midi:<note>|sf2] fire the corresponding pipeline chime (sedaiaudio
+    DLL when present, .sf2 SoundFont through tinysoundfont.dll for the sf2
+    kind). A missing DLL degrades to a logged no-op - the tag itself stays
+    valid, so prompts can teach the model the full set without breaking
+    deployments without the DLLs. }
+  if LowTag = 'synth' then
+  begin
+    HandleSynthCommandTag(Arg);
+    Exit;
+  end;
   AppendDebugLog('Unknown AI command tag: "' + ATag + '"');
+end;
+
+procedure TSkChaos.HandleSynthCommandTag(const AArg: string);
+var
+  Note: Integer;
+begin
+  {   - dispatcher for the [synth:*] family (Arg already split + lower-cased
+    by HandleAICommandTag). Empty argument logs and vanishes; every known
+    kind routes into the pipeline's SynthPlay* wrappers, which lock and
+    no-op safely when the DLLs are absent. Runs on the main thread (the
+    AI client queues the tag there), the pipeline methods handle their own
+    locking - safe against the render thread reading the amplitude. }
+  AppendDebugLog('AI command: synth "' + AArg + '"');
+  if (FVoicePipeline = nil) or (AArg = '') then
+  begin
+    if AArg = '' then
+      AppendDebugLog('synth tag without a kind - ignored');
+    Exit;
+  end;
+  if AArg = 'beep' then
+    FVoicePipeline.SynthPlay(skBeep)
+  else if AArg = 'bell' then
+    FVoicePipeline.SynthPlay(skBell)
+  else if AArg = 'epiano' then
+    FVoicePipeline.SynthPlay(skEPiano)
+  else if AArg = 'supersaw' then
+    FVoicePipeline.SynthPlay(skSuperSaw)
+  else if AArg = 'pluck' then
+    FVoicePipeline.SynthPlay(skPluck)
+  else if AArg = 'sf2' then
+    FVoicePipeline.SynthPlaySf2('', 60)
+  else if Pos('midi:', AArg) = 1 then
+  begin
+    { [synth:midi:<note>]: '60' = middle C, 0..127 clamped inside. }
+    if TryStrToInt(Copy(AArg, 6, MaxInt), Note) then
+      FVoicePipeline.SynthPlayNote(Note)
+    else
+      AppendDebugLog('synth midi: malformed note "' + Copy(AArg, 6, 20) + '" - ignored');
+  end
+  else
+    AppendDebugLog('Unknown synth kind: "' + AArg + '"');
 end;
 
 procedure TSkChaos.UpdateGestureSprings(ADeltaTime: Double);
@@ -4377,9 +4898,10 @@ begin
     instead of crashing the first frame. }
   try
     FGpuCaps := DetectGPUCapabilities(True);
-    FGpuInfoText := FormatGpuInfoText(FGpuCaps);
+    FGpuInfoText := FormatGPUReport(FGpuCaps);
     FGpuRecommendedParticles := FGpuCaps.RecommendedParticles;
-    AppendDebugLog(Format('GPU detected: %s (tier %s, compute score %.2f ms)', [FGpuCaps.Renderer, TGpuTierNames[FGpuCaps.Tier], FGpuCaps.ComputeScoreMS]));
+    AppendDebugLog(Format('GPU detected: %s (tier %s, compute score %.2f ms)',
+      [FGpuCaps.Renderer, FGpuCaps.TierName, FGpuCaps.BenchmarkTimeMs]));
   except
     on E: Exception do
     begin
@@ -5688,6 +6210,484 @@ begin
   Result := LowName.Contains('eye') and not LowName.Contains('lash') and not LowName.Contains('brow');
 end;
 
+{==============================================================================
+    Part B1: .glb texture & material color sampling
+    Self-contained glTF binary parsing - the external Yutani.MeshLoader unit
+    stays untouched. Reads ONLY what the sampling needs (images ->
+    bufferView PNG/JPEG, pbrMetallicRoughness.baseColorFactor, TEXCOORD_0)
+    and resamples one packed RGBA cardinal per mesh point into
+    FMeshPointColors via barycentric UV interpolation.
+==============================================================================}
+function GlbReadU32(const B: TBytes; Off: Integer): Cardinal; inline;
+begin
+  { glTF is little-endian; TBytes is byte-indexed so no alignment worry. }
+  Result := Cardinal(B[Off]) or (Cardinal(B[Off + 1]) shl 8) or
+    (Cardinal(B[Off + 2]) shl 16) or (Cardinal(B[Off + 3]) shl 24);
+end;
+
+function GlbReadU16(const B: TBytes; Off: Integer): Word; inline;
+begin
+  Result := Word(B[Off]) or (Word(B[Off + 1]) shl 8);
+end;
+
+function GlbReadF32(const B: TBytes; Off: Integer): Single; inline;
+var
+  V: Cardinal;
+begin
+  V := GlbReadU32(B, Off);
+  Move(V, Result, 4);
+end;
+
+{ Reads the .glb container and returns the JSON chunk text plus the raw BIN
+  chunk bytes ('' / nil when the file is not a .glb or has no BIN chunk). }
+procedure GlbSplitContainer(const AFileName: string; out AJson: TBytes; out ABin: TBytes);
+var
+  B: TBytes;
+  Total, ChunkLen, ChunkType, Off: Cardinal;
+  GotJson: Boolean;
+begin
+  AJson := nil;
+  ABin := nil;
+  if not FileExists(AFileName) then
+    Exit;
+  try
+    B := TFile.ReadAllBytes(AFileName);
+  except
+    Exit;
+  end;
+  { Container: magic 'glTF' + version + total length (12 bytes), then typed
+    chunks of (length: u32, type: u32, data). The JSON chunk always comes
+    first, the optional BIN chunk second. }
+  if Length(B) < 20 then
+    Exit;
+  if (B[0] <> Ord('g')) or (B[1] <> Ord('l')) or (B[2] <> Ord('T')) or (B[3] <> Ord('F')) then
+    Exit;
+  Total := GlbReadU32(B, 8);
+  if (Total = 0) or (Total > Cardinal(Length(B))) then
+    Total := Cardinal(Length(B));
+  Off := 12;
+  GotJson := False;
+  while Off + 8 <= Total do
+  begin
+    ChunkLen := GlbReadU32(B, Off);
+    ChunkType := GlbReadU32(B, Off + 4);
+    if (Off + 8 + ChunkLen) > Total then
+      Break;
+    if (ChunkType = $4E4F534A) and not GotJson then
+    begin
+      { 'JSON' chunk (little-endian 'JSON' + padding spaces, ideally NUL-
+        terminated by the writer - trim any trailing control characters). }
+      SetLength(AJson, ChunkLen);
+      if ChunkLen > 0 then
+        Move(B[Off + 8], AJson[0], ChunkLen);
+      GotJson := True;
+    end
+    else if (ChunkType = $004E4F42) and (ABin = nil) then
+    begin
+      { 'BIN' chunk - the raw buffer the bufferViews slice into. }
+      SetLength(ABin, ChunkLen);
+      if ChunkLen > 0 then
+        Move(B[Off + 8], ABin[0], ChunkLen);
+    end;
+    Off := Off + 8 + ChunkLen;
+  end;
+end;
+
+
+{ Reads accessor[Idx] as a VEC2 float buffer: resolves accessors[Idx] ->
+  bufferView -> BIN slice, honours byteStride, fills UVx/UVy (one entry per
+  vertex). True when count > 0 and the slice decoded. }
+function GlbReadAccessorVec2(const Accessors, BufferViews: TJSONArray;
+  const Bin: TBytes; Idx: Integer; out UVx, UVy: TArray<Single>): Boolean;
+var
+  Acc, Bv: TJSONObject;
+  Count, ByteOff, ByteLen, BvIdx, AccOff, Stride, I: Integer;
+begin
+  Result := False;
+  UVx := nil;
+  UVy := nil;
+  if (Accessors = nil) or (Idx < 0) or (Idx >= Accessors.Count) then
+    Exit;
+  if not (Accessors.Items[Idx] is TJSONObject) then
+    Exit;
+  Acc := Accessors.Items[Idx] as TJSONObject;
+  Count := Acc.Values['count'].AsType<Integer>;
+  if Count <= 0 then
+    Exit;
+  BvIdx := Acc.Values['bufferView'].AsType<Integer>;
+  if (BvIdx < 0) or (BufferViews = nil) or (BvIdx >= BufferViews.Count) then
+    Exit;
+  if not (BufferViews.Items[BvIdx] is TJSONObject) then
+    Exit;
+  Bv := BufferViews.Items[BvIdx] as TJSONObject;
+  ByteOff := Bv.Values['byteOffset'].AsType<Integer>;
+  ByteLen := Bv.Values['byteLength'].AsType<Integer>;
+  { Accessor-level byteOffset shifts inside the bufferView (glTF 2.0). }
+  AccOff := ByteOff + Acc.Values['byteOffset'].AsType<Integer>;
+  { byteStride default 8 = 2 floats; sparse accessors are not supported. }
+  if Bv.Values['byteStride'] <> nil then
+    Stride := Bv.Values['byteStride'].AsType<Integer>
+  else
+    Stride := 8;
+  if (Bin = nil) or (Stride < 8) or (AccOff < 0) or
+    (AccOff + Count * Stride > Length(Bin)) then
+    Exit;
+  SetLength(UVx, Count);
+  SetLength(UVy, Count);
+  for I := 0 to Count - 1 do
+  begin
+    UVx[I] := GlbReadF32(Bin, AccOff + I * Stride);
+    UVy[I] := GlbReadF32(Bin, AccOff + I * Stride + 4);
+  end;
+  Result := True;
+end;
+
+{ Reads accessor[Idx] as a triangle index list (5123 = u16, 5125 = u32,
+  5121 = u8). Indices lands one Integer per triangle corner; empty when the
+  accessor is not usable. }
+procedure GlbReadAccessorIndices(const Accessors, BufferViews: TJSONArray;
+  const Bin: TBytes; Idx: Integer; out Indices: TArray<Integer>);
+var
+  Acc, Bv: TJSONObject;
+  Count, ByteOff, ByteLen, BvIdx, AccOff, Stride, I: Integer;
+  CompType: Integer;
+begin
+  Indices := nil;
+  if (Accessors = nil) or (Idx < 0) or (Idx >= Accessors.Count) then
+    Exit;
+  if not (Accessors.Items[Idx] is TJSONObject) then
+    Exit;
+  Acc := Accessors.Items[Idx] as TJSONObject;
+  Count := Acc.Values['count'].AsType<Integer>;
+  CompType := Acc.Values['componentType'].AsType<Integer>;
+  if Count <= 0 then
+    Exit;
+  BvIdx := Acc.Values['bufferView'].AsType<Integer>;
+  if (BvIdx < 0) or (BufferViews = nil) or (BvIdx >= BufferViews.Count) then
+    Exit;
+  if not (BufferViews.Items[BvIdx] is TJSONObject) then
+    Exit;
+  Bv := BufferViews.Items[BvIdx] as TJSONObject;
+  ByteOff := Bv.Values['byteOffset'].AsType<Integer>;
+  ByteLen := Bv.Values['byteLength'].AsType<Integer>;
+  AccOff := ByteOff + Acc.Values['byteOffset'].AsType<Integer>;
+  if Bv.Values['byteStride'] <> nil then
+    Stride := Bv.Values['byteStride'].AsType<Integer>
+  else
+    Stride := 0;
+  case CompType of
+    5121:
+      begin
+        Stride := Max(Stride, 1);
+        if (Bin = nil) or (AccOff < 0) or (AccOff + Count * Stride > Length(Bin)) then
+          Exit;
+        SetLength(Indices, Count);
+        for I := 0 to Count - 1 do
+          Indices[I] := Integer(Bin[AccOff + I * Stride]);
+      end;
+    5123:
+      begin
+        Stride := Max(Stride, 2);
+        if (Bin = nil) or (AccOff < 0) or (AccOff + Count * Stride > Length(Bin)) then
+          Exit;
+        SetLength(Indices, Count);
+        for I := 0 to Count - 1 do
+          Indices[I] := Integer(GlbReadU16(Bin, AccOff + I * Stride));
+      end;
+    5125:
+      begin
+        Stride := Max(Stride, 4);
+        if (Bin = nil) or (AccOff < 0) or (AccOff + Count * Stride > Length(Bin)) then
+          Exit;
+        SetLength(Indices, Count);
+        for I := 0 to Count - 1 do
+          Indices[I] := Integer(GlbReadU32(Bin, AccOff + I * Stride));
+      end;
+  end;
+end;
+
+{ Samples one triangle's three corner points into FMeshPointColors: each
+  corner's point gets the texture color at its own UV (that is exactly the
+  barycentric weight of its own corner - weights (1,0,0), (0,1,0), (0,0,1));
+  shared vertices accumulate nothing further, so a shared corner is simply
+  written by all triangles that own it (the last one wins - identical UV,
+  identical color, stable result). glTF UV origin is top-left, v grows
+  downward. Falls back to the material's baseColorFactor when no texture
+  was decoded. }
+procedure GlbSampleTriangleColors(Tri0, Tri1, Tri2: Integer;
+  const UVx, UVy: TArray<Single>; VCount: Integer;
+  const TexRGBA: TArray<Cardinal>; TexW, TexH: Integer;
+  HasFactor: Boolean; FactorColor: Cardinal;
+  var PointColors: TArray<Cardinal>);
+var
+  Corner, PtIdx, Row, Col: Integer;
+  U, V: Single;
+begin
+  for Corner := 0 to 2 do
+  begin
+    case Corner of
+      0: PtIdx := Tri0;
+      1: PtIdx := Tri1;
+    else
+      PtIdx := Tri2;
+    end;
+    if (PtIdx < 0) or (PtIdx >= VCount) or (PtIdx >= Length(PointColors)) then
+      Continue;
+    if (TexRGBA <> nil) and (TexW > 0) and (TexH > 0) then
+    begin
+      U := UVx[PtIdx];
+      V := UVy[PtIdx];
+      Row := EnsureRange(Round(V * (TexH - 1)), 0, TexH - 1);
+      Col := EnsureRange(Round(U * (TexW - 1)), 0, TexW - 1);
+      PointColors[PtIdx] := TexRGBA[Row * TexW + Col];
+    end
+    else if HasFactor then
+      PointColors[PtIdx] := FactorColor;
+  end;
+end;
+
+procedure TSkChaos.ExtractGlbTextureColors(const AFileName: string);
+var
+  Json, Bin: TBytes;
+  JsonText: string;
+  Doc: TJSONObject;
+  BufferViews, Images, Accessors, Meshes, Prims, Materials: TJSONArray;
+  BcfArr: TJSONArray;
+  Obj: TJSONObject;
+  BaseColorFactors: TArray<Cardinal>;
+  MatIdxArr: TArray<Integer>;
+  TexRGBA: TArray<Cardinal>;
+  Enc, Pixels: TBytes;
+  R, G, B, A: Byte;
+  I, J, K, PrimCount, BufViewIdx, ByteOff, ByteLen: Integer;
+  Img: ISkImage;
+  ImgInfo: TSkImageInfo;
+  UVAccessorIdx, IdxAccessorIdx, CompType, VCount: Integer;
+  UVx, UVy: TArray<Single>;
+  Indices: TArray<Integer>;
+  TexW, TexH,
+  Tri0, Tri1, Tri2, Row, Col: Integer;
+  HasFactor: Boolean;
+begin
+  FMeshPointColors := nil;
+  { Only .glb models carry embedded textures; .obj / photo / hybrid sources
+    keep 0 (= uFaceColor fallback in the shader) - nothing is taken away. }
+  if (Length(FMeshResult.Points) = 0) or (Length(FMeshResult.MeshNames) = 0) then
+    Exit;
+  if not SameText(TPath.GetExtension(AFileName), '.glb') then
+    Exit;
+  GlbSplitContainer(AFileName, Json, Bin);
+  if Json = nil then
+    Exit;
+  JsonText := TEncoding.UTF8.GetString(Json);
+  Doc := nil;
+  try
+    Doc := TJSONObject.ParseJSONValue(JsonText) as TJSONObject;
+    if Doc = nil then
+      Exit;
+    BufferViews := nil;
+    if Doc.Values['bufferViews'] is TJSONArray then
+      BufferViews := Doc.Values['bufferViews'] as TJSONArray;
+    Accessors := nil;
+    if Doc.Values['accessors'] is TJSONArray then
+      Accessors := Doc.Values['accessors'] as TJSONArray;
+    if (BufferViews = nil) or (Accessors = nil) then
+      Exit;
+
+    { ---- 1. materials[].pbrMetallicRoughness.baseColorFactor ----------------
+      vec4 floats (default [1,1,1,1]); packed per material with the $FD
+      alpha mark so the shader can tell a sampled material / texture color
+      from the $FE per-part tints and $FF photo vertex colors. }
+    Materials := nil;
+    if Doc.Values['materials'] is TJSONArray then
+      Materials := Doc.Values['materials'] as TJSONArray;
+    SetLength(BaseColorFactors, Max(1, Materials.Count));
+    for I := 0 to Materials.Count - 1 do
+    begin
+      BaseColorFactors[I] := 0;
+      if Materials.Items[I] is TJSONObject then
+      begin
+        Obj := (Materials.Items[I] as TJSONObject).Values['pbrMetallicRoughness'] as TJSONObject;
+        if (Obj <> nil) and (Obj.Values['baseColorFactor'] is TJSONArray) then
+        begin
+          BcfArr := Obj.Values['baseColorFactor'] as TJSONArray;
+          if BcfArr.Count >= 3 then
+          begin
+            R := Byte(EnsureRange(Round(BcfArr.Items[0].AsType<Single> * 255), 0, 255));
+            G := Byte(EnsureRange(Round(BcfArr.Items[1].AsType<Single> * 255), 0, 255));
+            B := Byte(EnsureRange(Round(BcfArr.Items[2].AsType<Single> * 255), 0, 255));
+            if BcfArr.Count >= 4 then
+              A := Byte(EnsureRange(Round(BcfArr.Items[3].AsType<Single> * 255), 0, 255))
+            else
+              A := 255;
+            BaseColorFactors[I] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or
+              (Cardinal(G) shl 8) or Cardinal(B);
+          end;
+        end;
+      end;
+    end;
+
+    { ---- 2. first embedded PNG/JPEG -> RGBA pixel buffer --------------------
+      images[i].bufferView slices the BIN chunk; Skia decodes the exact
+      bytes (progressive JPEG / interlaced PNG included). ReadPixels hands
+      back BGRA rows, flipped to packed RGBA cardinals with the $FD mark. }
+    TexRGBA := nil;
+    TexW := 0;
+    TexH := 0;
+    Images := nil;
+    if Doc.Values['images'] is TJSONArray then
+      Images := Doc.Values['images'] as TJSONArray;
+    if Images <> nil then
+    for I := 0 to Images.Count - 1 do
+    begin
+      if not (Images.Items[I] is TJSONObject) then
+        Continue;
+      if (Images.Items[I] as TJSONObject).Values['bufferView'] = nil then
+        Continue;
+      BufViewIdx := (Images.Items[I] as TJSONObject).Values['bufferView'].AsType<Integer>;
+      if (BufferViews = nil) or (BufViewIdx < 0) or (BufViewIdx >= BufferViews.Count) then
+        Continue;
+      if not (BufferViews.Items[BufViewIdx] is TJSONObject) then
+        Continue;
+      Obj := BufferViews.Items[BufViewIdx] as TJSONObject;
+      ByteOff := Obj.Values['byteOffset'].AsType<Integer>;
+      ByteLen := Obj.Values['byteLength'].AsType<Integer>;
+      if (Bin = nil) or (ByteOff < 0) or (ByteLen <= 0) or (ByteOff + ByteLen > Length(Bin)) then
+        Continue;
+      SetLength(Enc, ByteLen);
+      System.Move(Bin[ByteOff], Enc[0], ByteLen);
+      Img := TSkImage.MakeFromEncoded(Enc);
+      if Img = nil then
+        Continue;
+      TexW := Img.Width;
+      TexH := Img.Height;
+      if (TexW <= 0) or (TexH <= 0) then
+        Continue;
+      SetLength(Pixels, TexW * TexH * 4);
+      ImgInfo := TSkImageInfo.Create(TexW, TexH, TSkColorType.BGRA8888, TSkAlphaType.Premul);
+      { TSkImageInfo is a plain record (no owner to free - the panel-side
+        code at InitGLResources uses it exactly this way, without .Free). }
+      if not Img.ReadPixels(ImgInfo, @Pixels[0], TexW * 4, 0, 0) then
+        Continue;
+      SetLength(TexRGBA, TexW * TexH);
+      for J := 0 to TexW * TexH - 1 do
+      begin
+        B := Pixels[J * 4];
+        G := Pixels[J * 4 + 1];
+        R := Pixels[J * 4 + 2];
+        A := Pixels[J * 4 + 3];
+        TexRGBA[J] := (Cardinal($FD) shl 24) or (Cardinal(R) shl 16) or
+          (Cardinal(G) shl 8) or Cardinal(B);
+      end;
+      { First decodable image wins; further images (normal maps etc.) stay
+        unread - albedo is what the particle colors need. }
+      Break;
+    end;
+
+    { ---- 3. TEXCOORD_0 resampling onto the mesh points ---------------------
+      Walks the FIRST mesh's primitives (the same mesh the loader emitted
+      its per-vertex points from): TEXCOORD_0 accessor floats are read
+      through accessors -> bufferView -> BIN, triangles come from the
+      indices accessor (5123 u16 / 5125 u32; sequential triples when the
+      primitive is non-indexed). Each vertex's point samples the texture at
+      its own UV; shared vertices average their neighbouring triangles'
+      corner colors - that IS the barycentric interpolation of the
+      triangle colors at the shared corner. Points without UV / texture /
+      material keep 0 (uFaceColor fallback). }
+    Meshes := nil;
+    if Doc.Values['meshes'] is TJSONArray then
+      Meshes := Doc.Values['meshes'] as TJSONArray;
+    if (Meshes = nil) or (Meshes.Count = 0) or not (Meshes.Items[0] is TJSONObject) then
+      Exit;
+   Prims := nil;
+if (Meshes.Items[0] as TJSONObject).Values['primitives'] is TJSONArray then
+  Prims := (Meshes.Items[0] as TJSONObject).Values['primitives'] as TJSONArray;
+
+    if (Prims = nil) or not (Prims is TJSONArray) or (Prims.Count = 0) then
+      Exit;
+    PrimCount := Prims.Count;
+    SetLength(FMeshPointColors, Length(FMeshResult.Points));
+    for I := 0 to High(FMeshPointColors) do
+      FMeshPointColors[I] := 0;
+    SetLength(MatIdxArr, PrimCount);
+    for I := 0 to PrimCount - 1 do
+    begin
+      MatIdxArr[I] := -1;
+      if (Prims.Items[I] is TJSONObject) and (Materials <> nil) then
+        if (Prims.Items[I] as TJSONObject).Values['material'] <> nil then
+          MatIdxArr[I] := (Prims.Items[I] as TJSONObject).Values['material'].AsType<Integer>;
+    end;
+    for I := 0 to PrimCount - 1 do
+    begin
+      if not (Prims.Items[I] is TJSONObject) then
+        Continue;
+      Obj := Prims.Items[I] as TJSONObject;
+      { TEXCOORD_0 accessor index from attributes. }
+      if not (Obj.Values['attributes'] is TJSONObject) then
+        Continue;
+      if (Obj.Values['attributes'] as TJSONObject).Values['TEXCOORD_0'] = nil then
+        Continue;
+      UVAccessorIdx := (Obj.Values['attributes'] as TJSONObject).Values['TEXCOORD_0'].AsType<Integer>;
+      if (UVAccessorIdx < 0) or (UVAccessorIdx >= Accessors.Count) then
+        Continue;
+      if not (Accessors.Items[UVAccessorIdx] is TJSONObject) then
+        Continue;
+      { VEC2 float accessor: count * 2 floats, bufferView + byteOffset. }
+      if (Accessors.Items[UVAccessorIdx] as TJSONObject).Values['type'].AsType<string> <> 'VEC2' then
+        Continue;
+      CompType := (Accessors.Items[UVAccessorIdx] as TJSONObject).Values['componentType'].AsType<Integer>;
+      if CompType <> 5126 then
+        Continue;
+      VCount := (Accessors.Items[UVAccessorIdx] as TJSONObject).Values['count'].AsType<Integer>;
+      if VCount <= 0 then
+        Continue;
+      if not GlbReadAccessorVec2(Accessors, BufferViews, Bin, UVAccessorIdx, UVx, UVy) then
+        Continue;
+      { Triangles: indices accessor when present, else sequential triples. }
+      SetLength(Indices, 0);
+      if (Obj.Values['indices'] <> nil) then
+      begin
+        IdxAccessorIdx := Obj.Values['indices'].AsType<Integer>;
+        if (IdxAccessorIdx >= 0) and (IdxAccessorIdx < Accessors.Count) then
+          GlbReadAccessorIndices(Accessors, BufferViews, Bin, IdxAccessorIdx, Indices);
+      end;
+      HasFactor := (MatIdxArr[I] >= 0) and (MatIdxArr[I] < Length(BaseColorFactors)) and
+        (BaseColorFactors[MatIdxArr[I]] <> 0);
+      if Length(Indices) >= 3 then
+      begin
+        K := 0;
+        while K + 2 < Length(Indices) do
+        begin
+          Tri0 := Indices[K];
+          Tri1 := Indices[K + 1];
+          Tri2 := Indices[K + 2];
+          if (Tri0 >= 0) and (Tri0 < VCount) and (Tri1 >= 0) and (Tri1 < VCount) and
+            (Tri2 >= 0) and (Tri2 < VCount) then
+            GlbSampleTriangleColors(Tri0, Tri1, Tri2, UVx, UVy, VCount, TexRGBA, TexW, TexH,
+              HasFactor, BaseColorFactors[MatIdxArr[I]], FMeshPointColors);
+          K := K + 3;
+        end;
+      end
+      else
+      begin
+        { Non-indexed primitive: vertex i = UV i directly. }
+        for J := 0 to VCount - 1 do
+          if J < Length(FMeshPointColors) then
+            if TexRGBA <> nil then
+            begin
+              Row := EnsureRange(Round(UVy[J] * (TexH - 1)), 0, TexH - 1);
+              Col := EnsureRange(Round(UVx[J] * (TexW - 1)), 0, TexW - 1);
+              FMeshPointColors[J] := TexRGBA[Row * TexW + Col];
+            end
+            else if HasFactor then
+              FMeshPointColors[J] := BaseColorFactors[MatIdxArr[I]];
+      end;
+    end;
+  finally
+    Doc.Free;
+  end;
+end;
+
 procedure TSkChaos.BuildMeshTargets(const APoints: TArray<TMeshParticlePoint>);
 var
   I, BudgetUsed, InnerCap: Integer;
@@ -5736,6 +6736,15 @@ begin
         P^.Color := FFaceColor
       else
         P^.Color := APoints[I].Color;
+    {   - Part B1: .glb texture / material color, sampled per point by the
+      GLB loader pass (0 = none). Written into the dedicated ColPacked slot
+      (NOT into Color, so the $FE/$FF marker logic above stays untouched);
+      Solid / Darkmode / Cartoon shading unpacks it as the albedo, every
+      other style ignores it. }
+      if (I < Length(FMeshPointColors)) and (FMeshPointColors[I] <> 0) then
+        P^.ColPacked := FMeshPointColors[I]
+      else
+        P^.ColPacked := 0;
     { Body-region id in the low nibble drives contour / circuit placement. }
       case APoints[I].BodyPart of
         bpHead:
@@ -6207,6 +7216,11 @@ begin
     FCurrentMeshFile := AFileName;
     FMeshResult := NewResult;
     FMeshBase := Copy(FMeshResult.Points);
+    {   - Part B1: .glb texture / material sampling. Runs right after the
+      loader produced the points (parallel array, one Cardinal per point;
+      0 = no sample -> the shader falls back to uFaceColor). .obj files
+      leave the array nil - nothing below changes for them. }
+    ExtractGlbTextureColors(AFileName);
     FMeshScale := FMeshResult.Scale;
     FMeshFlipY := Opt.FlipY;
     FSourceType := srcMesh;
@@ -7937,6 +8951,12 @@ begin
     { Legacy key kept for older builds: master on = both sides on. }
     Ini.WriteBool('AI', 'VoiceEnabled', FVoiceTtsEnabled or FVoiceSttEnabled);
     Ini.WriteBool('AI', 'MicLipSyncOnly', (FVoicePipeline <> nil) and FVoicePipeline.MicLipSyncOnly);
+    {   - configurable wake word, persisted under [Voice] exactly like the
+      panel's own SaveAiSettings writes it (same section, same keys), so
+      the preset and the panel never disagree: '' = filter disabled,
+      comma list = any-word match, WakeWordAlways demands it while awake. }
+    Ini.WriteString('Voice', 'WakeWord', FWakeWord);
+    Ini.WriteBool('Voice', 'WakeWordAlways', FWakeWordAlways);
 
     { One scan over the live point set: a part is visible iff the loader
       kept at least one of its points, which holds for both the automatic
@@ -8123,6 +9143,15 @@ begin
         setters clamp to the property ranges while loading. }
       MouthForce := Ini.ReadFloat('Face', 'MouthForce', FMouthForce);
       MouthWidth := Ini.ReadFloat('Face', 'MouthWidth', FMouthWidth);
+      {   - configurable wake word from [Voice] (same section + keys the
+        panel writes): missing keys in older presets keep the live values
+        ('chaos' / False from the constructor on a cold start); '' is a
+        VALID setting (filter disabled) and must not fall back, so the
+        read uses the legacy-independent default only when the key is
+        absent entirely. }
+      if Ini.ValueExists('Voice', 'WakeWord') then
+        FWakeWord := Ini.ReadString('Voice', 'WakeWord', 'chaos');
+      FWakeWordAlways := Ini.ReadBool('Voice', 'WakeWordAlways', FWakeWordAlways);
 
       if Parent is TControl then
         ClampIntoParent(X, Y)
