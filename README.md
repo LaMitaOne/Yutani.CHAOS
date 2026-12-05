@@ -30,7 +30,7 @@ v0.41: https://youtube.com/shorts/KJQ-Pby8XWk
 v0.4:  https://youtu.be/sGEjN7L1UJA         
     
 ---
-
+Android Circuit with inner brain & Darkmode Style:    
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
 <img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/ec981457-2b99-4c95-b010-be83cca3d452" />
     
