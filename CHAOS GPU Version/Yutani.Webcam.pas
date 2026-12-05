@@ -44,7 +44,7 @@ interface
 
 uses
   Winapi.Windows, Winapi.Messages, System.SysUtils, System.Classes,
-  System.SyncObjs, System.Math, System.NetEncoding, System.UITypes, FMX.Types,
+  System.SyncObjs, System.Math, System.NetEncoding, System.UITypes,
   FMX.Graphics, FMX.Surfaces;
 
 const
@@ -71,17 +71,14 @@ const
     static stdcall callbacks can find their object. Window PROPERTIES (not
     GWLP_USERDATA - avicap owns that slot) are app-private by definition. }
   YUTANI_CAM_PROP = 'YutaniWebcamOwner';
-
   { Worker-thread commands (thread messages, hwnd = 0). }
   YW_CMD_START = WM_APP + $60;
   YW_CMD_STOP = WM_APP + $61;
   YW_CMD_QUIT = WM_APP + $62;
-
   { Analysis grid - every frame is downscaled to 160x120 before the pure
     Delphi skin/motion pass (spec); 19200 pixels cost well under 0.5 ms. }
   CAM_ANA_W = 160;
   CAM_ANA_H = 120;
-
   { Face-pixel hysteresis (of 19200 analysis pixels): a blob needs ~1.8% skin
     pixels to count as a face and drops out below ~1.3%, so noise at the
     threshold never flickers HasFace. }
@@ -101,7 +98,6 @@ const
   CAM_EMA_POS = 0.30;
   CAM_EMA_MOTION = 0.35;
   CAM_SNAP_DIST = 0.5;
-
   { Default JPEG quality for the snapshot encoder (spec: 75). }
   CAM_JPEG_QUALITY = 75;
 
@@ -118,10 +114,8 @@ type
     dwFlags: DWORD;               { VHDR_DONE ... }
     dwReserved: array[0..3] of NativeUInt;
   end;
-
   { Forward - the worker needs the owner pointer. }
   TYutaniWebcam = class;
-
   { ---- Worker thread ------------------------------------------------------
     Owns the hidden 1x1 avicap capture window AND its message pump. VFW is a
     message-driven API: the capture window only streams while its creating
@@ -137,7 +131,6 @@ type
   public
     constructor Create(AOwner: TYutaniWebcam);
   end;
-
   {$SCOPEDENUMS OFF}
   TYutaniWebcam = class(TObject)
   private
@@ -272,13 +265,11 @@ type
     { Last VFW driver status text (connect errors, "device in use", ...). }
     property LastStatus: string read GetLastStatus;
   end;
-
 { Raw VFW import - the ONLY OS touch point of this unit (zero extra DLLs:
   avicap32.dll is a Windows system component resolved by the loader). }
 function capCreateCaptureWindowA(lpszWindowName: PAnsiChar; dwStyle: DWORD; x, y, nWidth, nHeight: Integer; hwndParent: HWND; nID: Integer): HWND; stdcall; external 'avicap32.dll' name 'capCreateCaptureWindowA';
 
 implementation
-
 { ---- static VFW callbacks ---------------------------------------------------
   vfw.h prototypes are LRESULT (CALLBACK*)(HWND, LPVIDEOHDR) /
   (HWND, int, LPCSTR) - stdcall. The owner is recovered from the window
@@ -312,7 +303,6 @@ begin
     end;
   end;
 end;
-
 {==============================================================================
   Worker thread
 ==============================================================================}
@@ -366,7 +356,6 @@ begin
   if (FOwner <> nil) and (FOwner.FCapWnd <> 0) then
     FOwner.WorkerStopCommand;
 end;
-
 {==============================================================================
   TYutaniWebcam
 ==============================================================================}
@@ -420,7 +409,6 @@ begin
   FLock := nil;
   inherited;
 end;
-
 { ---- guarded property accessors ------------------------------------------- }
 function TYutaniWebcam.GetRunning: Boolean;
 begin
@@ -524,7 +512,6 @@ begin
     FLock.Leave;
   end;
 end;
-
 { ---- session bracketing (background capture loops) ------------------------ }
 function TYutaniWebcam.BeginSession: Boolean;
 begin
@@ -573,7 +560,6 @@ begin
     Sleep(15);
   until (GetTickCount - StartT) > AMaxWaitMs;
 end;
-
 { ---- Start / Stop ---------------------------------------------------------- }
 function TYutaniWebcam.Start(ADeviceIndex: Integer): Boolean;
 begin
@@ -693,7 +679,6 @@ begin
     FLock.Leave;
   end;
 end;
-
 { ---- worker-side command bodies ------------------------------------------- }
 function TYutaniWebcam.DoConnectDevice(ADeviceIndex: Integer): Boolean;
 var
@@ -708,7 +693,6 @@ begin
   Result := False;
   if FCapWnd <> 0 then
     Exit(True);
-
   { Hidden 1x1 top-level popup window: never visible, no taskbar entry, no
     parent - avicap only needs it as a message target. WS_POPUP (not
     WS_CHILD with parent 0, which AVICap rejects). }
@@ -724,7 +708,6 @@ begin
     Exit;
   end;
   SetProp(Wnd, YUTANI_CAM_PROP, THandle(Self));
-
   try
     if SendMessage(Wnd, WM_CAP_DRIVER_CONNECT, ADeviceIndex, 0) = 0 then
     begin
@@ -736,7 +719,6 @@ begin
       end;
       Exit;
     end;
-
     { Query the negotiated stream format. Modern UVC laptop cameras often
       default to YUY2 or MJPG over VFW; try switching to 24-bit BI_RGB
       first, and fall back to native YUY2/MJPG decoding if the driver keeps
@@ -778,7 +760,6 @@ begin
       BI^.biCompression := BI_RGB;
       BI^.biSizeImage := ((BI^.biWidth * 24 + 31) div 32) * 4 * BI^.biHeight;
       SendMessage(Wnd, WM_CAP_SET_VIDEOFORMAT, SizeOf(TBitmapInfoHeader), LPARAM(BI));
-
       Size := Integer(SendMessage(Wnd, WM_CAP_GET_VIDEOFORMAT, 0, 0));
       if Size >= SizeOf(TBitmapInfoHeader) then
       begin
@@ -787,7 +768,6 @@ begin
         BI := PBitmapInfoHeader(@FFormatInfo[0]);
       end;
     end;
-
     FourCC := BI^.biCompression;
     W := BI^.biWidth;
     H := BI^.biHeight;
@@ -811,7 +791,6 @@ begin
       end;
       Exit;
     end;
-
     if FourCC = BI_RGB then
     begin
       Stride := ((W * BPP + 31) div 32) * 4;
@@ -822,14 +801,12 @@ begin
       BPP := 24;
       Stride := W * 3;
     end;
-
     { Frame + status callbacks first, then the stream: WM_CAP_GRAB_FRAME_NOSTOP
       right after the callback installation forces ONE immediate frame, so
       the on-demand snapshot path has pixels within the driver's connect
       time instead of waiting for the first preview tick. }
     SendMessage(Wnd, WM_CAP_SET_CALLBACK_STATUS, 0, LPARAM(@YutaniCapStatusCallback));
     SendMessage(Wnd, WM_CAP_SET_CALLBACK_FRAME, 0, LPARAM(@YutaniCapFrameCallback));
-
     { Keep the stream alive through preview (the frame callback is fed by
       the preview path; the 1x1 hidden window never paints anything). 66 ms
       ~ 15 fps - plenty for smooth EMA face tracking at ~0.25 s constant. }
@@ -837,7 +814,6 @@ begin
     SendMessage(Wnd, WM_CAP_SET_PREVIEWRATE, 66, 0);
     SendMessage(Wnd, WM_CAP_SET_PREVIEW, 1, 0);
     SendMessage(Wnd, WM_CAP_GRAB_FRAME_NOSTOP, 0, 0);
-
     FCapWnd := Wnd;
     FLock.Enter;
     try
@@ -904,7 +880,6 @@ begin
   end;
   FCmdDoneEvent.SetEvent;
 end;
-
 { ---- frame ingestion + analysis -------------------------------------------- }
 
 procedure TYutaniWebcam.HandleFrame(VHdr: PVCapVideoHdr);
@@ -917,7 +892,6 @@ var
 begin
   if (VHdr = nil) or (VHdr^.lpData = nil) then
     Exit;
-
   FLock.Enter;
   try
     if FShutdown or (FFrameW <= 0) or (FFrameH <= 0) then
@@ -927,7 +901,6 @@ begin
     UsedLen := Integer(VHdr^.dwBytesUsed);
     if UsedLen <= 0 then
       UsedLen := Integer(VHdr^.dwBufferLength);
-
     if FFourCC = BI_RGB then
     begin
       Needed := FFrameStride * H;
@@ -960,10 +933,8 @@ begin
           Y1 := Src[2];
           V  := Src[3];
           Inc(Src, 4);
-
           D := U - 128;
           E := V - 128;
-
           { Pixel 0 -> BGR24 }
           C := Y0 - 16;
           R := (298 * C + 409 * E + 128) shr 8;
@@ -973,7 +944,6 @@ begin
           Dst[1] := Byte(EnsureRange(G, 0, 255));
           Dst[2] := Byte(EnsureRange(R, 0, 255));
           Inc(Dst, 3);
-
           { Pixel 1 -> BGR24 }
           C := Y1 - 16;
           R := (298 * C + 409 * E + 128) shr 8;
@@ -983,7 +953,6 @@ begin
           Dst[1] := Byte(EnsureRange(G, 0, 255));
           Dst[2] := Byte(EnsureRange(R, 0, 255));
           Inc(Dst, 3);
-
           Inc(X, 2);
         end;
       end;
@@ -1193,7 +1162,6 @@ begin
     FFaceNormY := EnsureRange(FRawY, -1.0, 1.0);
   end;
 end;
-
 { ---- snapshot --------------------------------------------------------------- }
 function TYutaniWebcam.CaptureFrameBase64(AMaxWidth: Integer): string;
 var

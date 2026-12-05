@@ -40,7 +40,7 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
   FMX.Platform, FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
-  FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo, FMX.Layouts,
+  FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo,
   Yutani.Chaos.Skia.GPU, Yutani.AI.Client, Yutani.Webcam;
 
 type
@@ -119,12 +119,12 @@ type
     RefreshFollowCaption / UpdateToggleBoxes (poll-driven, so a panel-side
     toggle shows up here within 400 ms too). }
     FFollowBtn: TRectangle;
-    {   - Paket B - Piper speaker selection for multi-speaker voices: one
+    {  Piper speaker selection for multi-speaker voices: one
       compact button whose popup lists every speaker id the loaded .onnx
       offers (VoiceSpeakerCount, capped at 20 rows) and routes the pick
       straight into Ch.VoiceSpeakerId. Caption shows the live id. }
     FSpeakerBtn: TRectangle;
-    {   - Paket 5 - screen vision trigger: compact button next to Send -
+    {   screen vision trigger: compact button next to Send -
     sends the current input (or the default "describe my screen" prompt)
     together with a FRESH screenshot to the AI (multimodal request through
     the host's vision hook). }
@@ -208,7 +208,6 @@ type
     FMoveSince: Cardinal;
     { Auto-hide state (docked + FPinned = False only). }
     FAutoHidden: Boolean;
-    FSuppressClick: Boolean;
     FVerticalLayout: Boolean;
     { Shell helpers. }
     function SideBarHwnd: HWND;
@@ -274,7 +273,7 @@ type
     procedure DoStop;
     procedure ToggleMic;
     procedure ToggleVoice;
-    {   - Paket 5 - vision send: routes the Screen button's text through
+    {   vision send: routes the Screen button's text through
       the OnDirectorSideBarVision hook (fresh screenshot + multimodal AI
       request, all host-side); DoSend falls back to plain AskAI when no
       host hooked up. The keyword detector (WantsScreenVision) runs in
@@ -303,7 +302,7 @@ type
       from the avatar's live Webcam.FaceFollowEnabled; called from the
       poll and after the toggle so panel-side changes land here too. }
     procedure RefreshFollowCaption;
-    {   - Paket 5 - True when the text asks for a look at the screen
+    {   True when the text asks for a look at the screen
       ('schau mal', 'look at my screen', 'what's on my screen', 'klick
       auf', 'click on' ...) - DoSend attaches a screenshot to exactly
       those chat turns. }
@@ -327,7 +326,7 @@ type
     procedure RefreshPresetCaption;
     procedure RefreshSpawnCaption;
     procedure RefreshEmotionCaption;
-    {   - Paket B: syncs the Speaker button caption with the avatar's live
+    {   syncs the Speaker button caption with the avatar's live
       VoiceSpeakerId / VoiceSpeakerCount ('Speaker 0/1' for single-speaker
       voices, 'Speaker 2/5' for multi-speaker ones). }
     procedure RefreshSpeakerCaption;
@@ -365,7 +364,7 @@ var
     already uses uSidebar for its Director Sidebar button - the reverse
     reference would be a uses cycle), so the host installs this hook. }
   OnDirectorSideBarSettings: TNotifyEvent = nil;
-  {   - Paket 5 - vision hook, wired by Unit1: hands the sidebar's
+  {   vision hook, wired by Unit1: hands the sidebar's
     Screen button / keyword-triggered chat turns to the host, which
     captures the primary monitor (CaptureScreenBase64) and pushes the
     text + image into the AI client's SendPromptWithScreenshot. Same
@@ -483,9 +482,9 @@ const
   TAG_GLITCH = 17;
   TAG_LOOKUSER = 18;
   TAG_LOOKSCREEN = 19;
-  {   - Paket B - Piper speaker selector button. }
+  {  Piper speaker selector button. }
   TAG_SPEAKER = 24;
-  {   - Paket 5 - Screen-vision send button (Screen/Vision row): fires
+  {   Screen-vision send button (Screen/Vision row): fires
     DoVisionSend with the input text or the default describe prompt. }
   TAG_VISION = 25;
   {   - webcam vision button (Cam, directly beside Screen): fires
@@ -510,7 +509,7 @@ const
   PK_PRESET = 4;
   {   avatar quick positioning rows. }
   PK_POS = 5;
-  {   - Paket B - Piper speaker rows (Tag = speaker id). }
+  {  Piper speaker rows (Tag = speaker id). }
   PK_SPEAKER = 6;
 
   { ai.ini section + key names (persistent sidebar configuration). }
@@ -684,7 +683,6 @@ end;
 function TDirectorSideBarForm.Chaos: TSkChaos;
 var
   I: Integer;
-  C: TFMXObject;
 
   { Depth-first walk for a TSkChaos anywhere below ARoot (children first,
     then every owned component - the avatar sits on Form1 either way). }
@@ -1513,8 +1511,6 @@ begin
 end;
 
 procedure TDirectorSideBarForm.BuildControls;
-var
-  I: Integer;
 begin
   { ---- shell ----------------------------------------------------------- }
   FBackRect := TRectangle.Create(Self);
@@ -1647,7 +1643,7 @@ begin
   FModeBtn := MakeBtn(AskModeCaption(FAskMode), TAG_MODE, ButtonClick);
   FSendBtn := MakeBtn('Send', TAG_SEND, ButtonClick);
   FStopBtn := MakeBtn('Stop', TAG_STOP, ButtonClick);
-  {   - Paket 5 - screen vision trigger right of Stop: sends the current
+  {   screen vision trigger right of Stop: sends the current
     input (or the default describe prompt) WITH a fresh screenshot. }
   FVisionBtn := MakeBtn('Screen', TAG_VISION, ButtonClick);
   {   - webcam vision trigger DIRECTLY beside Screen: one compact 'Cam'
@@ -1685,7 +1681,7 @@ begin
   {   quick avatar positioning (bottom of the mimic block): popup
     with the six standard spots of the avatar's monitor. }
   FPosBtn := MakeBtn('Avatar Pos', TAG_POS, ButtonClick);
-  {   - Paket B - Piper speaker selection (bottom of the mimic block,
+  {  Piper speaker selection (bottom of the mimic block,
     under Avatar Pos): popup with the loaded voice's speaker ids, the
     pick routes into Ch.VoiceSpeakerId live. Caption syncs through the
     poll (RefreshSpeakerCaption). }
@@ -1875,7 +1871,7 @@ begin
     PK_POS:
       if (Item.Tag >= 0) and (Item.Tag <= 5) then
         MoveAvatarTo(Item.Tag);
-    {   - Paket B - Piper speaker pick: Tag IS the speaker id; the write
+    {  Piper speaker pick: Tag IS the speaker id; the write
       through Ch.VoiceSpeakerId forwards live to the running pipeline, so
       the next utterance speaks with the new persona (no rebuild). }
     PK_SPEAKER:
@@ -2027,7 +2023,7 @@ begin
     TAG_STOP: DoStop;
     TAG_VISION:
       begin
-        {   - Paket 5: Screen button - the input edit's text (or the
+        {   Screen button - the input edit's text (or the
           default describe prompt when empty) goes out WITH a fresh
           screenshot. The chat mirror + input clearing happen inside
           DoVisionSend so both paths (button + keyword) behave alike. }
@@ -2051,7 +2047,7 @@ begin
       DoClipSend;
     TAG_POS:
       ShowPopup(PK_POS, PosItems, -1, FPosBtn);
-    {   - Paket B - Piper speaker selection: popup rows 0..
+    {  Piper speaker selection: popup rows 0..
       VoiceSpeakerCount-1 (capped at 20 so the popup fits), Tag carries
       the speaker id; the pick routes into Ch.VoiceSpeakerId live. }
     TAG_SPEAKER:
@@ -2158,7 +2154,7 @@ begin
   if Ch = nil then
     Exit;
   AppendChat('You: ' + Txt, False);
-  {   - Paket 5: keyword trigger - phrases like 'schau mal', 'look at my
+  {   keyword trigger - phrases like 'schau mal', 'look at my
     screen', 'what's on my screen', 'klick auf' / 'click on' automatically
     get a FRESH screenshot attached, exactly like the Screen button but
     without pressing it. Detection BEFORE the ask-mode branch so every
@@ -2194,7 +2190,7 @@ procedure TDirectorSideBarForm.DoVisionSend(const AText: string);
 var
   Txt: string;
 begin
-  {   - Paket 5: chat turn WITH a screenshot. The input edit is consumed
+  {   chat turn WITH a screenshot. The input edit is consumed
     here (both the Screen button and the keyword path in DoSend land
     here), the turn lands in the chat mirror, then the OnDirectorSideBar
     vision hook hands text to the HOST: Unit1 captures the primary
@@ -2221,7 +2217,7 @@ end;
 
 function TDirectorSideBarForm.WantsScreenVision(const AText: string): Boolean;
 const
-  {   - Paket 5: screen-vision keyword list. Kept as a const array (not
+  {   screen-vision keyword list. Kept as a const array (not
     inline Pos chains) so the next phrase is one line. Substring match on
     the lower-cased text - STT output and typed chat are both plain
     prose, and a word-boundary check would miss 'screen?' or 'mal,...'. }
@@ -2625,7 +2621,7 @@ begin
       Y := Y + FChatMemo.Height + 6;
       FInputEdit.SetBounds(X, Y, W - 20, 30);
       Y := Y + 36;
-      {   - Paket 5: portrait send row gets the Screen button as the
+      {   portrait send row gets the Screen button as the
         second (narrow) button and the Cam button DIRECTLY beside it; the
         Clip button squeezes in beside Cam. The 32% / 18% / 13% / 13% /
         24% split keeps 'Send' and 'Stop' readable on narrow panels while
@@ -2651,7 +2647,7 @@ begin
       Y := Y + 32;
       FPosBtn.SetBounds(X, Y, W - 20, 26);
       Y := Y + 32;
-      {   - Paket B - Piper speaker row closes the portrait stack flush at
+      {  Piper speaker row closes the portrait stack flush at
         H - 10; the memo formula above reserves the tail through its 238.
         The webcam Follow toggle sits DIRECTLY beside it - the row splits
         in half exactly like the mimic two-button rows. }
@@ -2673,7 +2669,7 @@ begin
         window flush at H - 10. }
       FChatMemo.SetBounds(X, Y + 32, W * 0.55 - 14, Max(H - Y - 110, 60));
       FInputEdit.SetBounds(X, H - 72, W * 0.55 - 14, 30);
-      {   - Paket 5 + webcam: the Screen button squeezes between Send and
+      {  webcam: the Screen button squeezes between Send and
         Stop, the compact Cam button DIRECTLY beside Screen and Clip beside
         Cam - the send row splits 32% / 18% / 13% / 13% / 24% so 'Send' and
         'Stop' stay readable and the three compact triggers keep their
@@ -2684,7 +2680,7 @@ begin
       FClipBtn.SetBounds(X + (W * 0.55 - 26) * 0.63 + 3, H - 36, (W * 0.55 - 26) * 0.13 - 4, 26);
       FStopBtn.SetBounds(X + (W * 0.55 - 26) * 0.76 + 6, H - 36, (W * 0.55 - 26) * 0.24 - 6, 26);
       X := W * 0.55 + 6;
-      {   - Fix 6: status label at the TOP of the right column, full
+      {   status label at the TOP of the right column, full
         column width, ~22 px - same prominent spot as the portrait
         layout's row 2, one glance for the live voice / AI state. }
       FStatusLbl.SetBounds(X, Y, W - X - 10, 22);
@@ -2703,7 +2699,7 @@ begin
       FLookUserBtn.SetBounds(X, Y + 128, (W - X - 16) * 0.5, 26);
       FLookScreenBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 128, (W - X - 16) * 0.5, 26);
       FPosBtn.SetBounds(X, Y + 160, W - X - 10, 26);
-      {   - Paket B - Piper speaker row right below Avatar Pos in the
+      {  Piper speaker row right below Avatar Pos in the
         landscape right column; the webcam Follow toggle fills the second
         half of that row, matching the mimic two-button split. }
       FSpeakerBtn.SetBounds(X, Y + 192, (W - X - 16) * 0.5, 26);
@@ -2778,7 +2774,7 @@ procedure TDirectorSideBarForm.RefreshSpeakerCaption;
 var
   Ch: TSkChaos;
 begin
-  {   - Paket B: mirrors the avatar's live Piper speaker selection into
+  {   mirrors the avatar's live Piper speaker selection into
     the button caption - 'Speaker 0/1' for the single-speaker default,
     'Speaker 2/5' style once a multi-speaker voice is loaded. Called from
     the poll (a later voice load / live pick lands here) and right after
@@ -2882,7 +2878,7 @@ begin
   { 3) Spawn caption + toggle checkboxes follow the live avatar. }
   RefreshSpawnCaption;
   UpdateToggleBoxes;
-  {   - Paket B: speaker caption tracks the live id / count (a voice load
+  {   speaker caption tracks the live id / count (a voice load
     finishing in the background or a pick made elsewhere shows up here). }
   RefreshSpeakerCaption;
   {   - webcam Follow caption tracks the live face-follow flag (the button
@@ -3005,13 +3001,13 @@ end;
 
 procedure TDirectorSideBarForm.DoFormShow(Sender: TObject);
 begin
-  {   the FIRST show applies the stock style; the hook below plus
+  { the FIRST show applies the stock style; the hook below plus
     this explicit pass hide the white surfaces in the same breath, so the
     memo / edit are dark from the very first visible frame. }
   DarkenOneStyledControl(FChatMemo);
   DarkenOneStyledControl(FInputEdit);
   DarkenStyledControls;
-  {   - dock caption fix on show: a sidebar RESTORED as docked from ai.ini
+  { dock caption fix on show: a sidebar RESTORED as docked from ai.ini
     starts with the 'Float' caption BuildControls stamped on it (SetMode's
     caption refresh only runs for interactive dock changes) - this pass
     re-derives BOTH captions from the live state, so a docked restore shows

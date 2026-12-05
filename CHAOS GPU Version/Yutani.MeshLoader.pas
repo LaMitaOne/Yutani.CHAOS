@@ -740,7 +740,7 @@ class function TYutaniMeshLoader.LoadOBJ(const AFileName: string; const AOptions
 var
   Reader: TStreamReader;
   Line, GroupName, RawTok, Tok: string;
-  Parts, Corners: TArray<string>;
+  Parts: TArray<string>;
   FS: TFormatSettings;
   Verts, Norms, FaceNormAcc: TList<TPoint3D>;
   Points: TList<TMeshParticlePoint>;
@@ -945,26 +945,22 @@ var
   Magic, Version, TotalLen, ChunkLen, ChunkType: Cardinal;
   JsonBytes: TBytes;
   JsonStr: string;
-  Root, MeshObj, PrimObj, AttrObj, Extras, AnimObj, ChanObj, TgtObj, SamplerObj, NodeObj, SceneObj: TJSONObject;
-  MeshesArr, PrimsArr, AccArr, BVArr, AnimsArr, ChansArr, SamplersArr, NodesArr, TNArr, TargetsArr, ScenesArr, RootNodesArr: TJSONArray;
+  Root, MeshObj, PrimObj, Extras, AnimObj, ChanObj, TgtObj, SamplerObj, NodeObj, SceneObj: TJSONObject;
+  MeshesArr, PrimsArr, AccArr, BVArr, AnimsArr, ChansArr, SamplersArr, NodesArr, TargetsArr, ScenesArr, RootNodesArr: TJSONArray;
   BinStart: Int64;
-  MIdx, PIdx, TIdx, PosAccIdx, NormAccIdx, IdxAccIdx, AccIdx, FIdx, FrameIdx, TgtIdx, SceneIdx, RootNodeIdx: Integer;
+  MIdx, PIdx, TIdx, PosAccIdx, NormAccIdx, AccIdx, FIdx, FrameIdx, TgtIdx, SceneIdx, RootNodeIdx: Integer;
   V: TJSONValue;
   NameDump: TStringList;
   MeshName: string;
-  IdxList: TArray<Integer>;
   Points: TList<TMeshParticlePoint>;
   PrimRecords: TList<TPrimRecord>;
   MeshNameList: TList<string>;
   MeshTargetNames: TList<TArray<string>>;
   PrimRec: TPrimRecord;
-  Pt: TMeshParticlePoint;
-  PosList, NormList: TArray<TPoint3D>;
   ThisTargetNames: TArray<string>;
   WeightsFlat, Times: TArray<Single>;
   NumTargets, FrameCount: Integer;
   Seq: TVertexFrameSequence;
-  BaseStart: Integer;
 
   function ReadVec3Accessor(AAccIndex: Integer; out AVecs: TArray<TPoint3D>): Boolean;
   var
@@ -1099,7 +1095,7 @@ var
 
   procedure RecomputeNormals(const APos: TArray<TPoint3D>; const AIdx: TArray<Integer>; out ANorm: TArray<TPoint3D>);
   var
-    I, J, TriCount, I0, I1, I2: Integer;
+    I, TriCount, I0, I1, I2: Integer;
     A, B, C, N: TPoint3D;
     L: Single;
     Acc: TArray<TPoint3D>;
@@ -1146,8 +1142,6 @@ var
   var
     Arr: TJSONArray;
     I: Integer;
-    TN: TJSONArray;
-    TName: string;
   begin
     ANames := nil;
     Extras := JObj(AMesh.FindValue('extras'));

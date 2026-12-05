@@ -52,7 +52,7 @@ unit Yutani.SystemSenses;
 interface
 
 uses
-  Winapi.Windows, Winapi.ShellAPI, Winapi.TlHelp32, System.SysUtils,
+  Winapi.Windows, Winapi.TlHelp32, System.SysUtils,
   System.Classes, Yutani.GPUInfo;
 
 const

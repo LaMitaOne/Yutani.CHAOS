@@ -1,4 +1,4 @@
-{*******************************************************************************
+﻿{*******************************************************************************
   SkiaAliveHighlighter
   part of skFlowmotion & MRX-skia-surface
   written by: Lara Miriam Tamy Reschke
@@ -99,7 +99,6 @@ type
 
     { Helpers }
     function CheckCollision(const P: TPointF; const Obstacles: TArray<TObstacle>): TRectF;
-    function GetCenter(const R: TRectF): TPointF; inline;
     procedure ResetToIdle;
     procedure DrawCrackle(const Canvas: ISkCanvas; const Center: TPointF);
     procedure SetSnakeColor(const Value: TAlphaColor);
@@ -274,12 +273,6 @@ begin
   FSnake.SnakeColor := FSavedNormalColor;
 end;
 
-function TAliveHighlighter.GetCenter(const R: TRectF): TPointF;
-begin
-  // Helper to calculate the geometric center of a rectangle
-  Result.X := (R.Left + R.Right) / 2;
-  Result.Y := (R.Top + R.Bottom) / 2;
-end;
 
 procedure TAliveHighlighter.SendToPoint(const P: TPointF);
 begin
@@ -421,7 +414,6 @@ end;
 procedure TAliveHighlighter.UpdateAI(const Obstacles: TArray<TObstacle>);
 var
   LookAheadPos: TPointF;
-  ObstacleRect: TRectF;
   DirToTarget: TPointF;
   DistToTarget: Single;
   TargetCenter: TPointF;

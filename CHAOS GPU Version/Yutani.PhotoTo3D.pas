@@ -33,7 +33,7 @@ unit Yutani.PhotoTo3D;
 interface
 
 uses
-  System.SysUtils, System.Classes, System.Types, System.UITypes, System.Math,
+  System.SysUtils, System.Types, System.UITypes, System.Math,
   System.Math.Vectors, FMX.Graphics, Yutani.MeshLoader;
 
 type
@@ -169,7 +169,7 @@ class function TYutaniPhotoTo3D.LoadFromFile(const AFileName: string; const AOpt
 var
   Bmp, DepthBmp: FMX.Graphics.TBitmap;
   Data, DepthData: FMX.Graphics.TBitmapData;
-  W, H, X, Y, Step, Idx: Integer;
+  W, H, X, Y, Step: Integer;
   C: TAlphaColor;
   A, R, G, B: Byte;
   Luma, Radial, ZFactor, Z, CX, CY, MaxR, Dx, Dy, Amp: Single;

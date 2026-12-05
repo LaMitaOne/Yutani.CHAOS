@@ -134,6 +134,13 @@ type
     { Style combo and parts-mode checkbox, kept as references so a preset
       load can refresh them from the avatar state. }
     FStyleCombo: TComboBox;
+    { Eye-style combo sitting right of FStyleCombo on the same row: entries
+      map 1:1 onto TSkChaos.EyeStyle (0 = follow head style). Kept as a
+      reference so SyncControlsFromChaos can mirror preset loads. }
+    FEyeStyleCombo: TComboBox;
+    { Face / Animation tab: eye-front trackbar right below Eye openess,
+      feeds GChaos.EyeFrontRatio (visible share of the eye sphere). }
+    FTbEyeFrontRatio: TTrackBar;
     FAutoCheck: TCheckBox;
     {   - Fix 4: emotion combo (Face / Animation tab) kept as a reference
       so SyncControlsFromChaos can mirror the live start state - the AI's
@@ -168,15 +175,6 @@ type
     FTtsEnableCheck: TCheckBox;
     FSttEnableCheck: TCheckBox;
     FMicLipSyncCheck: TCheckBox;
-    {   - configurable wake word (Voice tab): the edit holds the comma-
-      separated word list ('chaos' / 'chaos, computer, hey chaos' / ''
-      disables the filter), the checkbox mirrors WakeWordAlways (demand
-      the word even while awake). Persisted in ai.ini [Voice] WakeWord /
-      WakeWordAlways and pushed live onto GChaos through
-      ApplyAiSettingsToChaos. }
-    FWakeWordLbl: TLabel;
-    FWakeWordEdit: TEdit;
-    FWakeWordAlwaysCheck: TCheckBox;
     {   - LLM master switch (AskAI guard on the avatar): False drops
       chat requests before the HTTP client fires, so offline demos stay
       free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
@@ -316,18 +314,6 @@ type
     procedure OnTtsEnableToggle(Sender: TObject);
     procedure OnSttEnableToggle(Sender: TObject);
     procedure OnMicLipSyncToggle(Sender: TObject);
-    {   - configurable wake word (Voice tab): the edit / checkbox handlers
-      persist through SaveAiSettings and push the live value onto the
-      avatar's WakeWord / WakeWordAlways properties - the gate takes effect
-      on the very NEXT recognized utterance, no pipeline rebuild needed. }
-    {   - configurable wake word (Voice tab): FWakeWordEdit /
-      FWakeWordAlwaysCheck hook the SAME generic change / key handlers the
-      endpoint edits use (OnAiSettingChange / OnTyping / OnExit /
-      OnAiKeyUp), so the comma list persists per keystroke and pushes
-      live onto GChaos.WakeWord / .WakeWordAlways exactly like BaseURL /
-      Model / ApiKey / SystemPrompt do. OnAiSettingChange and OnAiKeyUp
-      apply the wake-word values after the (idempotent) EnsureAIClient
-      pass. }
     {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
@@ -575,6 +561,9 @@ const
   tgJitter = 5;
   tgMouthOpen = 6;
   tgEyeOpeness = 7;
+  { Visible share of the eye sphere (Face / Animation tab, below Eye
+    openess): 0.05 .. 1.00, feeds GChaos.EyeFrontRatio / uEyeFrontRatio. }
+  tgEyeFrontRatio = 8;
   tgActiveTargetFPS = 9;
   tgIdleTargetFPS = 10;
   tgIdleTimeout = 11;
@@ -621,6 +610,9 @@ const
   { Touch effect style combo: ItemIndex maps 1:1 onto
     Ord(TChaosTouchEffectStyle) in the CHAOS unit. }
   tgTouchEffectStyle = 3;
+  { Eye-style combo (Appearance / Shader tab, right of the style combo):
+    ItemIndex maps 1:1 onto TSkChaos.EyeStyle (0 = follow head style). }
+  tgEyeStyle = 4;
   { Checkbox tags. }
   tgActive = 1;
   tgAdaptiveFPS = 2;
@@ -814,7 +806,39 @@ begin
     rbAppBrain.OnChange := OnAppearanceTargetToggle;
     FNextY := FNextY + 30;
     AddSection('HOLO STYLE');
+    { Style combo on the left half of the row, the eye-style combo right of
+      it (AddCombo leaves the combo at FNextY - 44): the entries map 1:1
+      onto TSkChaos.EyeStyle (0 = follow head style), ItemIndex is assigned
+      before OnChange is wired so the programmatic setup cannot fire the
+      handler. }
     FStyleCombo := AddCombo(tgHoloStyle, 'Style', ['Hologram', 'Android Circuit', 'Cyber Matrix', 'Blueprint', 'Solid', 'Darkmode', 'Cartoon'], Ord(GChaos.HoloStyle));
+    { Halve the style combo's width so the eye-style combo fits on the same
+      row (AddCombo always creates full CTRL_W width). }
+    FStyleCombo.Width := CTRL_W div 2;
+    { Caption for the eye-style combo, on the label line AddCombo's own
+      'Style' caption occupies on the left half. }
+    with TLabel.Create(Self) do
+    begin
+      Parent := FCurrentTab;
+      Position.X := CTRL_X + (CTRL_W div 2) + 4;
+      Position.Y := FNextY - 64;
+      Text := 'Eye style:';
+      Width := CTRL_W div 2;
+      Height := 18;
+    end;
+    FEyeStyleCombo := TComboBox.Create(Self);
+    FEyeStyleCombo.Parent := FCurrentTab;
+    FEyeStyleCombo.Position.X := CTRL_X + (CTRL_W div 2);
+    FEyeStyleCombo.Position.Y := FNextY - 44;
+    FEyeStyleCombo.Width := CTRL_W div 2;
+    FEyeStyleCombo.Items.Add('Follow Head');
+    FEyeStyleCombo.Items.Add('Holo Glow');
+    FEyeStyleCombo.Items.Add('Solid Iris');
+    FEyeStyleCombo.Items.Add('Cyber Ring');
+    FEyeStyleCombo.Items.Add('Off / Hidden');
+    FEyeStyleCombo.ItemIndex := GChaos.EyeStyle;
+    FEyeStyleCombo.Tag := tgEyeStyle;
+    FEyeStyleCombo.OnChange := OnComboChange;
     AddSection('APPEARANCE');
     { The first four trackbars edit the active target above (outer head or
       inner core); rim light, holo alpha and jitter apply to the whole
@@ -997,6 +1021,10 @@ begin
     AddLabel('Mouth and eyes drive the holo shader (jaw hinge, dim-blink).');
     AddTrack(tgMouthOpen, 'Mouth open', 0.0, 1.0, 0.02, GChaos.MouthOpen);
     AddTrack(tgEyeOpeness, 'Eye openess', 0.0, 1.0, 0.02, GChaos.EyeOpeness);
+    { Visible share of the eye sphere: 1.00 keeps the whole eyeball, 0.30
+      leaves only the frontmost 30 percent - feeds uEyeFrontRatio in both
+      the holo and the depth pass. }
+    FTbEyeFrontRatio := AddTrack(tgEyeFrontRatio, 'Eye front visible', 0.05, 1.00, 0.05, GChaos.EyeFrontRatio);
     FTbNeckPivot := AddTrack(tgNeckPivot, 'Neck pivot', 0.0, 1.0, 0.01, GChaos.NeckPivotRatio);
     AddSection('BEHAVIOR');
     { Feature toggles for isolated measurement / disabling - the direct
@@ -1137,34 +1165,6 @@ begin
       recognized text is never sent to the AI. }
     FMicLipSyncCheck := AddCheck(62, 'Mic Lip-Sync Only (OBS Mode)', False);
     FMicLipSyncCheck.OnChange := OnMicLipSyncToggle;
-    {   - configurable wake word (Voice tab), right below Mic Lip-Sync Only:
-      the edit takes the comma-separated list ('chaos' default), the
-      checkbox below it mirrors WakeWordAlways. Both hook the SAME generic
-      handlers the endpoint edits use (OnAiSettingChange / OnTyping /
-      OnExit / OnAiKeyUp), so typing persists per keystroke and pushes
-      live onto GChaos in OnAiSettingChange / OnAiKeyUp. 'Empty = always
-      listen' goes into the label so the '' case is a documented,
-      deliberate choice - not a blank bug. }
-    FWakeWordLbl := AddLabel('Wake Word(s) (comma-separated, empty = always listen):');
-    FWakeWordEdit := TEdit.Create(Self);
-    FWakeWordEdit.Parent := FCurrentTab;
-    FWakeWordEdit.Position.X := CTRL_X;
-    FWakeWordEdit.Position.Y := FNextY;
-    FWakeWordEdit.Width := CTRL_W - 200;
-    FWakeWordEdit.TextPrompt := 'chaos';
-    FWakeWordEdit.Text := 'chaos';
-    FWakeWordEdit.OnChange := OnAiSettingChange;
-    FWakeWordEdit.OnTyping := OnAiSettingChange;
-    FWakeWordEdit.OnExit := OnAiSettingChange;
-    FWakeWordEdit.OnKeyUp := OnAiKeyUp;
-    FWakeWordAlwaysCheck := TCheckBox.Create(Self);
-    FWakeWordAlwaysCheck.Parent := FCurrentTab;
-    FWakeWordAlwaysCheck.Position.X := CTRL_X + CTRL_W - 190;
-    FWakeWordAlwaysCheck.Position.Y := FNextY;
-    FWakeWordAlwaysCheck.Width := 190;
-    FWakeWordAlwaysCheck.Text := 'Require Wake Word while awake';
-    FWakeWordAlwaysCheck.OnChange := OnAiSettingChange;
-    FNextY := FNextY + 34;
     {   - Mouth Y moved to the Mesh tab's 3D ROTATION neighbourhood
       (Mouth Y / Mouth force / Mouth width + Test TTS row): this tab stays
       about the pipeline / models, the mouth geometry tuning lives with
@@ -2283,6 +2283,13 @@ begin
         GChaos.EyeOpeness := v;
         FValLabels[tgEyeOpeness].Text := 'Eye openess: ' + FormatFloat('0.00', v);
       end;
+    tgEyeFrontRatio:
+      begin
+        { Visible share of the eye sphere: feeds uEyeFrontRatio, the
+          normal.z cutoff that clips the rear part of each eyeball. }
+        GChaos.EyeFrontRatio := v;
+        FValLabels[tgEyeFrontRatio].Text := 'Eye front visible: ' + FormatFloat('0.00', v);
+      end;
     tgStepFilter:
       begin
         GChaos.StepFilter := Round(v);
@@ -2425,6 +2432,8 @@ begin
       GChaos.EmotionMode := TEmotionMode(cb.ItemIndex);
     tgTouchEffectStyle:
       GChaos.TouchEffectStyle := TChaosTouchEffectStyle(cb.ItemIndex);
+    tgEyeStyle:
+      GChaos.EyeStyle := cb.ItemIndex;
   end;
 end;
 
@@ -2793,6 +2802,11 @@ end;
 
 procedure TForm2.OnFormShow(Sender: TObject);
 begin
+  { Full panel sync on every open: the avatar may have switched style,
+    emotion or eye treatment while the panel was closed (AI tags, tray
+      menu, preset auto-restore), so every combo / trackbar reference
+      mirrors the live state before the user touches anything. }
+  SyncControlsFromChaos;
   {   - preset ring re-sync BEFORE the settings load: an automatic 429
     failover may have switched providers while the panel was closed (the
     client persists the switch, but the combo still shows the old pick).
@@ -2980,6 +2994,19 @@ begin
       FStyleCombo.OnChange := OnComboChange;
     end;
   end;
+  { Eye-style combo mirrors the live eye treatment: preset loads write
+    EyeStyle behind the panel's back, and the guarded write keeps
+    OnComboChange quiet so the sync cannot push the value back. }
+  if Assigned(FEyeStyleCombo) then
+  begin
+    StyleIdx := GChaos.EyeStyle;
+    if (StyleIdx >= 0) and (StyleIdx < FEyeStyleCombo.Items.Count) then
+    begin
+      FEyeStyleCombo.OnChange := nil;
+      FEyeStyleCombo.ItemIndex := StyleIdx;
+      FEyeStyleCombo.OnChange := OnComboChange;
+    end;
+  end;
   {   - Fix 4: emotion combo mirrors the live start state - the AI's
     [alert]/[think] tags and preset loads switch EmotionMode behind the
     panel's back; the guarded write keeps OnComboChange quiet so the sync
@@ -3011,6 +3038,9 @@ begin
   { Eye brightness follows the preset-loaded value (Mesh tab, right of the
     eye-part combo). }
   SyncTrack(FTbEyeBrightness, GChaos.EyeBrightness, 'Eye brightness: ' + FormatFloat('0.00', GChaos.EyeBrightness));
+  { Visible eye share follows the preset-loaded value (Face / Animation
+    tab, below Eye openess). }
+  SyncTrack(FTbEyeFrontRatio, GChaos.EyeFrontRatio, 'Eye front visible: ' + FormatFloat('0.00', GChaos.EyeFrontRatio));
   { Speech forcefield mouth height follows the preset-loaded value
     (Mesh tab's mouth row since  ), together with the force /
     width pair - all three round-trip through the preset INI. }
@@ -3199,16 +3229,6 @@ begin
       FTtsEnableCheck.IsChecked := Ini.ReadBool('Voice', 'TtsEnabled', Ini.ReadBool('Voice', 'Enabled', False));
       FSttEnableCheck.IsChecked := Ini.ReadBool('Voice', 'SttEnabled', Ini.ReadBool('Voice', 'Enabled', False) and Ini.ReadBool('Voice', 'MicEnabled', True));
       FMicLipSyncCheck.IsChecked := Ini.ReadBool('Voice', 'MicLipSyncOnly', False);
-      {   - configurable wake word: the stored list ('' = filter disabled
-        is a VALID stored value) lands in the edit + checkbox; missing keys
-        keep the avatar's own defaults ('chaos' / False). The live avatar
-        values are pushed through ApplyAiSettingsToChaos right after this
-        load pass, so a GChaos-created-before-panel start already carries
-        the persisted list. }
-      if FWakeWordEdit <> nil then
-        FWakeWordEdit.Text := Ini.ReadString('Voice', 'WakeWord', 'chaos');
-      if FWakeWordAlwaysCheck <> nil then
-        FWakeWordAlwaysCheck.IsChecked := Ini.ReadBool('Voice', 'WakeWordAlways', False);
       { Model folders: exact stored path wins when it still exists, otherwise
         the first scanned entry / empty. SelectModelEntry inserts the full
         path (short display name) at the top when the scan did not know it. }
@@ -3307,22 +3327,6 @@ begin
       Ini.WriteBool('Voice', 'SttEnabled', FSttEnableCheck.IsChecked);
     if FMicLipSyncCheck <> nil then
       Ini.WriteBool('Voice', 'MicLipSyncOnly', FMicLipSyncCheck.IsChecked);
-    {   - configurable wake word: the edit's raw text (comma list or '')
-      round-trips under [Voice] WakeWord; the always-flag beside it. The
-      avatar-side live values are the fallback so a rebuild without the
-      controls cannot lose the pick - same pattern as the webcam block. }
-    if FWakeWordEdit <> nil then
-      Ini.WriteString('Voice', 'WakeWord', FWakeWordEdit.Text)
-    else if Assigned(GChaos) then
-      Ini.WriteString('Voice', 'WakeWord', GChaos.WakeWord)
-    else
-      Ini.WriteString('Voice', 'WakeWord', 'chaos');
-    if FWakeWordAlwaysCheck <> nil then
-      Ini.WriteBool('Voice', 'WakeWordAlways', FWakeWordAlwaysCheck.IsChecked)
-    else if Assigned(GChaos) then
-      Ini.WriteBool('Voice', 'WakeWordAlways', GChaos.WakeWordAlways)
-    else
-      Ini.WriteBool('Voice', 'WakeWordAlways', False);
     if FVoskCombo <> nil then
       Ini.WriteString('Models', 'VoskModelDir', SelectedVoskDir);
     if FPiperCombo <> nil then
@@ -3418,14 +3422,6 @@ begin
     mic + Vosk, answers as text + gestures). }
   GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
   GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
-  {   - configurable wake word onto the avatar (Voice tab): the edit / the
-    checkbox ARE the live source, the property write takes effect on the
-    next recognized utterance (no rebuild); a missing control (panel not
-    built yet / rebuild) falls back to the avatar's current value. }
-  if FWakeWordEdit <> nil then
-    GChaos.WakeWord := FWakeWordEdit.Text;
-  if FWakeWordAlwaysCheck <> nil then
-    GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
   if FTtsEnableCheck.IsChecked or FSttEnableCheck.IsChecked then
     { Hand the LIVE model picks over so the pipeline loads exactly what the
       combos show (empty picks degrade to text chat + SAPI TTS). The heavy
@@ -4242,17 +4238,6 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
-  { Wake word edit / always-checkbox ride the same generic path: the comma
-    list (or '' = filter off) and the flag go live per keystroke / click,
-    the next recognized utterance is already gated by them. EnsureAIClient
-    above is idempotent, so the per-keystroke call stays cheap. }
-  if Assigned(GChaos) then
-  begin
-    if FWakeWordEdit <> nil then
-      GChaos.WakeWord := FWakeWordEdit.Text;
-    if FWakeWordAlwaysCheck <> nil then
-      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
-  end;
 end;
 
 procedure TForm2.OnAiKeyUp(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
@@ -4267,15 +4252,6 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
-  { Same live push for pasted wake-word text (the paste is exactly the case
-    OnKeyUp exists for). }
-  if Assigned(GChaos) then
-  begin
-    if FWakeWordEdit <> nil then
-      GChaos.WakeWord := FWakeWordEdit.Text;
-    if FWakeWordAlwaysCheck <> nil then
-      GChaos.WakeWordAlways := FWakeWordAlwaysCheck.IsChecked;
-  end;
 end;
 
 procedure TForm2.OnCopyDebugLog(Sender: TObject);

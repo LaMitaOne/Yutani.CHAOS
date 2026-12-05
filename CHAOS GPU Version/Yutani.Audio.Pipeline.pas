@@ -47,7 +47,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Math, System.IOUtils, Winapi.Windows,
-  Winapi.Messages, MMSystem, MiniAudio4Delphi, Yutani.Audio.Vosk,
+  MMSystem, MiniAudio4Delphi, Yutani.Audio.Vosk,
   Yutani.Audio.PiperTTS;
 
 const

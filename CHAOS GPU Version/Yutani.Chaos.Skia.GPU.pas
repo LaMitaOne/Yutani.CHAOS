@@ -658,6 +658,17 @@ type
       isEye particles' base intensity in the holo shader, so glowing eyes
       can be tuned 0.1 .. 2.5 without touching the shell / core look. }
     FEyeBrightness: Single;
+    { Independent eye style (0 = follow HoloStyle, 1 = holo glow,
+      2 = solid glossy iris, 3 = cyber scanner ring, 4 = hidden): uploaded
+      as uEyeStyle; the shader resolves 0 into the active head style so the
+      eyes can be combined freely with any shell look. }
+    FEyeStyle: Integer;
+    { Portion of the eye sphere that stays visible (0.05 .. 1.00): 1.00 keeps
+      the whole eyeball, 0.30 only the frontmost 30 percent (normal.z above
+      the mixed threshold). Uploaded as uEyeFrontRatio to both the holo and
+      the depth program so culled eye particles neither draw nor write
+      depth. }
+    FEyeFrontRatio: Single;
     { Speech forcefield mouth height in head-local units (-0.25 .. +0.35,
       default 0.09): feeds uSpeechYOffset so the mouth forcefield centre
       can be moved up (bust) or down (full head) per .glb model without
@@ -777,6 +788,10 @@ type
     FLocH_MouthOpen, FLocH_EyeOpeness, FLocH_HeadCenter, FLocH_HeadSize: Integer;
     { Location of uEyeBrightness (the eye-particles' brightness multiplier). }
     FLocH_EyeBrightness: Integer;
+    { Location of uEyeStyle (the independent eye-look selector). }
+    FLocH_EyeStyle: Integer;
+    { Location of uEyeFrontRatio in the holo program. }
+    FLocH_EyeFrontRatio: Integer;
     { Locations of the speech forcefield mouth height and the holo-side
       emotion id (mouth-corner modulation). }
     FLocH_SpeechYOffset, FLocH_EmotionMode: Integer;
@@ -1119,6 +1134,10 @@ type
     procedure SetGlowIntensity(const Value: Single);
     { EyeBrightness setter: clamps 0.1 .. 2.5 (the panel slider range). }
     procedure SetEyeBrightness(const Value: Single);
+    { EyeStyle setter: clamps 0 .. 4 (0 = follow HoloStyle). }
+    procedure SetEyeStyle(const Value: Integer);
+    { EyeFrontRatio setter: clamps 0.05 .. 1.00. }
+    procedure SetEyeFrontRatio(const Value: Single);
     { SpeechYOffset setter: clamps -0.25 .. +0.35 (the panel slider range). }
     procedure SetSpeechYOffset(const Value: Single);
     {   - mouth force / width setters: plain clamps, values are pure
@@ -1620,6 +1639,16 @@ type
     { Eye brightness (0.1 .. 2.5, default 1.0): multiplies the isEye
       particles' intensity in the holo shader via uEyeBrightness. }
     property EyeBrightness: Single read FEyeBrightness write SetEyeBrightness;
+    { Independent eye style (default 0 = follow HoloStyle): 1 = holo glow,
+      2 = solid glossy iris with small radius, 3 = cyber scanner ring,
+      4 = off / hidden. Uploaded as uEyeStyle every holo frame, so a solid
+      or darkmode head can carry cyber-ring or solid-iris eyes. }
+    property EyeStyle: Integer read FEyeStyle write SetEyeStyle default 0;
+    { Portion of the eye sphere kept visible (0.05 .. 1.00, default 1.00):
+      1.00 draws the complete eyeball, smaller values clip away the rear
+      part (normal.z below the threshold) in both the holo and the depth
+      pass, so the hidden share neither occludes nor glows through. }
+    property EyeFrontRatio: Single read FEyeFrontRatio write SetEyeFrontRatio;
     { Speech forcefield mouth height (head-local, -0.25 .. +0.35, default
       0.09): the mouth forcefield centre's Y in the holo shader via
       uSpeechYOffset - tune per .glb model (head vs. bust). }
@@ -2013,8 +2042,13 @@ const
     'uniform float uBuildScanY;'#10 +
     'uniform float uPivotY;'#10 +
     'uniform int   uHoloStyle;'#10 +
+    'uniform int   uEyeStyle;'#10 +
+    'uniform float uEyeFrontRatio;'#10 +
     'uniform vec4  uTrigY;'#10 +
     'uniform vec4  uTrigX;'#10 +
+    // decodeNormal - unpack two 16-bit normal components stored in the pad
+    // words; needed here for the eye-sphere clip (front-facing test).
+    'vec3 decodeNormal(uint pad0, uint pad1) {'#10 + '  float nx = float(pad0 & 0xFFFFu) / 65535.0 * 2.0 - 1.0;'#10 + '  float ny = float(pad0 >> 16u) / 65535.0 * 2.0 - 1.0;'#10 + '  float nz = float(pad1 & 0xFFFFu) / 65535.0 * 2.0 - 1.0;'#10 + '  vec3 n = vec3(nx, ny, nz);'#10 + '  if (dot(n, n) < 0.0001) return vec3(0.0, 0.0, 1.0);'#10 + '  return normalize(n);'#10 + '}'#10 +
     'vec2 project3DDepth(vec3 p, out float outViewZ) {'#10 +
     '  float pivotY = uPivotY;'#10 +
     '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 +
@@ -2040,6 +2074,17 @@ const
     '  uint flags = P[idx].flags;'#10 +
     '  bool innerCore = (flags & 0x100u) != 0u;'#10 +
     '  bool isEye = (flags & 0x200u) != 0u;'#10 +
+    // Hidden eyes (uEyeStyle 4) must not write their depth either - the
+    // frontmost-Z buffer would keep stale occluder values that punch
+    // holes into the visible skin once the eye splats are gone.
+    '  if (isEye && uEyeStyle == 4) return;'#10 +
+    // Eye-sphere clip: uEyeFrontRatio shrinks the visible share of each
+    // eyeball; rear particles (normal.z below the mixed cutoff) must not
+    // write depth either, or they would occlude skin the holo pass draws.
+    '  if (isEye) {'#10 +
+    '    float minFrontZ = mix(1.0, -1.0, clamp(uEyeFrontRatio, 0.05, 1.0));'#10 +
+    '    if (decodeNormal(P[idx].pad0, P[idx].pad1).z < minFrontZ) return;'#10 +
+    '  }'#10 +
    '  if (innerCore && (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6)) return;'#10 +
 
     '  if (innerCore) return;'#10 +
@@ -2087,7 +2132,7 @@ const
     // Particle pool in a std430 SSBO; uDepth holds Pass 1 frontmost Z; uOutput is the RGBA8 splat target.
     'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(std430, binding = 4) buffer DepthBuf { uint uDepth[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
     // CPU uniforms: timing, resolution, state machine, look/pivot, style, palette.
-    'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 +
+    'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 + 'uniform int   uEyeStyle;'#10 + 'uniform float uEyeFrontRatio;'#10 +
     // Glitch burst strength (0 = off, 1 = full): while it decays
     // the shader tears the cloud into horizontal scanline bands that jump
     // sideways, rides an accent-colour / brightness strobe and spikes
@@ -2148,6 +2193,12 @@ const
     // project3DDepth - rotate around the neck pivot and return screen-relative xy plus rotated z2.
     'vec3 project3DDepth(vec3 p) {'#10 + '  float pivotY = uPivotY;'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 +
     '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 + '  float z2 = py * sx + z1 * cx;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec3(x1 * persp, (y1 + pivotY) * persp + 15.0, z2);'#10 + '}'#10 +
+    // headRotMat - the neck-pivot rotation of project3D/project3DDepth packed
+    // into a 3x3 matrix (column-major X-then-Y euler, smoothstep weight from
+    // the given world Y). Applied to a decoded object normal it carries the
+    // surface orientation into world space, so lighting evaluated against it
+    // stays fixed in the room while the head turns.
+    'mat3 headRotMat(float worldY) {'#10 + '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(uPivotY - 14.0, uPivotY + 18.0, worldY));'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  return mat3(cy, -sy * sx, sy * cx, 0.0, cx, sx, -sy, -cy * sx, cy * cx);'#10 + '}'#10 +
     // toScreenFloat - offset projected coords to pixel space.
     'vec2 toScreenFloat(vec2 p2) {'#10 + '  return vec2(p2.x + uResolution.x * 0.5, p2.y + uResolution.y * 0.5);'#10 + '}'#10 +
     // rand - cheap deterministic hash.
@@ -2159,7 +2210,7 @@ const
     // main - one particle per invocation.
     'void main() {'#10 +
     // csFinished: overlay stays empty, bail before any work.
-    '  if (uState == 3) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  float dt = clamp(uDeltaTime, 0.0, 0.033);'#10 + '  uint flags = P[idx].flags;'#10 + '  uint region = flags & 0xFu;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 + ''#10 + '  vec3 pos = vec3(P[idx].px, P[idx].py, P[idx].pz);'#10 + '  vec3 vel = vec3(P[idx].vx, P[idx].vy, P[idx].vz);'#10 + '  vec3 tgt = vec3(P[idx].tx, P[idx].ty, P[idx].tz);'#10 +
+    '  if (uState == 3) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  float dt = clamp(uDeltaTime, 0.0, 0.033);'#10 + '  uint flags = P[idx].flags;'#10 + '  uint region = flags & 0xFu;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 + '  int activeEyeStyle = (uEyeStyle == 0) ? uHoloStyle : uEyeStyle;'#10 + ''#10 + '  vec3 pos = vec3(P[idx].px, P[idx].py, P[idx].pz);'#10 + '  vec3 vel = vec3(P[idx].vx, P[idx].vy, P[idx].vz);'#10 + '  vec3 tgt = vec3(P[idx].tx, P[idx].ty, P[idx].tz);'#10 +
     // Facial deformation (region 1 = head, front side only so the back of
     // the head never moves): normalized face coords rel = (tgt - center) /
     // size; +Y points down and +Z toward the viewer, so y: -0.5 = crown,
@@ -2239,19 +2290,41 @@ const
     '  float glitchFlick = 0.0;'#10 + '  float glitchSpike = 0.0;'#10 + '  if (uGlitch > 0.01) {'#10 + '    float band = floor(tgt.y * 0.14 + floor(uTime * 28.0));'#10 + '    center.x += (rand(band * 1.37 + 11.0) * 2.0 - 1.0) * mix(18.0, 40.0, rand(band * 2.91 + 7.0)) * uGlitch;'#10 + '    glitchFlick = 0.5 + 0.5 * sin(uTime * 47.0 + band * 3.1);'#10 + '    glitchSpike = step(0.985, rand(float(idx) * 3.7 + floor(uTime * 28.0)));'#10 + '  }'#10 + ''#10 +
     // Decode normal, compute fixed-point depth key matching Pass 1, and cull outside viewport.
     '  vec3 normal = decodeNormal(P[idx].pad0, P[idx].pad1);'#10 +
+    // Eye-sphere clip: uEyeFrontRatio keeps only the front share of each
+    // eyeball; rear particles (normal.z below the mixed cutoff) are dropped
+    // here so they neither splat nor fight the depth buffer. The physics
+    // write-back above has already run, so culled eyes keep animating.
+    '  if (isEye) {'#10 +
+    '    float minFrontZ = mix(1.0, -1.0, clamp(uEyeFrontRatio, 0.05, 1.0));'#10 +
+    '    if (normal.z < minFrontZ) return;'#10 +
+    '  }'#10 +
     '  ivec2 basePx = ivec2(round(center));'#10 + '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 +
     '  uint depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 2400u;'#10 +
     '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
     // Rim light from the surface normal; facing fades the body, rim highlights edges.
     '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
+    // Styles 4 / 5 / 6 shade a lit surface, so they need the normal in world
+    // space: headRotMat applies the same neck-pivot rotation the particle
+    // positions go through, which keeps the light fixed in the room and lets
+    // the specular highlight travel across the head as it turns. rimN is the
+    // rim term rebuilt from that rotated normal for the same styles; all
+    // other styles keep the object-space rim / facing terms exactly as before.
+    '  vec3 N = normal;'#10 + '  float rimN = rim;'#10 +
+    '  if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) {'#10 + '    N = normalize(headRotMat(pos.y) * normal);'#10 + '    rimN = pow(clamp(1.0 - abs(N.z), 0.0, 1.0), innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  }'#10 + ''#10 +
     // Core/glow radius scales with particle count so coverage stays even.
     '  float density = float(uParticleCount);'#10 + '  float coreRadius, glowRadius;'#10 + '  if (density < 5000.0) {'#10 + '    float t = clamp(density / 5000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(2.5, 1.6, t);'#10 + '    glowRadius = mix(9.0, 7.0, t);'#10 + '  } else if (density > 50000.0) {'#10 + '    float t = clamp((density - 50000.0) / 200000.0, 0.0, 1.0);'#10 + '    coreRadius = mix(1.2, 0.6, t);'#10 + '    glowRadius = mix(4.0, 1.0, t);'#10 + '  } else {'#10 + '    coreRadius = 1.2;'#10 + '    glowRadius = 4.0;'#10 + '  }'#10 +
     // Inner-core particles scale their kernels with uInnerAppearance.y so
     // the brain keeps a denser look independent of the shell size knob.
     '  float sizeScale = innerCore ? uInnerAppearance.y : uParticleSize;'#10 + '  coreRadius *= sizeScale;'#10 + '  glowRadius *= sizeScale;'#10 +
-    // Solid / Darkmode / Cartoon: larger kernels on skin merge into a closed surface,
-    // while eyes keep their crisp particle size so pupil and iris detail stays sharp.
-    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
+    // Solid / Darkmode / Cartoon: larger kernels on skin merge into a closed
+    // surface, while eyes keep their crisp particle size so pupil and iris
+    // detail stays sharp. The eye kernels additionally shrink hard so the
+    // eye glow cannot bleed out over the eyelids onto the skin.
+    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 +
+    '  int ir = int(ceil(glowRadius));'#10 +
+    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6) && isEye) { glowRadius *= 0.45; ir = min(ir, 2); }'#10 +
+    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 +
+    '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
         // Base colour shared by every style: $FE marks a per-part/core tint, $FF
     // marks photo vertex colours, and $FD in colPacked marks a .glb texture/material sample.
     '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 + ''#10 +
@@ -2274,8 +2347,8 @@ const
     '    float ringY = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.y * 0.18) - 0.5));'#10 + '    float ringZ = 1.0 - smoothstep(0.04, 0.10, abs(fract(tgt.z * 0.18) - 0.5));'#10 + '    float grid = max(ringY, ringZ);'#10 + '    float contour = max(grid, rim * 0.9);'#10 + '    baseIntensity *= mix(0.35, 1.0, contour);'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, contour * 0.85);'#10 + '  } else if (uHoloStyle == 4) {'#10 +
     // Solid - Textured Sculpture: 3-point lighting on non-eye surfaces; eyes keep their procedural/textured detail.
     '    if (!isEye) {'#10 +
-    '      vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      vec3 keyDir   = normalize(vec3(-0.35, 0.75, 0.55));'#10 + '      vec3 fillDir  = normalize(vec3( 0.40, 0.15, 0.80));'#10 + '      vec3 backDir  = normalize(vec3( 0.30, 0.55, -0.75));'#10 + '      vec3 viewDir  = vec3(0.0, 0.0, 1.0);'#10 + '      float ndl = clamp(dot(normal, keyDir), 0.0, 1.0) * 0.62 +'#10 + '                  clamp(dot(normal, fillDir), 0.0, 1.0) * 0.28 +'#10 + '                  clamp(dot(normal, backDir), 0.0, 1.0) * 0.10;'#10 +
-    '      vec3 halfV = normalize(keyDir + viewDir);'#10 + '      float spec = pow(max(dot(normal, halfV), 0.0), 24.0) * 0.35;'#10 + '      float fres = pow(1.0 - clamp(dot(normal, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 + '      col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 + '      baseIntensity *= (0.55 + 0.55 * ndl);'#10 + '      baseIntensity += rim * 0.28;'#10 +
+    '      vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      vec3 keyDir   = normalize(vec3(-0.35, 0.75, 0.55));'#10 + '      vec3 fillDir  = normalize(vec3( 0.40, 0.15, 0.80));'#10 + '      vec3 backDir  = normalize(vec3( 0.30, 0.55, -0.75));'#10 + '      vec3 viewDir  = vec3(0.0, 0.0, 1.0);'#10 + '      float ndl = clamp(dot(N, keyDir), 0.0, 1.0) * 0.62 +'#10 + '                  clamp(dot(N, fillDir), 0.0, 1.0) * 0.28 +'#10 + '                  clamp(dot(N, backDir), 0.0, 1.0) * 0.10;'#10 +
+    '      vec3 halfV = normalize(keyDir + viewDir);'#10 + '      float spec = pow(max(dot(N, halfV), 0.0), 24.0) * 0.35;'#10 + '      float fres = pow(1.0 - clamp(dot(N, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 + '      col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 + '      baseIntensity *= (0.55 + 0.55 * ndl);'#10 + '      baseIntensity += rimN * 0.28;'#10 +
     '    } else {'#10 +
     '      if (texel.a > 0.5) col.rgb = mix(texel.rgb, uMoodAccentTint, moodTint);'#10 +
     '      baseIntensity += rim * 0.25;'#10 +
@@ -2283,16 +2356,25 @@ const
     // Darkmode - Black Obsidian: polished dark shell with speculars and accent contour rim;
     // eyes, inner core, and speech energy keep full HDR glow while the Z-buffer resolves occlusion.
     '    if (!isEye && !innerCore) {'#10 + '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 +
-    '      float frontZ = clamp(normal.z, 0.0, 1.0);'#10 + '      float frontRim = smoothstep(0.12, 0.72, frontZ) * (1.0 - smoothstep(0.68, 0.98, frontZ));'#10 + '      float outerEdge = pow(rim, 2.4);'#10 +
-    '      vec3 frontKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '      float spec = pow(max(dot(normal, frontKeyDir), 0.0), 26.0);'#10 +
-    '      float ndlFront = clamp(dot(normal, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 + '      col.rgb = obsidian * (0.20 + 0.80 * ndlFront);'#10 + '      col.rgb += spec * mix(vec3(0.85, 0.92, 1.0), uAccentColor.rgb, 0.35);'#10 + '      col.rgb += (frontRim * 0.95 + outerEdge * 0.22) * uAccentColor.rgb * uRimLightStrength;'#10 + '      baseIntensity = mix(0.25, 1.0, ndlFront) + frontRim * 0.65 * uRimLightStrength;'#10 +
+    '      float frontZ = clamp(N.z, 0.0, 1.0);'#10 + '      float frontRim = smoothstep(0.12, 0.72, frontZ) * (1.0 - smoothstep(0.68, 0.98, frontZ));'#10 + '      float outerEdge = pow(rimN, 2.4);'#10 +
+    '      vec3 frontKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '      float spec = pow(max(dot(N, frontKeyDir), 0.0), 26.0);'#10 +
+    '      float ndlFront = clamp(dot(N, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 + '      col.rgb = obsidian * (0.20 + 0.80 * ndlFront);'#10 + '      col.rgb += spec * mix(vec3(0.85, 0.92, 1.0), uAccentColor.rgb, 0.35);'#10 + '      col.rgb += (frontRim * 0.95 + outerEdge * 0.22) * uAccentColor.rgb * uRimLightStrength;'#10 + '      baseIntensity = mix(0.25, 1.0, ndlFront) + frontRim * 0.65 * uRimLightStrength;'#10 +
     '    } else {'#10 +
     '      if (isEye && texel.a > 0.5) col.rgb = mix(texel.rgb, uMoodAccentTint, moodTint);'#10 +
     '      baseIntensity += rim * 0.25;'#10 +
     '    }'#10 + '  } else if (uHoloStyle == 6) {'#10 +
-    // Cartoon - Cel-Shading + Black Ink Outline on non-eye surfaces; eyes preserve iris/pupil/specular detail.
+    // Cartoon - true cel shading on non-eye surfaces: the lighting terms are
+    // evaluated on the world-space normal N, so the bands stay anchored in
+    // the room while the head turns. ndotl is quantized into three discrete
+    // bands (shadow / mid / highlight); the half-vector specular is kept as
+    // one hard-edged spot; the outline is driven by the rotated normal's
+    // view component (N.z < 0.28 marks grazing surfaces), so nose, chin,
+    // lips and eye sockets each get their dark contour exactly where the
+    // surface turns away from the camera.
     '    if (!isEye) {'#10 +
-    '      vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      vec3 lightDir = normalize(vec3(-0.3, 0.65, 0.7));'#10 + '      float ndotl = clamp(dot(normal, lightDir), 0.0, 1.0);'#10 + '      vec3 halfV = normalize(lightDir + vec3(0.0, 0.0, 1.0));'#10 + '      float spec = pow(max(dot(normal, halfV), 0.0), 32.0);'#10 + '      float toon = (ndotl > 0.55) ? 1.15 : ((ndotl > 0.15) ? 0.78 : 0.42);'#10 + '      col.rgb = albedo * toon + step(0.92, spec) * 0.45;'#10 + '      baseIntensity *= mix(0.45, 1.15, toon);'#10 + '      if (rim > 0.58) {'#10 + '        col.rgb = vec3(0.02, 0.02, 0.04);'#10 + '        baseIntensity *= 1.25;'#10 + '      }'#10 +
+    '      vec3 albedo = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      vec3 lightDir = normalize(vec3(-0.3, 0.65, 0.7));'#10 + '      float ndotl = clamp(dot(N, lightDir), 0.0, 1.0);'#10 + '      vec3 halfV = normalize(lightDir + vec3(0.0, 0.0, 1.0));'#10 +
+    '      float spec = step(0.955, pow(max(dot(N, halfV), 0.0), 64.0));'#10 + '      vec3 toon = (ndotl > 0.62) ? vec3(1.18) : ((ndotl > 0.38) ? vec3(0.82) : vec3(0.45));'#10 + '      col.rgb = albedo * toon + spec * 0.55;'#10 + '      baseIntensity *= mix(0.42, 1.12, toon.x);'#10 +
+    '      if (N.z < 0.28) {'#10 + '        col.rgb = vec3(0.02, 0.02, 0.04);'#10 + '        baseIntensity *= 1.25;'#10 + '      }'#10 +
     '    } else {'#10 +
     '      if (texel.a > 0.5) col.rgb = mix(texel.rgb, uMoodAccentTint, moodTint);'#10 +
     '      baseIntensity += rim * 0.25;'#10 +
@@ -2302,7 +2384,22 @@ const
     // Mood accent on silhouette rim light (excluding eyes and speech particles).
     '  if (uMoodTintStrength > 0.001 && !isEye && speech <= 0.001) {'#10 + '    float rimTint = uMoodTintStrength * clamp(rim, 0.0, 1.0);'#10 + '    if (rimTint > 0.0)'#10 + '      col.rgb = mix(col.rgb, uMoodAccentTint, rimTint);'#10 + '  }'#10 + ''#10 +
     // Glitch colour strobe and single-particle spikes.
-    '  if (uGlitch > 0.01) {'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, 0.45 * uGlitch * glitchFlick);'#10 + '    baseIntensity *= 1.0 + 1.3 * uGlitch * glitchFlick;'#10 + '    baseIntensity += glitchSpike * 2.4 * uGlitch;'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
+    '  if (uGlitch > 0.01) {'#10 + '    col.rgb = mix(col.rgb, uAccentColor.rgb, 0.45 * uGlitch * glitchFlick);'#10 + '    baseIntensity *= 1.0 + 1.3 * uGlitch * glitchFlick;'#10 + '    baseIntensity += glitchSpike * 2.4 * uGlitch;'#10 + '  }'#10 + ''#10 +
+    // Independent eye-style dispatch (uEyeStyle): activeEyeStyle resolves the
+    // follow mode (0) onto the active head style, an explicit 1..4 overrides
+    // the head look - 1 holo glow, 2 solid glossy iris, 3 cyber scanner ring,
+    // 4 hidden. The branches run only on an explicit override so every head
+    // style keeps its native eye treatment while following; they sit after
+    // the glitch strobe (a spike cannot resurrect hidden eyes) and before the
+    // shared pulse / uAlpha attenuation below.
+    '  if (isEye && uEyeStyle != 0) {'#10 +
+    '    if (activeEyeStyle == 4) {'#10 + '      return;'#10 +
+    '    } else if (activeEyeStyle == 1) {'#10 + '      col.rgb = mix(col.rgb, uAccentColor.rgb, 0.55);'#10 + '      baseIntensity = max(baseIntensity, 1.15 * uEyeBrightness * mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0)));'#10 +
+    '    } else if (activeEyeStyle == 2) {'#10 + '      vec3 irisBase = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      float irisSpec = pow(max(N.z, 0.0), 18.0);'#10 + '      col.rgb = irisBase * 0.85 + vec3(0.9, 0.95, 1.0) * irisSpec * 0.35;'#10 + '      baseIntensity = max(baseIntensity, 0.92);'#10 +
+    '    } else if (activeEyeStyle == 3) {'#10 + '      vec2 eyeLocal = (center - vec2(uResolution.x * 0.5, uResolution.y * 0.5)) / max(uResolution.y * 0.18, 1.0);'#10 + '      float ringR = length(eyeLocal);'#10 + '      float scanRing = smoothstep(0.55, 0.62, ringR) * (1.0 - smoothstep(0.72, 0.80, ringR));'#10 + '      float sweep = 0.5 + 0.5 * sin(uTime * 3.2 - ringR * 9.0);'#10 + '      col.rgb = mix(col.rgb, uAccentColor.rgb, scanRing * 0.85);'#10 + '      baseIntensity = max(baseIntensity, 0.55 + scanRing * (0.65 + 0.35 * sweep));'#10 +
+    '    }'#10 +
+    '  }'#10 + ''#10 +
+    '  baseIntensity *= pulse * uAlpha;'#10 +
     // Touch brightness modulation (Glow / Ripple).
     '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 +
     '  depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 +
@@ -2328,7 +2425,7 @@ const
     '        if (baseIntensity <= 0.01) continue;'#10 +
     '        uint frontDepth = uDepth[px.y * resX + px.x];'#10 +
     '        if (isEye) {'#10 +
-    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 550u) continue;'#10 +
+    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 45u) continue;'#10 +
     '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 +
     '          if (a <= 0.004) continue;'#10 +
     '          src = vec4(col.rgb * a, a);'#10 +
@@ -2342,8 +2439,14 @@ const
     '          if (a <= 0.01) continue;'#10 +
 
     '          if (atomicCompSwap(uDepth[px.y * resX + px.x], frontDepth, 0u) != frontDepth) continue;'#10 +
-    '          outA = 1.0;'#10 +
-    '          outRGB = clamp(col.rgb, 0.0, 1.0);'#10 +
+    // Premultiplied output: uAlpha (manual HoloAlpha * hover auto-dim) scales
+    // both the coverage and the colour, so a dimmed avatar composites
+    // translucently instead of staying fully opaque. The atomicCompSwap
+    // winner still owns the pixel, so nothing behind the front surface
+    // shines through.
+    '          float finalAlpha = clamp(uAlpha, 0.0, 1.0);'#10 +
+    '          outA = finalAlpha;'#10 +
+    '          outRGB = clamp(col.rgb, 0.0, 1.0) * finalAlpha;'#10 +
     '        }'#10 +
 
     '      } else {'#10 +
@@ -2468,6 +2571,10 @@ begin
   { Eye brightness default 1.0 = neutral (the shader's uEyeBrightness
     multiplier at 1 leaves the blink-dimmed eye intensity unchanged). }
   FEyeBrightness := 1.0;
+  { Eye style default 0 = the eyes follow HoloStyle. }
+  FEyeStyle := 0;
+  { Full eye sphere visible by default. }
+  FEyeFrontRatio := 1.0;
   { Speech forcefield default mouth height 0.09: sits just under the
     0.21 lip split used by the jaw deformation, matching a full head
     .glb; bust models raise it via the panel's Mouth Y slider. }
@@ -5050,6 +5157,10 @@ begin
   FLocH_EyeOpeness := FnGetUniformLocation(FHoloProgram, 'uEyeOpeness');
   { Eye brightness multiplier (panel slider, 0.1 .. 2.5). }
   FLocH_EyeBrightness := FnGetUniformLocation(FHoloProgram, 'uEyeBrightness');
+  { Independent eye-look selector (0 = follow HoloStyle). }
+  FLocH_EyeStyle := FnGetUniformLocation(FHoloProgram, 'uEyeStyle');
+  { Visible share of the eye sphere in the holo program. }
+  FLocH_EyeFrontRatio := FnGetUniformLocation(FHoloProgram, 'uEyeFrontRatio');
   { Speech forcefield mouth height (panel slider) + holo-side emotion id
     for the mouth-corner modulation. }
   FLocH_SpeechYOffset := FnGetUniformLocation(FHoloProgram, 'uSpeechYOffset');
@@ -6952,6 +7063,11 @@ begin
   { Eye brightness rides next to the blink dim so both shape the eyes'
     final intensity together. }
   FnUniform1f(FLocH_EyeBrightness, FEyeBrightness);
+  { Independent eye style: the shader maps 0 onto the active head style
+    and applies 1..4 to the eye particles only. }
+  FnUniform1i(FLocH_EyeStyle, FEyeStyle);
+  { Visible share of the eye sphere in the holo program. }
+  FnUniform1f(FLocH_EyeFrontRatio, FEyeFrontRatio);
   { Speech forcefield mouth height + holo-side emotion id (0 neutral,
     1 thinking, 2 happy, 3 alert) for the mouth-corner modulation. }
   FnUniform1f(FLocH_SpeechYOffset, FSpeechYOffset);
@@ -7025,6 +7141,10 @@ begin
     FnUniform1f(FnGetUniformLocation(FDepthProgram, 'uBuildScanY'), FBuildScanY);
     FnUniform1f(FnGetUniformLocation(FDepthProgram, 'uPivotY'), FPivotY);
     FnUniform1i(FnGetUniformLocation(FDepthProgram, 'uHoloStyle'), Ord(FHoloStyle));
+    { Hidden eyes must not write depth, so the depth pass mirrors uEyeStyle. }
+    FnUniform1i(FnGetUniformLocation(FDepthProgram, 'uEyeStyle'), FEyeStyle);
+    { The depth pass culls the same rear eye share the holo pass skips. }
+    FnUniform1f(FnGetUniformLocation(FDepthProgram, 'uEyeFrontRatio'), FEyeFrontRatio);
     UploadTrigUniforms(FnGetUniformLocation(FDepthProgram, 'uTrigY'), FnGetUniformLocation(FDepthProgram, 'uTrigX'));
     FnBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FParticleSSBO);
     FnBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FDepthSSBO);
@@ -7466,6 +7586,22 @@ begin
     shader reads the value once per frame through uEyeBrightness. }
   if FEyeBrightness <> Value then
     FEyeBrightness := EnsureRange(Value, 0.1, 2.5);
+end;
+
+procedure TSkChaos.SetEyeStyle(const Value: Integer);
+begin
+  { Pure uniform (uEyeStyle) - the shader resolves 0 into the active head
+    style and applies 1..4 to the eye particles only, no rebuild needed. }
+  if FEyeStyle <> Value then
+    FEyeStyle := EnsureRange(Value, 0, 4);
+end;
+
+procedure TSkChaos.SetEyeFrontRatio(const Value: Single);
+begin
+  { Pure uniform (uEyeFrontRatio): the shader mixes the normal.z cutoff
+    from it, so no rebuild is needed. }
+  if FEyeFrontRatio <> Value then
+    FEyeFrontRatio := EnsureRange(Value, 0.05, 1.0);
 end;
 
 procedure TSkChaos.SetSpeechYOffset(const Value: Single);
@@ -8907,6 +9043,10 @@ begin
     { Eye brightness round-trips with the other Style knobs so a tuned
       glow level survives preset reloads. }
     Ini.WriteFloat('Style', 'EyeBrightness', FEyeBrightness);
+    { Independent eye look and visible eye share round-trip the same way,
+      so a preset restores the eye treatment exactly as saved. }
+    Ini.WriteInteger('Style', 'EyeStyle', FEyeStyle);
+    Ini.WriteFloat('Style', 'EyeFrontRatio', FEyeFrontRatio);
     Ini.WriteFloat('Style', 'InnerGlow', FInnerGlow);
     Ini.WriteFloat('Style', 'InnerParticleSize', FInnerParticleSize);
     Ini.WriteFloat('Style', 'InnerSoftness', FInnerSoftness);
@@ -9071,6 +9211,11 @@ begin
       { Eye brightness: missing key in old presets keeps the live (default
         1.0) value, like the three knobs above. }
       EyeBrightness := Ini.ReadFloat('Style', 'EyeBrightness', FEyeBrightness);
+      { Independent eye look / visible eye share: missing keys in old
+        presets keep the live values (0 = follow head style, 1.0 = full
+        eye sphere). The property setters clamp both ranges. }
+      EyeStyle := Ini.ReadInteger('Style', 'EyeStyle', FEyeStyle);
+      EyeFrontRatio := Ini.ReadFloat('Style', 'EyeFrontRatio', FEyeFrontRatio);
       InnerGlow := Ini.ReadFloat('Style', 'InnerGlow', FInnerGlow);
       InnerParticleSize := Ini.ReadFloat('Style', 'InnerParticleSize', FInnerParticleSize);
       InnerSoftness := Ini.ReadFloat('Style', 'InnerSoftness', FInnerSoftness);

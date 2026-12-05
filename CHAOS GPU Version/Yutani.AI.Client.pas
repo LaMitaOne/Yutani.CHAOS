@@ -5,7 +5,7 @@ interface
 uses
   System.SysUtils, System.Classes, System.JSON, System.Net.HttpClient,
   System.NetConsts, System.Generics.Collections, System.Net.URLClient,
-  System.StrUtils, System.IniFiles, System.IOUtils, System.Diagnostics;
+  System.StrUtils, System.IniFiles, System.Diagnostics;
 
 type
   /// <summary>Event fired when an action tag like 'nod' or 'shake' was detected.</summary>
@@ -74,14 +74,14 @@ type
     FIniPath: string;
     FOnPresetChanged: TYutaniPresetChangedEvent;
     FLock: TObject;
-    {   - Paket B - system senses context: the compact [SYSTEM_SENSES]
+    {  system senses context: the compact [SYSTEM_SENSES]
       snapshot line the host refreshes from TYutaniSystemSenses before each
       request (hardware class, load, power, time of day, active tools ...).
       The host thread writes it through SetSystemContext (FLock-guarded);
       BuildRequestBody appends it to the system prompt so the model always
       knows what kind of box it lives on. }
     FSystemContext: string;
-    {   - Paket 5 - pending screenshot for the NEXT request: when set, the
+    {    pending screenshot for the NEXT request: when set, the
       worker builds the user turn as an OpenAI-compatible MULTIMODAL
       content array (text part + image_url part) instead of a plain
       string, works 1:1 with Gemini Flash / Mistral Pixtral / NIM vision
@@ -89,7 +89,7 @@ type
       screenshot rides along; AskAsync's plain path never sees it. }
     FScreenshotDataUrl: string;
     function BuildMultimodalContent(const AUserText, ABase64ImageUrl: string): TJSONObject;
-    {   - Paket 5 - setter for the SystemContext property (FLock-guarded;
+    {    setter for the SystemContext property (FLock-guarded;
       the worker thread reads the field inside BuildRequestBody under the
       same lock). }
     procedure SetSystemContext(const AValue: string);
@@ -132,14 +132,14 @@ type
     /// <summary>Sends the user text asynchronously. Returns immediately.</summary>
     procedure AskAsync(const AUserText: string);
 
-    {   - Paket B - spontaneous internal events (no user message in the UI):
+    {  spontaneous internal events (no user message in the UI):
       sends AEventText to the model exactly like AskAsync, but prefixes the
       user turn with '[internal event] ' so the model treats it as ambient
       information (a reflex / touch poke / startup greeting) and not as a
       typed chat line. Safe to call whenever IsConfigured is True. }
     procedure SendEvent(const AEventText: string);
 
-    {   - Paket 5 - vision path: AskAsync + a screenshot. The screen image
+    {    vision path: AskAsync + a screenshot. The screen image
       (a 'data:image/jpeg;base64,...' URL built by the host's
       CaptureScreenBase64) rides along as an image_url content part in the
       SAME user turn, so the request stays ONE message for the history and
@@ -151,7 +151,7 @@ type
     /// <summary>Clears the conversation history.</summary>
     procedure ClearHistory;
 
-    {   - Paket B - True when the endpoint is usable at all: a non-empty
+    {  True when the endpoint is usable at all: a non-empty
       BaseURL and (an ApiKey OR a localhost / 127.0.0.1 endpoint - local
       Ollama never needs a key). The startup greeting and every internal
       event gate on this instead of firing into an unconfigured void. }
@@ -200,7 +200,7 @@ type
     property AutoFailover: Boolean read FAutoFailover write FAutoFailover;
     property OnPresetChanged: TYutaniPresetChangedEvent read FOnPresetChanged write FOnPresetChanged;
 
-    { ----  - Paket B: system senses context ---------------------------
+    { ----   system senses context ---------------------------
       The compact [SYSTEM_SENSES] line from TYutaniSystemSenses
       (BuildAiContextSnapshot). The host assigns it before / between
       requests; BuildRequestBody appends it to the system prompt so every
@@ -227,7 +227,7 @@ const
     and [confirm_no] answer pending confirmation questions. All control
     tags are stripped from the spoken text by the avatar-side parser, so
     the TTS never reads bracket noise aloud. }
-  {  - Paket B - system-senses awareness: a compact live [SYSTEM_SENSES]
+  { system-senses awareness: a compact live [SYSTEM_SENSES]
     context line (hardware class, RAM/CPU load, power, screen, time of day,
     active dev tools, uptime) is injected as an extra system message with
     every request. The model may use it for dry remarks about the machine
@@ -463,12 +463,11 @@ begin
   FAutoFailover := True;
   FIniPath := '';
   FOnPresetChanged := nil;
-  {   - Paket B: senses context starts empty - the host fills it from
+  {    senses context starts empty - the host fills it from
     TYutaniSystemSenses.BuildAiContextSnapshot as soon as the first poll
-    ran; an empty context keeps the request body byte-identical to the
-    pre-Paket-B shape. }
+    ran; }
   FSystemContext := '';
-  {   - Paket 5: no screenshot pending - the vision path stashes one here
+  {  no screenshot pending - the vision path stashes one here
     per SendPromptWithScreenshot call. }
   FScreenshotDataUrl := '';
 end;
@@ -538,7 +537,7 @@ begin
     { ARecordHistory=False: the failover retry pass - the user message is
       already in the history from the first pass, only the model field
       needs refreshing for the switched preset. }
-    {   - Paket 5: a pending screenshot turns THIS request's user turn
+    {  a pending screenshot turns THIS request's user turn
       into a multimodal content array. HasScreenshot is latched FIRST and
       FScreenshotDataUrl cleared right away (even under a failover retry
       the image is allowed to ride ONCE - a plain-text retry against a
@@ -558,10 +557,10 @@ begin
 
     Messages := TJSONArray.Create;
 
-    {   - Paket B: the system-senses snapshot rides ALONGSIDE the fixed
+    {    the system-senses snapshot rides ALONGSIDE the fixed
       system prompt as its own system message - one line, token-sparing,
       refreshed by the host before each request (SetSystemContext). An
-      empty context (senses not polled yet / Paket B host not wired)
+      empty context
       simply skips the extra message, so the request shape stays exactly
       as before. }
     if Trim(FSystemContext) <> '' then
@@ -580,7 +579,7 @@ begin
     for I := 0 to FHistory.Count - 1 do
       Messages.AddElement(FHistory.Items[I].Clone as TJSONValue);
 
-    {   - Paket 5: with a pending screenshot the LAST history entry (the
+    {  with a pending screenshot the LAST history entry (the
       user turn just recorded) is replaced by its multimodal twin - the
       model sees text + image in ONE user message. The latched HasScreenshot
       flag (not the cleared field) drives this so the failover retry path
@@ -1265,7 +1264,7 @@ end;
 
 procedure TYutaniAIClient.SetSystemContext(const AValue: string);
 begin
-  {   - Paket B: plain guarded field write. The snapshot line is rebuilt
+  {    plain guarded field write. The snapshot line is rebuilt
     wholesale each time (never patched in place), so a torn read on the
     worker thread is impossible - the lock below only serializes the
     assignment itself against BuildRequestBody's read. }
@@ -1281,7 +1280,7 @@ function TYutaniAIClient.IsConfigured: Boolean;
 var
   Low: string;
 begin
-  {   - Paket B: usable-at-all check for the internal event senders (the
+  {    usable-at-all check for the internal event senders (the
     startup greeting, reflex events, the avatar touch poke). A local
     Ollama / LM Studio endpoint counts as configured WITHOUT a key - the
     same rule PresetUsableForFailoverLocked applies. }
@@ -1300,7 +1299,7 @@ procedure TYutaniAIClient.SendEvent(const AEventText: string);
 const
   EVENT_PREFIX = '[internal event] ';
 begin
-  {   - Paket B: spontaneous ambient information for the model - a system
+  {    spontaneous ambient information for the model - a system
     reflex (battery critical, high load, suspicious temp exe), the avatar
     touch poke or the one-time startup greeting. The prefix marks the turn
     as an internal sensor reading rather than a user chat message, so the
@@ -1319,7 +1318,7 @@ end;
 
 procedure TYutaniAIClient.SendPromptWithScreenshot(const AUserText, ABase64ImageUrl: string);
 begin
-  {   - Paket 5: the screenshot is stashed under the lock (NOT an extra
+  {  the screenshot is stashed under the lock (NOT an extra
     parameter on the thread - the failover retry rebuilds the body from
     the client state and must keep the image too) and the plain worker
     path is started. BuildRequestBody consumes the data URL while
