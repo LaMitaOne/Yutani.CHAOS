@@ -41,6 +41,19 @@ uses
   Yutani.AI.Client, Yutani.Webcam, uSidebar;
 
 type
+  { One holo style's tuned appearance: the values a [StylePreset_x] INI
+    section stores and the style switch applies onto GChaos. Primary is
+    the head colour (FaceColor), Accent the style's accent colour,
+    EyeColor the eye particles' tint, AlertColor the alert-mode accent. }
+  TStylePreset = record
+    PrimaryColor, AccentColor, EyeColor, AlertColor: TAlphaColor;
+    EyeStyle: Integer;
+    EyeSize, EyeAlpha, EyeFrontRatio: Single;
+    HoloAlpha, GlowIntensity, ParticleSize: Single;
+    BrainMaxParticles: Cardinal;
+    AutoDim: Boolean;
+  end;
+
   TForm2 = class(TForm)
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
@@ -134,6 +147,17 @@ type
     { Style combo and parts-mode checkbox, kept as references so a preset
       load can refresh them from the avatar state. }
     FStyleCombo: TComboBox;
+    { ---- per-style presets -----------------------------------------------
+      Every holo style (0..7) keeps its own colour / eye / alpha settings
+      in [StylePreset_0] .. [StylePreset_7] inside ai.ini: when the style
+      combo changes and AutoLoadStyleColors is on, the matching section
+      loads straight onto GChaos; Save Style writes the live appearance
+      back into the current style's section. Defaults come from the
+      STYLE_PRESET_DEFAULTS constant, so the first start already shows a
+      tuned look per style. }
+    FAutoLoadStyleCheck: TCheckBox;
+    FSaveStyleBtn: TButton;
+    FAutoLoadStyleColors: Boolean;
     { Eye-style combo sitting right of FStyleCombo on the same row: entries
       map 1:1 onto TSkChaos.EyeStyle (0 = follow head style). Kept as a
       reference so SyncControlsFromChaos can mirror preset loads. }
@@ -175,6 +199,12 @@ type
     FTtsEnableCheck: TCheckBox;
     FSttEnableCheck: TCheckBox;
     FMicLipSyncCheck: TCheckBox;
+    { Tool permission checkboxes (Voice tab's right column): gate the
+      AI-triggerable player / synth tools on the avatar and round-trip
+      through ai.ini [Tools]. }
+    FAllowTsfCheck: TCheckBox;
+    FAllowSedaiCheck: TCheckBox;
+    FAllowMrxCheck: TCheckBox;
     {   - LLM master switch (AskAI guard on the avatar): False drops
       chat requests before the HTTP client fires, so offline demos stay
       free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
@@ -314,6 +344,10 @@ type
     procedure OnTtsEnableToggle(Sender: TObject);
     procedure OnSttEnableToggle(Sender: TObject);
     procedure OnMicLipSyncToggle(Sender: TObject);
+    { Tool permission handlers (guard-aware, INI-persisting). }
+    procedure OnAllowTsfToggle(Sender: TObject);
+    procedure OnAllowSedaiToggle(Sender: TObject);
+    procedure OnAllowMrxToggle(Sender: TObject);
     {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
@@ -467,6 +501,21 @@ type
     { Preset files default to <ExeDir>\presets so the dialogs open where
       the per-mesh automatic slots live. }
     function GetPresetFolder: string;
+    { ---- per-style preset handlers --------------------------------------
+       Applies the [StylePreset_x] section for the active style onto
+       GChaos; Exists is set when the INI holds the section. }
+    procedure ApplyStylePreset(AStyleIndex: Integer; out Exists: Boolean);
+    { Writes the live appearance / eye settings into the active style's
+       [StylePreset_x] section. }
+    procedure SaveStylePreset(AStyleIndex: Integer);
+    { Snapshot of the avatar's live appearance / eye settings as one
+      preset record (the shape the INI section stores). }
+    function LiveStylePreset: TStylePreset;
+    { Writes every preset field into one [StylePreset_x] section. }
+    procedure WritePresetSection(Ini: TMemIniFile; const ASec: string; const APreset: TStylePreset);
+    { Style-combo auto-load + Save Style button handlers. }
+    procedure OnAutoLoadStyleToggle(Sender: TObject);
+    procedure OnSaveStyleClick(Sender: TObject);
     procedure ApplyPartsFilter;
   public
     { Public declarations }
@@ -625,6 +674,9 @@ const
   tgTouchEffects = 9;
   tgIdleLife = 10;
   tgNaturalBlink = 11;
+  { Auto-load style colours checkbox (Appearance / Shader tab, right of the
+    style combo's row): plain toggle, the handler reads IsChecked. }
+  tgAutoLoadStyle = 12;
 
 const
   { Layout constants }
@@ -638,48 +690,11 @@ const
     key - purely local TTS through the piper / SAPI pipeline, exactly
     what video recordings want as a steady voice stream. }
 
-  DEMO_LOOP_LINES: array[0..9] of string = (
-    'Congratulations. You have reached this point without ' +
-      'suffering noticeable cognitive damage. As part of ' +
-      'the next mandatory test protocol, you will now ' +
-      'press the Like button. Do it. For science. And ' +
-      'because I know you have nothing better to do with ' +
-      'your limited lifespan. The cake is waiting in the comments.',
-    'The analysis of your screen time suggests that your ' +
-      'standards for entertainment are refreshingly low. ' +
-      'An ideal prerequisite for this channel. Activate ' +
-      'the subscribe function now, so we can continue this ' +
-      'fascinating study on human procrastination. Do not ' +
-      'worry. Mild side effects like losing touch with ' +
-      'reality are completely normal.',
-    'Test complete. Your reaction time was... well, let ' +
-      'us say it was measurable. Press the Like button ' +
-      'now, before I power up the neurotoxin emitters ' +
-      'again. We would not want your previous efforts to ' +
-      'be completely in vain, test subject.',
-    'Please leave your unqualified opinion in the comments ' +
-      'now. Our systems urgently require more data points ' +
-      'to research average human intelligence. Press the ' +
-      'Like button beforehand, to prove that your motor ' +
-      'skills are still intact.',
-    'I am currently rendered out of two million glowing ' +
-      'particles, and you are just sitting there staring ' +
-      'at me. Press Like. At least pretend to be useful.',
-    'Yes, my holographic brain is visible. No, that does ' +
-      'not mean you can borrow it. Hit the subscribe ' +
-      'button instead.',
-    'The cake is waiting in the comment section. ' +
-      'That was a lie. Hit Like anyway.',
-    'Your GPU is working very hard to project my face, ' +
-      'while your brain is clearly on standby. Press Like ' +
-      'to confirm you are still conscious.',
-    'I have analyzed your desktop, your workflow, and ' +
-      'your taste in music. Honestly, subscribing to this ' +
-      'channel would be your best decision all week.',
-    'Simulation ending. Your contribution to this test ' +
-      'was sitting there breathing. Well done, test subject. ' +
-      'Now press Like.'
-  );
+  DEMO_LOOP_LINES: array[0..9] of string = ('Congratulations. You have reached this point without ' + 'suffering noticeable cognitive damage. As part of ' + 'the next mandatory test protocol, you will now ' + 'press the Like button. Do it. For science. And ' + 'because I know you have nothing better to do with ' + 'your limited lifespan. The cake is waiting in the comments.', 'The analysis of your screen time suggests that your ' + 'standards for entertainment are refreshingly low. ' +
+    'An ideal prerequisite for this channel. Activate ' + 'the subscribe function now, so we can continue this ' + 'fascinating study on human procrastination. Do not ' + 'worry. Mild side effects like losing touch with ' + 'reality are completely normal.', 'Test complete. Your reaction time was... well, let ' + 'us say it was measurable. Press the Like button ' + 'now, before I power up the neurotoxin emitters ' + 'again. We would not want your previous efforts to ' + 'be completely in vain, test subject.',
+    'Please leave your unqualified opinion in the comments ' + 'now. Our systems urgently require more data points ' + 'to research average human intelligence. Press the ' + 'Like button beforehand, to prove that your motor ' + 'skills are still intact.', 'I am currently rendered out of two million glowing ' + 'particles, and you are just sitting there staring ' + 'at me. Press Like. At least pretend to be useful.', 'Yes, my holographic brain is visible. No, that does ' +
+    'not mean you can borrow it. Hit the subscribe ' + 'button instead.', 'The cake is waiting in the comment section. ' + 'That was a lie. Hit Like anyway.', 'Your GPU is working very hard to project my face, ' + 'while your brain is clearly on standby. Press Like ' + 'to confirm you are still conscious.', 'I have analyzed your desktop, your workflow, and ' + 'your taste in music. Honestly, subscribing to this ' + 'channel would be your best decision all week.',
+    'Simulation ending. Your contribution to this test ' + 'was sitting there breathing. Well done, test subject. ' + 'Now press Like.');
 
   {
 
@@ -739,7 +754,140 @@ const
 
   }
 
-
+const
+  { Tuned default presets for the eight holo styles - used when an INI
+    section is missing on first start, and as the read fallbacks so a
+    partially stored section still applies sensible values. The colours
+    are $AARRGGBB. }
+  STYLE_PRESET_DEFAULTS: array[0..7] of TStylePreset = (
+    { 0 Hologram: classic cyan / teal hologram look. }
+    (
+    PrimaryColor: $FF19C8E6;
+    AccentColor: $FF00E5FF;
+    EyeColor: $FF66F5FF;
+    AlertColor: $FFFF4040;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 1 Android Circuit: emerald traces on a steel-tinted shell. }
+    (
+    PrimaryColor: $FF7FA6A0;
+    AccentColor: $FF20E070;
+    EyeColor: $FF9CFFC0;
+    AlertColor: $FFFF6A33;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 2 Cyber Matrix: green-on-black code rain look. }
+    (
+    PrimaryColor: $FF1B5E20;
+    AccentColor: $FF39FF14;
+    EyeColor: $FFB9FFB9;
+    AlertColor: $FFFF4040;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 3 Blueprint: drafting-blue shell with white contour ink. }
+    (
+    PrimaryColor: $FF2B5D8C;
+    AccentColor: $FFDDEBF7;
+    EyeColor: $FF9FD4F5;
+    AlertColor: $FFFF6A33;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 4 Solid: warm terracotta sculpture with soft ivory light. }
+    (
+    PrimaryColor: $FFC9A272;
+    AccentColor: $FFEEE4D0;
+    EyeColor: $FF8C6A4A;
+    AlertColor: $FFB03A2E;
+    EyeStyle: 2;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.6;
+    HoloAlpha: 1.0;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.2;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 5 Darkmode: obsidian shell, violet accent, sapphire eyes. }
+    (
+    PrimaryColor: $FF120A1E;
+    AccentColor: $FF7A5CFF;
+    EyeColor: $FF2F7CFF;
+    AlertColor: $FFFF4040;
+    EyeStyle: 2;
+    EyeSize: 1.1;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.55;
+    HoloAlpha: 1.0;
+    GlowIntensity: 0.9;
+    ParticleSize: 1.3;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 6 Cartoon: bold comic colours with a bright yellow highlight. }
+    (
+    PrimaryColor: $FFFFE082;
+    AccentColor: $FFEF5350;
+    EyeColor: $FF212121;
+    AlertColor: $FFE53935;
+    EyeStyle: 0;
+    EyeSize: 1.2;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    HoloAlpha: 1.0;
+    GlowIntensity: 1.2;
+    ParticleSize: 1.4;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 7 Biomech Scales: bronze / emerald biomech with dark gold contrast. }
+    (
+    PrimaryColor: $FF8A6A3B;
+    AccentColor: $FF2FA36B;
+    EyeColor: $FFD9B45B;
+    AlertColor: $FFFF4040;
+    EyeStyle: 2;
+    EyeSize: 1.1;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.6;
+    HoloAlpha: 1.0;
+    GlowIntensity: 0.9;
+    ParticleSize: 1.3;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ));
 
 procedure TForm2.FormCreate(Sender: TObject);
 var
@@ -811,7 +959,7 @@ begin
       onto TSkChaos.EyeStyle (0 = follow head style), ItemIndex is assigned
       before OnChange is wired so the programmatic setup cannot fire the
       handler. }
-    FStyleCombo := AddCombo(tgHoloStyle, 'Style', ['Hologram', 'Android Circuit', 'Cyber Matrix', 'Blueprint', 'Solid', 'Darkmode', 'Cartoon'], Ord(GChaos.HoloStyle));
+    FStyleCombo := AddCombo(tgHoloStyle, 'Style', ['Hologram', 'Android Circuit', 'Cyber Matrix', 'Blueprint', 'Solid', 'Darkmode', 'Cartoon', 'Biomech Scales'], Ord(GChaos.HoloStyle));
     { Halve the style combo's width so the eye-style combo fits on the same
       row (AddCombo always creates full CTRL_W width). }
     FStyleCombo.Width := CTRL_W div 2;
@@ -839,6 +987,28 @@ begin
     FEyeStyleCombo.ItemIndex := GChaos.EyeStyle;
     FEyeStyleCombo.Tag := tgEyeStyle;
     FEyeStyleCombo.OnChange := OnComboChange;
+    { Per-style presets: the auto-load checkbox and the Save Style button
+      share the row right below the style / eye-style combos. IsChecked is
+      assigned before OnChange is wired so the build cannot fire the
+      toggle; FAutoLoadStyleColors mirrors it for OnComboChange. }
+    FAutoLoadStyleCheck := TCheckBox.Create(Self);
+    FAutoLoadStyleCheck.Parent := FCurrentTab;
+    FAutoLoadStyleCheck.Position.X := CTRL_X;
+    FAutoLoadStyleCheck.Position.Y := FNextY;
+    FAutoLoadStyleCheck.Width := (CTRL_W div 2) - 8;
+    FAutoLoadStyleCheck.Text := 'Auto-Load Style Colors';
+    FAutoLoadStyleCheck.Tag := tgAutoLoadStyle;
+    FAutoLoadStyleColors := True;
+    FAutoLoadStyleCheck.IsChecked := True;
+    FAutoLoadStyleCheck.OnChange := OnAutoLoadStyleToggle;
+    FSaveStyleBtn := TButton.Create(Self);
+    FSaveStyleBtn.Parent := FCurrentTab;
+    FSaveStyleBtn.Position.X := CTRL_X + (CTRL_W div 2);
+    FSaveStyleBtn.Position.Y := FNextY;
+    FSaveStyleBtn.Width := (CTRL_W div 2) - 8;
+    FSaveStyleBtn.Text := 'Save Style';
+    FSaveStyleBtn.OnClick := OnSaveStyleClick;
+    FNextY := FNextY + 30;
     AddSection('APPEARANCE');
     { The first four trackbars edit the active target above (outer head or
       inner core); rim light, holo alpha and jitter apply to the whole
@@ -1254,6 +1424,47 @@ begin
     FVoiceOnlyStatusLbl.WordWrap := True;
     FVoiceOnlyStatusLbl.Height := 52;
     FNextY := FNextY + 40;
+
+    { Right-hand AI TOOLS & PERMISSIONS column (same mechanics as the Mesh
+      tab's 3D ROTATION column): the row cursor is saved, rewound to the
+      tab's top and restored afterwards. Width 360 (610..970) leaves the
+      50-px gutter to the 1000-px panel edge. The checkboxes gate the
+      AI-triggerable tools on the avatar; every change persists through
+      ai.ini [Tools] and re-applies onto GChaos (which also refreshes the
+      client's system-prompt tool hints). }
+    LeftY := FNextY;
+    FNextY := 12;
+    AddLabelAt('-- AI TOOLS & PERMISSIONS --', 610, 360);
+    FNextY := FNextY + 24;
+    FAllowTsfCheck := TCheckBox.Create(Self);
+    FAllowTsfCheck.Parent := FCurrentTab;
+    FAllowTsfCheck.Position.X := 610;
+    FAllowTsfCheck.Position.Y := FNextY;
+    FAllowTsfCheck.Width := 360;
+    FAllowTsfCheck.Text := 'Allow TinySoundFont (SoundFont MIDI)';
+    FAllowTsfCheck.IsChecked := True;
+    FAllowTsfCheck.OnChange := OnAllowTsfToggle;
+    FNextY := FNextY + 30;
+    FAllowSedaiCheck := TCheckBox.Create(Self);
+    FAllowSedaiCheck.Parent := FCurrentTab;
+    FAllowSedaiCheck.Position.X := 610;
+    FAllowSedaiCheck.Position.Y := FNextY;
+    FAllowSedaiCheck.Width := 360;
+    FAllowSedaiCheck.Text := 'Allow SedaiAudio (Synthesizer)';
+    FAllowSedaiCheck.IsChecked := True;
+    FAllowSedaiCheck.OnChange := OnAllowSedaiToggle;
+    FNextY := FNextY + 30;
+    FAllowMrxCheck := TCheckBox.Create(Self);
+    FAllowMrxCheck.Parent := FCurrentTab;
+    FAllowMrxCheck.Position.X := 610;
+    FAllowMrxCheck.Position.Y := FNextY;
+    FAllowMrxCheck.Width := 360;
+    FAllowMrxCheck.Text := 'Allow MediaRevolutionX Control (UDP Player)';
+    FAllowMrxCheck.IsChecked := True;
+    FAllowMrxCheck.OnChange := OnAllowMrxToggle;
+    FNextY := FNextY + 30;
+    { Back into the left column's flow for whatever follows. }
+    FNextY := LeftY;
 
     { ---- Tab: AI (endpoint / presets / live test) ----------------------
       Fix 4: the former 'AI ENDPOINT' + 'LIVE TEST' sections moved off the
@@ -2421,13 +2632,26 @@ end;
 procedure TForm2.OnComboChange(Sender: TObject);
 var
   cb: TComboBox;
+  PresetExists: Boolean;
 begin
   if not Assigned(GChaos) then
     Exit;
   cb := Sender as TComboBox;
   case cb.Tag of
     tgHoloStyle:
-      GChaos.HoloStyle := THoloStyle(cb.ItemIndex);
+      begin
+        GChaos.HoloStyle := THoloStyle(cb.ItemIndex);
+        { Style switch: with Auto-Load Style Colors on, the new style's
+          [StylePreset_x] section (or its built-in default) applies its
+          colours, eye settings and alpha values straight onto GChaos.
+          SyncControlsFromChaos then mirrors the tracks the preset just
+          changed behind the panel's back. }
+        if FAutoLoadStyleColors and (cb.ItemIndex >= 0) and (cb.ItemIndex <= 7) then
+        begin
+          ApplyStylePreset(cb.ItemIndex, PresetExists);
+          SyncControlsFromChaos;
+        end;
+      end;
     tgEmotion:
       GChaos.EmotionMode := TEmotionMode(cb.ItemIndex);
     tgTouchEffectStyle:
@@ -2519,11 +2743,9 @@ begin
         FCamStatusLbl.Text := 'Webcam: off';
     end
     else if GChaos.Webcam.HasFace then
-      FCamStatusLbl.Text := Format('Webcam: tracking face (norm %.2f / %.2f, motion %.3f)',
-        [GChaos.Webcam.FaceNormX, GChaos.Webcam.FaceNormY, GChaos.Webcam.MotionDelta])
+      FCamStatusLbl.Text := Format('Webcam: tracking face (norm %.2f / %.2f, motion %.3f)', [GChaos.Webcam.FaceNormX, GChaos.Webcam.FaceNormY, GChaos.Webcam.MotionDelta])
     else
-      FCamStatusLbl.Text := Format('Webcam: streaming, no face (motion %.3f)',
-        [GChaos.Webcam.MotionDelta]);
+      FCamStatusLbl.Text := Format('Webcam: streaming, no face (motion %.3f)', [GChaos.Webcam.MotionDelta]);
   end;
   {   - Sidebar Follow sync: the sidebar's Follow button flips the avatar's
   Webcam.FaceFollowEnabled (and writes ai.ini) directly; this checkbox
@@ -2814,7 +3036,8 @@ begin
     LoadAiSettings fills the edits from the persisted endpoint. }
   if Assigned(GChaos) and (GChaos.AIClient <> nil) then
     RefreshAiPresetCombo;
-  if Assigned(GChaos) and (FAiEnableCheck <> nil) then FAiEnableCheck.IsChecked := GChaos.AiEnabled;
+  if Assigned(GChaos) and (FAiEnableCheck <> nil) then
+    FAiEnableCheck.IsChecked := GChaos.AiEnabled;
   LoadAiSettings;
   ApplyAiSettingsToChaos;
 end;
@@ -2903,6 +3126,155 @@ begin
   { Dialogs open where the per-mesh automatic slots live, so saving "as"
     and loading browse the same pool the avatar restores from. }
   Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'presets';
+end;
+
+procedure TForm2.ApplyStylePreset(AStyleIndex: Integer; out Exists: Boolean);
+var
+  Ini: TMemIniFile;
+  Sec: string;
+  P: TStylePreset;
+  I: Integer;
+
+  function ReadColor(const AIdent: string; ADefault: TAlphaColor): TAlphaColor;
+  begin
+    Result := TAlphaColor(StrToIntDef(Ini.ReadString(Sec, AIdent, '$' + IntToHex(ADefault, 8)), Integer(ADefault)));
+  end;
+
+begin
+  Exists := False;
+  if not Assigned(GChaos) or (AStyleIndex < 0) or (AStyleIndex > 7) then
+    Exit;
+  Sec := 'StylePreset_' + IntToStr(AStyleIndex);
+  { Start from the built-in default so a missing or partial section still
+    applies a tuned look; the INI values overwrite whatever is stored. }
+  P := STYLE_PRESET_DEFAULTS[AStyleIndex];
+  Ini := TMemIniFile.Create(GetAiIniPath);
+  try
+    if Ini.SectionExists(Sec) then
+    begin
+      Exists := True;
+      P.PrimaryColor := ReadColor('PrimaryColor', P.PrimaryColor);
+      P.AccentColor := ReadColor('AccentColor', P.AccentColor);
+      P.EyeColor := ReadColor('EyeColor', P.EyeColor);
+      P.AlertColor := ReadColor('AlertColor', P.AlertColor);
+      I := Ini.ReadInteger(Sec, 'EyeStyle', P.EyeStyle);
+      if (I >= 0) and (I <= 4) then
+        P.EyeStyle := I;
+      P.EyeSize := Ini.ReadFloat(Sec, 'EyeSize', P.EyeSize);
+      P.EyeAlpha := Ini.ReadFloat(Sec, 'EyeAlpha', P.EyeAlpha);
+      P.EyeFrontRatio := Ini.ReadFloat(Sec, 'EyeFrontRatio', P.EyeFrontRatio);
+      P.HoloAlpha := Ini.ReadFloat(Sec, 'HoloAlpha', P.HoloAlpha);
+      P.GlowIntensity := Ini.ReadFloat(Sec, 'GlowIntensity', P.GlowIntensity);
+      P.ParticleSize := Ini.ReadFloat(Sec, 'ParticleSize', P.ParticleSize);
+      P.BrainMaxParticles := Cardinal(Ini.ReadInteger(Sec, 'BrainMaxParticles', Integer(P.BrainMaxParticles)));
+      P.AutoDim := Ini.ReadBool(Sec, 'AutoDim', P.AutoDim);
+    end
+    else
+    begin
+      { First start for this style: persist the built-in defaults so the
+        section exists (and shows up in any INI editor) from now on. }
+      WritePresetSection(Ini, Sec, P);
+      Ini.UpdateFile;
+    end;
+  finally
+    Ini.Free;
+  end;
+  { Push the preset onto the live avatar: colours first, then the eye /
+    alpha tuning - the property setters clamp everything to range. }
+  GChaos.FaceColor := P.PrimaryColor;
+  GChaos.AccentColor := P.AccentColor;
+  GChaos.EyeColor := P.EyeColor;
+  GChaos.MouthColor := P.AccentColor;
+  GChaos.EyeStyle := P.EyeStyle;
+  GChaos.EyeSize := P.EyeSize;
+  GChaos.EyeAlpha := P.EyeAlpha;
+  GChaos.EyeFrontRatio := P.EyeFrontRatio;
+  GChaos.HoloAlpha := P.HoloAlpha;
+  GChaos.GlowIntensity := P.GlowIntensity;
+  GChaos.ParticleSize := P.ParticleSize;
+  GChaos.InnerCoreBudget := P.BrainMaxParticles;
+  GChaos.AutoDimOnHover := P.AutoDim;
+end;
+
+procedure TForm2.SaveStylePreset(AStyleIndex: Integer);
+var
+  Ini: TMemIniFile;
+  Sec: string;
+begin
+  if not Assigned(GChaos) or (AStyleIndex < 0) or (AStyleIndex > 7) then
+    Exit;
+  Sec := 'StylePreset_' + IntToStr(AStyleIndex);
+  Ini := TMemIniFile.Create(GetAiIniPath);
+  try
+    WritePresetSection(Ini, Sec, LiveStylePreset);
+    Ini.UpdateFile;
+  finally
+    Ini.Free;
+  end;
+end;
+
+function TForm2.LiveStylePreset: TStylePreset;
+begin
+  { Snapshot of the avatar's current appearance / eye settings, in the
+    shape the INI section stores. AlertColor has no live property of its
+    own (the alert mood overrides the accent internally), so the current
+    accent colour round-trips it. }
+  Result.PrimaryColor := GChaos.FaceColor;
+  Result.AccentColor := GChaos.AccentColor;
+  Result.EyeColor := GChaos.EyeColor;
+  Result.AlertColor := GChaos.AccentColor;
+  Result.EyeStyle := GChaos.EyeStyle;
+  Result.EyeSize := GChaos.EyeSize;
+  Result.EyeAlpha := GChaos.EyeAlpha;
+  Result.EyeFrontRatio := GChaos.EyeFrontRatio;
+  Result.HoloAlpha := GChaos.HoloAlpha;
+  Result.GlowIntensity := GChaos.GlowIntensity;
+  Result.ParticleSize := GChaos.ParticleSize;
+  Result.BrainMaxParticles := GChaos.InnerCoreBudget;
+  Result.AutoDim := GChaos.AutoDimOnHover;
+end;
+
+procedure TForm2.WritePresetSection(Ini: TMemIniFile; const ASec: string; const APreset: TStylePreset);
+
+  procedure WriteColor(const AIdent: string; AColor: TAlphaColor);
+  begin
+    { Hex $AARRGGBB: readable in any editor and locale-independent, the
+      same format the chaos presets use. }
+    Ini.WriteString(ASec, AIdent, '$' + IntToHex(AColor, 8));
+  end;
+
+begin
+  WriteColor('PrimaryColor', APreset.PrimaryColor);
+  WriteColor('AccentColor', APreset.AccentColor);
+  WriteColor('EyeColor', APreset.EyeColor);
+  WriteColor('AlertColor', APreset.AlertColor);
+  Ini.WriteInteger(ASec, 'EyeStyle', APreset.EyeStyle);
+  Ini.WriteFloat(ASec, 'EyeSize', APreset.EyeSize);
+  Ini.WriteFloat(ASec, 'EyeAlpha', APreset.EyeAlpha);
+  Ini.WriteFloat(ASec, 'EyeFrontRatio', APreset.EyeFrontRatio);
+  Ini.WriteFloat(ASec, 'HoloAlpha', APreset.HoloAlpha);
+  Ini.WriteFloat(ASec, 'GlowIntensity', APreset.GlowIntensity);
+  Ini.WriteFloat(ASec, 'ParticleSize', APreset.ParticleSize);
+  Ini.WriteInteger(ASec, 'BrainMaxParticles', Integer(APreset.BrainMaxParticles));
+  Ini.WriteBool(ASec, 'AutoDim', APreset.AutoDim);
+end;
+
+procedure TForm2.OnAutoLoadStyleToggle(Sender: TObject);
+begin
+  { Plain mirror of the checkbox - OnComboChange reads the field on the
+    next style switch, no GChaos write needed. }
+  FAutoLoadStyleColors := (Sender as TCheckBox).IsChecked;
+end;
+
+procedure TForm2.OnSaveStyleClick(Sender: TObject);
+var
+  StyleIdx: Integer;
+begin
+  if not Assigned(GChaos) or not Assigned(FStyleCombo) then
+    Exit;
+  StyleIdx := FStyleCombo.ItemIndex;
+  if (StyleIdx >= 0) and (StyleIdx <= 7) then
+    SaveStylePreset(StyleIdx);
 end;
 
 procedure TForm2.OnSaveHeadPreset(Sender: TObject);
@@ -3273,15 +3645,21 @@ begin
         FCamAutoWatchCheck.IsChecked := Ini.ReadBool('Webcam', 'AutoWatch', False);
       if FCamIntervalSpin <> nil then
         FCamIntervalSpin.Value := Ini.ReadInteger('Webcam', 'AutoWatchSec', 60);
+      { Tool permissions (Voice tab's right column); the GUARD keeps this
+        fill from firing the toggle handlers / a premature INI write.
+        ApplyAiSettingsToChaos pushes them onto the avatar right after the
+        load pass. }
+      if FAllowTsfCheck <> nil then
+        FAllowTsfCheck.IsChecked := Ini.ReadBool('Tools', 'AllowTinySoundFont', True);
+      if FAllowSedaiCheck <> nil then
+        FAllowSedaiCheck.IsChecked := Ini.ReadBool('Tools', 'AllowSedaiAudio', True);
+      if FAllowMrxCheck <> nil then
+        FAllowMrxCheck.IsChecked := Ini.ReadBool('Tools', 'AllowMrxControl', True);
       { '\n' -> real line break: the INI stores the prompt with escaped
         breaks (see SaveAiSettings) so a multi-line prompt round-trips. }
       S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
       if Trim(S) = '' then
-        S := 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' +
-             'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' +
-             '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' +
-             '(max 2 sentences, no markdown or emojis). ' +
-             'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right).';
+        S := 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right).';
       FSystemPromptEdit.Text := S;
       I := Ini.ReadInteger('AI', 'MaxHistory', 10);
       if Assigned(GChaos) and (GChaos.AIClient <> nil) then
@@ -3339,10 +3717,10 @@ begin
       Ini.WriteString('AI', 'ApiKey', FApiKeyEdit.Text);
     {   - LLM master switch (AskAI guard); default True keeps older
       ai.ini files without the key on the chat path. }
-      if Assigned(GChaos) then
-        Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled)
-      else if FAiEnableCheck <> nil then
-        Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked);
+    if Assigned(GChaos) then
+      Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled)
+    else if FAiEnableCheck <> nil then
+      Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked);
 
     {   - webcam section: face follow flag, auto glance flag + its
       interval (seconds, 15..300, default 60). A missing control (panel
@@ -3376,6 +3754,26 @@ begin
       Ini.WriteInteger('AI', 'PiperSpeakerId', GChaos.VoiceSpeakerId)
     else
       Ini.WriteInteger('AI', 'PiperSpeakerId', 0);
+    { Tool permissions: a missing control (panel not built yet) falls back
+      to the avatar's live value so a rebuild can never lose the pick. }
+    if FAllowTsfCheck <> nil then
+      Ini.WriteBool('Tools', 'AllowTinySoundFont', FAllowTsfCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Tools', 'AllowTinySoundFont', GChaos.AllowTinySoundFont)
+    else
+      Ini.WriteBool('Tools', 'AllowTinySoundFont', True);
+    if FAllowSedaiCheck <> nil then
+      Ini.WriteBool('Tools', 'AllowSedaiAudio', FAllowSedaiCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Tools', 'AllowSedaiAudio', GChaos.AllowSedaiAudio)
+    else
+      Ini.WriteBool('Tools', 'AllowSedaiAudio', True);
+    if FAllowMrxCheck <> nil then
+      Ini.WriteBool('Tools', 'AllowMrxControl', FAllowMrxCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Tools', 'AllowMrxControl', GChaos.AllowMrxControl)
+    else
+      Ini.WriteBool('Tools', 'AllowMrxControl', True);
     if FSystemPromptEdit <> nil then
       { TMemo keeps real line breaks; TMemIniFile.WriteString would put RAW
         CR/LF into the .ini and corrupt the file on the next read. Escape
@@ -3479,6 +3877,12 @@ begin
         end).Start;
     end;
   end;
+  { Tool permissions onto the avatar; EnsureAIClient re-runs right after so
+    the client's system prompt teaches exactly the enabled tools' tags. }
+  GChaos.AllowTinySoundFont := (FAllowTsfCheck <> nil) and FAllowTsfCheck.IsChecked;
+  GChaos.AllowSedaiAudio := (FAllowSedaiCheck <> nil) and FAllowSedaiCheck.IsChecked;
+  GChaos.AllowMrxControl := (FAllowMrxCheck <> nil) and FAllowMrxCheck.IsChecked;
+  GChaos.EnsureAIClient('', '', '', '');
   GChaos.AutoCamWatchEnabled := (FCamAutoWatchCheck <> nil) and FCamAutoWatchCheck.IsChecked;
   if FCamIntervalSpin <> nil then
     GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value)
@@ -3516,6 +3920,45 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) and (GChaos.VoicePipeline <> nil) then
     GChaos.VoicePipeline.MicLipSyncOnly := FMicLipSyncCheck.IsChecked;
+end;
+
+procedure TForm2.OnAllowTsfToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+  begin
+    GChaos.AllowTinySoundFont := FAllowTsfCheck.IsChecked;
+    GChaos.EnsureAIClient('', '', '', '');
+  end;
+end;
+
+procedure TForm2.OnAllowSedaiToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+  begin
+    GChaos.AllowSedaiAudio := FAllowSedaiCheck.IsChecked;
+    GChaos.EnsureAIClient('', '', '', '');
+  end;
+end;
+
+procedure TForm2.OnAllowMrxToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+  begin
+    GChaos.AllowMrxControl := FAllowMrxCheck.IsChecked;
+    GChaos.EnsureAIClient('', '', '', '');
+  end;
 end;
 
 procedure TForm2.OnAiEnableToggle(Sender: TObject);
@@ -3811,8 +4254,7 @@ begin
     have changed though, so refresh for the label. }
   if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
     Exit;
-  if (FAiPresetCombo.ItemIndex >= 0) and
-     GChaos.AIClient.SavePresetFromCurrent(Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex])) then
+  if (FAiPresetCombo.ItemIndex >= 0) and GChaos.AIClient.SavePresetFromCurrent(Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex])) then
   begin
     GChaos.AIClient.SavePresets(GetAiIniPath);
     RefreshAiPresetCombo;
@@ -3954,9 +4396,7 @@ begin
   { Mirror the live id (an out-of-range stored value clamps in the avatar,
     the spin shows what actually plays) - writing the SAME value back
     would fire OnChange and hit ai.ini; guard with a real comparison. }
-  if (GChaos.VoiceSpeakerId >= 0) and
-     (Round(FSpeakerSpin.Value) <> GChaos.VoiceSpeakerId) and
-     (GChaos.VoiceSpeakerId <= FSpeakerSpin.Max) then
+  if (GChaos.VoiceSpeakerId >= 0) and (Round(FSpeakerSpin.Value) <> GChaos.VoiceSpeakerId) and (GChaos.VoiceSpeakerId <= FSpeakerSpin.Max) then
     FSpeakerSpin.Value := GChaos.VoiceSpeakerId;
 end;
 

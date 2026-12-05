@@ -39,8 +39,8 @@ interface
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
-  FMX.Platform, FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms, FMX.Graphics,
-  FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo,
+  FMX.Platform, FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms,
+  FMX.Graphics, FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo,
   Yutani.Chaos.Skia.GPU, Yutani.AI.Client, Yutani.Webcam;
 
 type
@@ -385,11 +385,14 @@ var
 { Creates (first call) and shows the Director Sidebar; persists Open = 1. }
 procedure ShowDirectorSideBar;
 { Tray / panel entry point: shows a hidden sidebar, hides a visible one. }
+
 procedure ToggleDirectorSideBar;
 { True when ai.ini remembers the sidebar as open - Unit1 restores it on
   startup with this check. }
+
 function DirectorSideBarOpenStored: Boolean;
 { Shutdown path for Unit1.FormDestroy: flush state and free the form. }
+
 procedure ShutDownDirectorSideBar;
 
 implementation
@@ -645,10 +648,14 @@ end;
 function ModeCaption(AMode: TChaosSidebarMode): string;
 begin
   case AMode of
-    smLeft: Result := 'Dock: Left';
-    smRight: Result := 'Dock: Right';
-    smTop: Result := 'Dock: Top';
-    smBottom: Result := 'Dock: Bottom';
+    smLeft:
+      Result := 'Dock: Left';
+    smRight:
+      Result := 'Dock: Right';
+    smTop:
+      Result := 'Dock: Top';
+    smBottom:
+      Result := 'Dock: Bottom';
   else
     Result := 'Float';
   end;
@@ -657,9 +664,12 @@ end;
 function EmotionCaption(AEmotion: Integer): string;
 begin
   case AEmotion of
-    1: Result := 'Thinking';
-    2: Result := 'Happy';
-    3: Result := 'Alert';
+    1:
+      Result := 'Thinking';
+    2:
+      Result := 'Happy';
+    3:
+      Result := 'Alert';
   else
     Result := 'Neutral';
   end;
@@ -668,8 +678,10 @@ end;
 function AskModeCaption(AMode: Integer): string;
 begin
   case AMode of
-    0: Result := 'Mode: Direct Speak';
-    2: Result := 'Mode: Ask AI (Silent)';
+    0:
+      Result := 'Mode: Direct Speak';
+    2:
+      Result := 'Mode: Ask AI (Silent)';
   else
     Result := 'Mode: Ask AI (Voice)';
   end;
@@ -686,6 +698,7 @@ var
 
   { Depth-first walk for a TSkChaos anywhere below ARoot (children first,
     then every owned component - the avatar sits on Form1 either way). }
+
   function Walk(ARoot: TFMXObject): TSkChaos;
   var
     J: Integer;
@@ -768,22 +781,15 @@ procedure TDirectorSideBarForm.InitShell;
 begin
   LoadState;
   ValidateMonitorSetup;
-  ClientWidth := Round(FSaveWidth);
-  ClientHeight := Round(FSaveHeight);
   { First placement: docked modes go straight to their dock slot (which
     now restores the stored position ALONG the edge), floating to the
     stored point (ValidateMonitorSetup already pulled both onto a live
     monitor). Left/Top are Integer in FMX - Round() converts. }
   if FMode = smFloating then
-  begin
-    Left := Round(FSaveLeft);
-    Top := Round(FSaveTop);
-  end
+    SetBounds(Round(FSaveLeft), Round(FSaveTop), Round(FSaveWidth), Round(FSaveHeight))
   else
-  begin
-    Left := Round(DockTargetPos.X);
-    Top := Round(DockTargetPos.Y);
-  end;
+    SetBounds(Round(DockTargetPos.X), Round(DockTargetPos.Y), Round(FSaveWidth), Round(FSaveHeight));
+
   FInitializing := False;
   Relayout;
 end;
@@ -850,14 +856,22 @@ begin
     docking evaluation happens right after, with the final geometry. }
   Edge := EdgeAt(X, Y);
   case Edge of
-    EK_LEFT: SysCmd := SC_EDGE_LEFT;
-    EK_RIGHT: SysCmd := SC_EDGE_RIGHT;
-    EK_TOP: SysCmd := SC_EDGE_TOP;
-    EK_BOTTOM: SysCmd := SC_EDGE_BOTTOM;
-    EK_TOPLEFT: SysCmd := SC_EDGE_TOPLEFT;
-    EK_TOPRIGHT: SysCmd := SC_EDGE_TOPRIGHT;
-    EK_BOTTOMLEFT: SysCmd := SC_EDGE_BOTTOMLEFT;
-    EK_BOTTOMRIGHT: SysCmd := SC_EDGE_BOTTOMRIGHT;
+    EK_LEFT:
+      SysCmd := SC_EDGE_LEFT;
+    EK_RIGHT:
+      SysCmd := SC_EDGE_RIGHT;
+    EK_TOP:
+      SysCmd := SC_EDGE_TOP;
+    EK_BOTTOM:
+      SysCmd := SC_EDGE_BOTTOM;
+    EK_TOPLEFT:
+      SysCmd := SC_EDGE_TOPLEFT;
+    EK_TOPRIGHT:
+      SysCmd := SC_EDGE_TOPRIGHT;
+    EK_BOTTOMLEFT:
+      SysCmd := SC_EDGE_BOTTOMLEFT;
+    EK_BOTTOMRIGHT:
+      SysCmd := SC_EDGE_BOTTOMRIGHT;
   else
     SysCmd := SC_DRAG_MOVE;
   end;
@@ -865,13 +879,19 @@ begin
   SendMessage(SideBarHwnd, WM_SYSCOMMAND, SysCmd, 0);
   { Loop ended (button released). Whatever happened: normalize the size to
     the 260 x 170 minimum FIRST, then re-evaluate mode / monitor / bounds. }
-  if Width < MIN_W then
-    Width := MIN_W;
-  if Height < MIN_H then
-    Height := MIN_H;
+  var Mon := MonitorRect(MonitorUnderWindow);
+  if (Mon.Width <= 0) or (Mon.Height <= 0) then
+    Mon := MonitorRect(FMonitorIndex);
+  var MaxW := Max(MIN_W, Mon.Width * (2.0 / 3.0));
+  var MaxH := Max(MIN_H, Mon.Height * (2.0 / 3.0));
+  if (Width < MIN_W) or (Width > MaxW) then
+    Width := Round(EnsureRange(Width, MIN_W, MaxW));
+  if (Height < MIN_H) or (Height > MaxH) then
+    Height := Round(EnsureRange(Height, MIN_H, MaxH));
   FSaveWidth := Width;
   FSaveHeight := Height;
   EvaluateDockAfterMove;
+
 end;
 
 procedure TDirectorSideBarForm.EvaluateDockAfterMove;
@@ -983,16 +1003,24 @@ begin
     Mon := MonitorRect(FMonitorIndex);
     if FMode = smFloating then
     begin
-      if (FSaveLeft < Mon.Left - Width) or (FSaveLeft > Mon.Right - 40) or
-         (FSaveTop < Mon.Top - Height) or (FSaveTop > Mon.Bottom - 40) then
+      if (FSaveLeft < Mon.Left - Width) or (FSaveLeft > Mon.Right - 40) or (FSaveTop < Mon.Top - Height) or (FSaveTop > Mon.Bottom - 40) then
       begin
         FSaveLeft := Mon.Left + 80;
         FSaveTop := Mon.Top + 80;
       end;
     end;
   end;
-  FSaveWidth := Max(FSaveWidth, MIN_W);
-  FSaveHeight := Max(FSaveHeight, MIN_H);
+  Mon := MonitorRect(FMonitorIndex);
+  if (Mon.Width > 0) and (Mon.Height > 0) then
+  begin
+    FSaveWidth := EnsureRange(FSaveWidth, MIN_W, Max(MIN_W, Mon.Width * (2.0 / 3.0)));
+    FSaveHeight := EnsureRange(FSaveHeight, MIN_H, Max(MIN_H, Mon.Height * (2.0 / 3.0)));
+  end
+  else
+  begin
+    FSaveWidth := Max(FSaveWidth, MIN_W);
+    FSaveHeight := Max(FSaveHeight, MIN_H);
+  end;
 end;
 
 procedure TDirectorSideBarForm.MoveToMonitor(AIndex: Integer);
@@ -1036,17 +1064,13 @@ begin
   Mon := MonitorRect(FMonitorIndex);
   case FMode of
     smLeft:
-      Result := TPointF.Create(Mon.Left,
-        Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
+      Result := TPointF.Create(Mon.Left, Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
     smRight:
-      Result := TPointF.Create(Mon.Right - Width,
-        Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
+      Result := TPointF.Create(Mon.Right - Width, Min(Max(FSaveTop, Mon.Top), Mon.Bottom - Height));
     smTop:
-      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width),
-        Mon.Top);
+      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width), Mon.Top);
     smBottom:
-      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width),
-        Mon.Bottom - Height);
+      Result := TPointF.Create(Min(Max(FSaveLeft, Mon.Left), Mon.Right - Width), Mon.Bottom - Height);
   else
     Result := TPointF.Create(FSaveLeft, FSaveTop);
   end;
@@ -1097,10 +1121,8 @@ begin
       BEFORE docking, so DockTargetPos keeps that spot: the current window
       position clamped into the monitor is the best guess for "where along
       the edge" in every case (drag-drop as well as the dock popup). }
-    FSaveLeft := Min(Max(Left, MonitorRect(FMonitorIndex).Left),
-      MonitorRect(FMonitorIndex).Right - Width);
-    FSaveTop := Min(Max(Top, MonitorRect(FMonitorIndex).Top),
-      MonitorRect(FMonitorIndex).Bottom - Height);
+    FSaveLeft := Min(Max(Left, MonitorRect(FMonitorIndex).Left), MonitorRect(FMonitorIndex).Right - Width);
+    FSaveTop := Min(Max(Top, MonitorRect(FMonitorIndex).Top), MonitorRect(FMonitorIndex).Bottom - Height);
     Target := DockTargetPos;
     if AAnimate then
       AnimateTo(Target, nil)
@@ -1478,7 +1500,6 @@ begin
 
 end;
 
-
 procedure TDirectorSideBarForm.StyledControlApplyStyle(Sender: TObject);
 begin
   { Fires every time FMX re-applies the stock style (first show, resize,
@@ -1505,8 +1526,7 @@ begin
     DarkenOneStyledControl(FChatMemo);
   if FInputEdit <> nil then
     DarkenOneStyledControl(FInputEdit);
-  if (FChatMemo <> nil) and (FChatMemo.FindStyleResource('background') <> nil) and
-     (FInputEdit <> nil) and (FInputEdit.FindStyleResource('background') <> nil) then
+  if (FChatMemo <> nil) and (FChatMemo.FindStyleResource('background') <> nil) and (FInputEdit <> nil) and (FInputEdit.FindStyleResource('background') <> nil) then
     FStylesDarkened := True;
 end;
 
@@ -2019,8 +2039,10 @@ begin
       end;
     TAG_MODE:
       ShowPopup(PK_MODE, ModeItems, FAskMode, FModeBtn);
-    TAG_SEND: DoSend;
-    TAG_STOP: DoStop;
+    TAG_SEND:
+      DoSend;
+    TAG_STOP:
+      DoStop;
     TAG_VISION:
       begin
         {   Screen button - the input edit's text (or the
@@ -2089,9 +2111,15 @@ begin
     TAG_EMOTION:
       if Ch <> nil then
         ShowPopup(PK_EMOTION, EmotionItems, Ord(Ch.EmotionMode), FEmotionBtn);
-    TAG_NOD: if Ch <> nil then Ch.HandleAICommandTag('nod');
-    TAG_SHAKE: if Ch <> nil then Ch.HandleAICommandTag('shake');
-    TAG_TILT: if Ch <> nil then Ch.HandleAICommandTag('tilt');
+    TAG_NOD:
+      if Ch <> nil then
+        Ch.HandleAICommandTag('nod');
+    TAG_SHAKE:
+      if Ch <> nil then
+        Ch.HandleAICommandTag('shake');
+    TAG_TILT:
+      if Ch <> nil then
+        Ch.HandleAICommandTag('tilt');
     {   v0.7 - the REAL glitch: the avatar's TriggerGlitch arms the
       uGlitch shader uniform (horizontal scanline slice jumps, accent
       flicker, particle spikes) which decays over 0.45 s on the render
@@ -2167,7 +2195,8 @@ begin
     Exit;
   end;
   case FAskMode of
-    0: Ch.SpeakVoice(Txt);
+    0:
+      Ch.SpeakVoice(Txt);
   else
     begin
       { Ask AI (Voice) is the plain AskAI path; Ask AI (Silent) mutes the
@@ -2221,10 +2250,7 @@ const
     inline Pos chains) so the next phrase is one line. Substring match on
     the lower-cased text - STT output and typed chat are both plain
     prose, and a word-boundary check would miss 'screen?' or 'mal,...'. }
-  KEYWORDS: array[0..8] of string = (
-    'schau mal', 'guck mal', 'sieh dir das an',
-    'look at my screen', 'look at the screen', 'what''s on my screen', 'what is on my screen',
-    'klick auf', 'click on');
+  KEYWORDS: array[0..8] of string = ('schau mal', 'guck mal', 'sieh dir das an', 'look at my screen', 'look at the screen', 'what''s on my screen', 'what is on my screen', 'klick auf', 'click on');
 var
   XLow: string;
   I: Integer;
@@ -2479,12 +2505,36 @@ begin
   NewX := (Host.ClientWidth - Ch.Width) / 2;
   NewY := (Host.ClientHeight - Ch.Height) / 2;
   case ASpot of
-    0: begin NewX := Margin; NewY := Host.ClientHeight - Ch.Height - 50; end;
-    1: begin NewX := (Host.ClientWidth - Ch.Width) / 2; NewY := Host.ClientHeight - Ch.Height - 50; end;
-    2: begin NewX := Host.ClientWidth - Ch.Width - Margin; NewY := Host.ClientHeight - Ch.Height - 50; end;
-    3: begin NewX := (Host.ClientWidth - Ch.Width) / 2; NewY := (Host.ClientHeight - Ch.Height) / 2; end;
-    4: begin NewX := Margin; NewY := 50; end;
-    5: begin NewX := Host.ClientWidth - Ch.Width - Margin; NewY := 50; end;
+    0:
+      begin
+        NewX := Margin;
+        NewY := Host.ClientHeight - Ch.Height - 50;
+      end;
+    1:
+      begin
+        NewX := (Host.ClientWidth - Ch.Width) / 2;
+        NewY := Host.ClientHeight - Ch.Height - 50;
+      end;
+    2:
+      begin
+        NewX := Host.ClientWidth - Ch.Width - Margin;
+        NewY := Host.ClientHeight - Ch.Height - 50;
+      end;
+    3:
+      begin
+        NewX := (Host.ClientWidth - Ch.Width) / 2;
+        NewY := (Host.ClientHeight - Ch.Height) / 2;
+      end;
+    4:
+      begin
+        NewX := Margin;
+        NewY := 50;
+      end;
+    5:
+      begin
+        NewX := Host.ClientWidth - Ch.Width - Margin;
+        NewY := 50;
+      end;
   end;
   NewX := EnsureRange(NewX, 0, Max(Host.ClientWidth - Ch.Width, 0));
   NewY := EnsureRange(NewY, 0, Max(Host.ClientHeight - Ch.Height, 0));
@@ -2757,7 +2807,6 @@ begin
     SetBtnCaption(FEmotionBtn, EmotionCaption(0));
 end;
 
-
 procedure TDirectorSideBarForm.RefreshSpawnCaption;
 var
   Ch: TSkChaos;
@@ -2853,10 +2902,7 @@ begin
      NEVER stays outside the visible desktop. }
   if (FMode = smFloating) and (not FAnimActive) then
   begin
-    if (Left < MonitorRect(FMonitorIndex).Left - Width) or
-       (Left > MonitorRect(FMonitorIndex).Right - 40) or
-       (Top < MonitorRect(FMonitorIndex).Top - Height) or
-       (Top > MonitorRect(FMonitorIndex).Bottom - 40) then
+    if (Left < MonitorRect(FMonitorIndex).Left - Width) or (Left > MonitorRect(FMonitorIndex).Right - 40) or (Top < MonitorRect(FMonitorIndex).Top - Height) or (Top > MonitorRect(FMonitorIndex).Bottom - 40) then
     begin
       ValidateMonitorSetup;
       Left := Round(FSaveLeft);
@@ -3064,7 +3110,6 @@ begin
   GDirectorSideBar.SaveState;
 end;
 
-
 procedure ToggleDirectorSideBar;
 begin
   if (GDirectorSideBar <> nil) and GDirectorSideBar.Visible then
@@ -3088,9 +3133,4 @@ begin
 end;
 
 end.
-
-
-
-
-
 
