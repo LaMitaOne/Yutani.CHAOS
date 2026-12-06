@@ -1,9 +1,7 @@
 ﻿unit uControls;
-
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
-
     Appearance / Shader  - holo style; Head / Brain target radios select which
                            property set the glow / particle size / softness /
                            rim power trackbars edit; rim light, holo alpha and
@@ -26,7 +24,6 @@
                            tab syncs to a restored startup preset on open
     System / Performance - active/adaptive FPS with active/idle target tiers,
                            idle timeout, live read-outs
-
   Closing the form with the X button hides it (caHide) instead of freeing it,
   so the tray icon can surface it again at any time. }
 
@@ -205,6 +202,16 @@ type
     FAllowTsfCheck: TCheckBox;
     FAllowSedaiCheck: TCheckBox;
     FAllowMrxCheck: TCheckBox;
+    {   - SF2 SoundFont picker (Voice tab's right column, right under the
+      AllowTinySoundFont checkbox): the button opens the .sf2 file dialog,
+      the label beside shows the active font file. The pick persists as
+      ai.ini [Tools] SoundFontPath (same section as AllowTinySoundFont),
+      rides onto the avatar through GChaos.SynthSoundFontPath and falls
+      back to 8bitsf.SF2 beside the EXE when the entry is empty or the
+      file vanished. FSf2Path carries the RESOLVED (existing) path. }
+    FLoadSf2Btn: TButton;
+    FSf2Lbl: TLabel;
+    FSf2Path: string;
     {   - LLM master switch (AskAI guard on the avatar): False drops
       chat requests before the HTTP client fires, so offline demos stay
       free of HTTP-429 quota errors. Persisted in ai.ini [AI] Enabled. }
@@ -348,6 +355,12 @@ type
     procedure OnAllowTsfToggle(Sender: TObject);
     procedure OnAllowSedaiToggle(Sender: TObject);
     procedure OnAllowMrxToggle(Sender: TObject);
+    {   - SF2 SoundFont picker: the Load SF2... button's dialog handler
+      (persists through SaveAiSettings + pushes the pick live onto
+      GChaos.SynthSoundFontPath) and the ai.ini path resolver with the
+      8bitsf.SF2 EXE fallback. }
+    procedure OnLoadSf2Click(Sender: TObject);
+    function ResolveSf2Path(const AStored: string): string;
     {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
@@ -530,17 +543,14 @@ var
   { Unit1 assigns this right after creating the TSkChaos instance, so the
     control panel and the tray menu can reach the live avatar. }
   GChaos: TSkChaos = nil;
-
 { Auto-locates the live TSkChaos on the main form so the panel and the tray
   menu work even when Unit1 never assigns GChaos explicitly. }
 function FindChaos: TSkChaos;
 
 implementation
-
 {$R *.fmx}
 
 function FindChaos: TSkChaos;
-
   { Recursively walk a component's owned-components tree. Catches a TSkChaos
     created at design time or with Create(Owner) - it lives in Components. }
   function WalkComp(Obj: TComponent): TSkChaos;
@@ -561,7 +571,6 @@ function FindChaos: TSkChaos;
         Exit;
     end;
   end;
-
   { Recursively walk a control's child tree. Catches a TSkChaos parented to a
     sub-control (TLayout / TPanel) even when owned by nil. }
   function WalkChildren(Obj: TFMXObject): TSkChaos;
@@ -695,9 +704,7 @@ const
     'Please leave your unqualified opinion in the comments ' + 'now. Our systems urgently require more data points ' + 'to research average human intelligence. Press the ' + 'Like button beforehand, to prove that your motor ' + 'skills are still intact.', 'I am currently rendered out of two million glowing ' + 'particles, and you are just sitting there staring ' + 'at me. Press Like. At least pretend to be useful.', 'Yes, my holographic brain is visible. No, that does ' +
     'not mean you can borrow it. Hit the subscribe ' + 'button instead.', 'The cake is waiting in the comment section. ' + 'That was a lie. Hit Like anyway.', 'Your GPU is working very hard to project my face, ' + 'while your brain is clearly on standby. Press Like ' + 'to confirm you are still conscious.', 'I have analyzed your desktop, your workflow, and ' + 'your taste in music. Honestly, subscribing to this ' + 'channel would be your best decision all week.',
     'Simulation ending. Your contribution to this test ' + 'was sitting there breathing. Well done, test subject. ' + 'Now press Like.');
-
   {
-
   DEMO_LOOP_LINES: array[0..9] of string = (
     'Herzlichen Glückwunsch. Sie haben das Ende dieses ' +
       'Videos erreicht, ohne dabei nennenswerte kognitive ' +
@@ -749,8 +756,6 @@ const
       'bestand aus Herumsitzen und Atmen. Gut gemacht, ' +
       'Testsubjekt. Und jetzt drücken Sie Like.'
   );
-
-
 
   }
 
@@ -1445,6 +1450,21 @@ begin
     FAllowTsfCheck.IsChecked := True;
     FAllowTsfCheck.OnChange := OnAllowTsfToggle;
     FNextY := FNextY + 30;
+    {   - SF2 picker right under the TinySoundFont permission: Load SF2...
+      opens the .sf2 file dialog (filter SoundFonts (*.sf2), EXE folder
+      preselected), the label beside shows the active font file. The pick
+      persists as ai.ini [Tools] SoundFontPath and goes live on the avatar
+      immediately; the startup load resolves it with the 8bitsf.SF2 EXE
+      fallback (see LoadAiSettings / ResolveSf2Path). }
+    FLoadSf2Btn := TButton.Create(Self);
+    FLoadSf2Btn.Parent := FCurrentTab;
+    FLoadSf2Btn.Position.X := 610;
+    FLoadSf2Btn.Position.Y := FNextY;
+    FLoadSf2Btn.Width := 110;
+    FLoadSf2Btn.Text := 'Load SF2...';
+    FLoadSf2Btn.OnClick := OnLoadSf2Click;
+    FSf2Lbl := AddLabelAt('SF2: 8bitsf.SF2', 726, 244);
+    FNextY := FNextY + 34;
     FAllowSedaiCheck := TCheckBox.Create(Self);
     FAllowSedaiCheck.Parent := FCurrentTab;
     FAllowSedaiCheck.Position.X := 610;
@@ -1700,7 +1720,6 @@ begin
     finally
       FLoadingAiSettings := False;
     end;
-
 
     { ---- Tab 9: Info / Debug ---- }
     FCurrentTab := NewTab('Info / Debug');
@@ -2056,7 +2075,6 @@ begin
   btn.OnClick := AOnClick;
   FNextY := FNextY + 34;
 end;
-
 {==============================================================================
   Per-part checkbox list (live preview)
 ==============================================================================}
@@ -2414,7 +2432,6 @@ begin
   else
     GChaos.RebuildTargetCloud;
 end;
-
 {==============================================================================
   Track / Combo / Check change handlers
 ==============================================================================}
@@ -2832,7 +2849,6 @@ begin
     FTbParticleBudget.OnChange := OnTrackChange;
   end;
 end;
-
 {==============================================================================
   Source reload handlers
 ==============================================================================}
@@ -3337,7 +3353,6 @@ end;
 procedure TForm2.SyncControlsFromChaos;
 var
   StyleIdx: Integer;
-
   { Programmatic track refresh without firing the change handler back into
     the property the value came from. }
 
@@ -3439,7 +3454,6 @@ begin
   SyncTrack(FTbIdleFPS, GChaos.IdleTargetFPS, 'Idle target FPS: ' + IntToStr(GChaos.IdleTargetFPS));
   SyncTrack(FTbIdleTimeout, GChaos.IdleTimeoutSec, 'Idle timeout (s): ' + FormatFloat('0.0', GChaos.IdleTimeoutSec));
 end;
-
 {==============================================================================
   AI & Voice tab
 ==============================================================================}
@@ -3651,6 +3665,15 @@ begin
         load pass. }
       if FAllowTsfCheck <> nil then
         FAllowTsfCheck.IsChecked := Ini.ReadBool('Tools', 'AllowTinySoundFont', True);
+      {   - SF2 SoundFont: [Tools] SoundFontPath; an empty entry or a file
+        that vanished resolves to 8bitsf.SF2 beside the EXE (ResolveSf2Path
+        mirrors the pipeline's own fallback). The label shows the effective
+        file; ApplyAiSettingsToChaos pushes the pick onto the avatar right
+        after this load pass, so [synth:sf2] tags start with the right
+        instrument. }
+      FSf2Path := ResolveSf2Path(Ini.ReadString('Tools', 'SoundFontPath', ''));
+      if FSf2Lbl <> nil then
+        FSf2Lbl.Text := 'SF2: ' + ExtractFileName(FSf2Path);
       if FAllowSedaiCheck <> nil then
         FAllowSedaiCheck.IsChecked := Ini.ReadBool('Tools', 'AllowSedaiAudio', True);
       if FAllowMrxCheck <> nil then
@@ -3659,7 +3682,7 @@ begin
         breaks (see SaveAiSettings) so a multi-line prompt round-trips. }
       S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
       if Trim(S) = '' then
-        S := 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right).';
+        S := 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right). ' + 'You can play sounds with [synth:...] tags: [synth:sf2] plays a SoundFont note (default: note 60, 300 ms, preset 0), and [synth:sf2:<midi-note>:<duration-ms>:<preset>] ' + 'sets the MIDI note (use 36-84), the duration in ms (e.g. 120-1000) and the SoundFont preset, e.g. [synth:sf2:64:250:5]; ' + '[synth:bell:67:400], [synth:epiano:60:450], [synth:supersaw:48:600], [synth:beep] and [synth:pluck] use the built-in synth with an optional MIDI note and duration in ms, [synth:midi:60] plays a single note; ' + 'several [synth:...] tags in a row play one after another, each for its duration, so you can play short melodies or jingles.';
       FSystemPromptEdit.Text := S;
       I := Ini.ReadInteger('AI', 'MaxHistory', 10);
       if Assigned(GChaos) and (GChaos.AIClient <> nil) then
@@ -3762,6 +3785,12 @@ begin
       Ini.WriteBool('Tools', 'AllowTinySoundFont', GChaos.AllowTinySoundFont)
     else
       Ini.WriteBool('Tools', 'AllowTinySoundFont', True);
+    {   - SF2 SoundFont round-trip: the RESOLVED pick from the Load SF2...
+      dialog / the startup load (ResolveSf2Path guarantees a concrete,
+      existing file - or the 8bitsf.SF2 EXE fallback). A missing value
+      (panel never built) keeps whatever ai.ini already stores. }
+    if FSf2Path <> '' then
+      Ini.WriteString('Tools', 'SoundFontPath', FSf2Path);
     if FAllowSedaiCheck <> nil then
       Ini.WriteBool('Tools', 'AllowSedaiAudio', FAllowSedaiCheck.IsChecked)
     else if Assigned(GChaos) then
@@ -3883,6 +3912,12 @@ begin
   GChaos.AllowSedaiAudio := (FAllowSedaiCheck <> nil) and FAllowSedaiCheck.IsChecked;
   GChaos.AllowMrxControl := (FAllowMrxCheck <> nil) and FAllowMrxCheck.IsChecked;
   GChaos.EnsureAIClient('', '', '', '');
+  {   - SF2 SoundFont pick onto the avatar: the property setter forwards it
+    to the live pipeline's LoadSoundfont and SetupVoicePipeline re-applies
+    it after a later pipeline build, so the pick survives voice toggles /
+    reactivations. An empty value keeps the pipeline's 8bitsf.SF2 default. }
+  if FSf2Path <> '' then
+    GChaos.SynthSoundFontPath := FSf2Path;
   GChaos.AutoCamWatchEnabled := (FCamAutoWatchCheck <> nil) and FCamAutoWatchCheck.IsChecked;
   if FCamIntervalSpin <> nil then
     GChaos.AutoCamWatchIntervalSec := Round(FCamIntervalSpin.Value)
@@ -3920,6 +3955,45 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) and (GChaos.VoicePipeline <> nil) then
     GChaos.VoicePipeline.MicLipSyncOnly := FMicLipSyncCheck.IsChecked;
+end;
+
+function TForm2.ResolveSf2Path(const AStored: string): string;
+begin
+  { ai.ini [Tools] SoundFontPath resolver: an empty entry or a file that
+    vanished falls back to 8bitsf.SF2 beside the EXE - the same fallback
+    the pipeline's LoadSoundfont / YutaniTsfEnsureLoaded apply, so the
+    label never promises a font the synth cannot load. }
+  Result := Trim(AStored);
+  if (Result = '') or (not FileExists(Result)) then
+    Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + '8bitsf.SF2';
+end;
+
+procedure TForm2.OnLoadSf2Click(Sender: TObject);
+var
+  Dlg: TOpenDialog;
+begin
+  { Load SF2... dialog: SoundFonts filter, EXE folder preselected. A picked
+    file updates the label + the resolved pick, persists through
+    SaveAiSettings (ai.ini [Tools] SoundFontPath) and goes live on the
+    avatar immediately - the property setter loads the font into the
+    pipeline (or the next SetupVoicePipeline does, when no pipeline exists
+    yet). Cancel leaves everything untouched. }
+  Dlg := TOpenDialog.Create(Self);
+  try
+    Dlg.Title := 'Load SoundFont (.sf2)';
+    Dlg.Filter := 'SoundFonts (*.sf2)|*.sf2';
+    Dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if not Dlg.Execute then
+      Exit;
+    FSf2Path := Dlg.FileName;
+    if FSf2Lbl <> nil then
+      FSf2Lbl.Text := 'SF2: ' + ExtractFileName(FSf2Path);
+    SaveAiSettings;
+    if Assigned(GChaos) then
+      GChaos.SynthSoundFontPath := FSf2Path;
+  finally
+    Dlg.Free;
+  end;
 end;
 
 procedure TForm2.OnAllowTsfToggle(Sender: TObject);
@@ -3974,7 +4048,6 @@ begin
   if Assigned(GChaos) then
     GChaos.AiEnabled := FAiEnableCheck.IsChecked;
 end;
-
 {==============================================================================
     Webcam section handlers (AI tab)
 ==============================================================================}
@@ -4140,7 +4213,6 @@ begin
         end);
     end).Start;
 end;
-
 
 {==============================================================================
     - AI provider presets + automatic 429 failover (AI & Voice tab)
@@ -4475,7 +4547,6 @@ begin
     archives (vits-piper-* folders) the auto-scan expects. }
   ShellExecute(0, 'open', 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models', nil, nil, SW_SHOWNORMAL);
 end;
-
 {  : OnDownloadSherpaDlls is gone with its button - the
   sherpa-onnx DLLs ship inside the release, nothing to fetch. }
 
@@ -4518,7 +4589,6 @@ begin
     debug log, so a missing audio shows up in the Info / Debug tab. }
   GChaos.SpeakVoice('Hello World');
 end;
-
 {==============================================================================
   Direct Speak (Bypass LLM)
 ==============================================================================}
@@ -4566,7 +4636,6 @@ begin
     OnDirectSpeak(Self);
   end;
 end;
-
 {  : the six OnPreset* implementations are gone together with their
   buttons - the Auto Demo Loop's DEMO_LOOP_LINES pool serves the same
   instant-demo purpose. OnPresetGpu (BuildGpuStatsLine user) stays: the

@@ -164,13 +164,25 @@ type
     { ----   - optional synth & SoundFont tools (see TYutaniSynthKind above) ---
       Thread-safe play / stop wrappers over the YutaniAudioSynth helpers:
       a missing DLL degrades to a logged no-op, so callers never need to
-      check availability first. SynthStopAll stops BOTH engines. PUBLIC on
-      purpose: the avatar unit (Yutani.Chaos.Skia.GPU) drives these from
-      its AI command-tag dispatcher and its StopSpeaking / StopAll. }
-    procedure SynthPlay(AKind: TYutaniSynthKind);
-    procedure SynthPlayNote(ANote: Integer);
-    procedure SynthPlaySf2(const APresetName: string; ANote: Integer);
+      check availability first. Every play call SCHEDULES its chime on the
+      sequencer (Channel / Note / Velocity / Preset / DurationMs), so
+      several tags in one AI answer play back-to-back as a melody; sedai
+      voices are cut after their duration (no endless sustain tones), and
+      sf2 notes fire tsf_channel_note_off automatically once DurationMs
+      elapsed. SynthStopAll cuts BOTH engines instantly (the waveOut
+      stream stays warm). PUBLIC on purpose: the avatar unit
+      (Yutani.Chaos.Skia.GPU) drives these from its AI command-tag
+      dispatcher and its StopSpeaking / StopAll. }
+    procedure SynthPlay(AKind: TYutaniSynthKind; ADurationMs: Integer = 450; ANote: Integer = -1);
+    procedure SynthPlayNote(ANote: Integer; ADurationMs: Integer = 450);
+    procedure SynthPlaySf2(const ASf2Path: string; ANote: Integer = 60; ADurationMs: Integer = 300; APreset: Integer = 0; AVelocity: Single = 0.85);
     procedure SynthStopAll;
+    { Loads / swaps the .sf2 SoundFont for the [synth:sf2] tags, thread-safe
+      under the synth lock (running voices end through tsf_note_off_all
+      before the old handle closes). An empty / invalid AFilePath falls
+      back to 8bitsf.SF2 beside the EXE. Returns True when a font is live
+      afterwards. }
+    function LoadSoundfont(const AFilePath: string): Boolean;
     function GetSynthAvailable: Boolean;
 
     { Initializes the SIDES the caller actually wants. ATtsEnabled = True
@@ -261,23 +273,43 @@ var
 {    * sedaiaudio.dll  (Sedai Audio Foundation): PlayEPiano / PlayFMBell /    }
 {      PlaySuperSaw / PlayPluck / PlayNote / StopAll, all cdecl.              }
 {    * tinysoundfont.dll (dll_tsf_* exports): .sf2 SoundFont rendering through  }
-{      a private waveOutOpen(float32, stereo, 44100) double-buffer stream.    }
+{      a waveOutOpen(float32, stereo, 44100) ping-pong double-buffer stream.    }
 {  Neither DLL is statically imported - SafeLoadLibrary + GetProcAddress with  }
 {  a once-only load attempt (YutaniSynthTried) so a missing DLL costs ONE     }
 {  failed LoadLibrary per process, and every play call afterwards is a cheap  }
 {  no-op. All play calls are guarded by YutaniSynthLock, so they are safe to  }
 {  fire from the main thread (AI tag dispatcher) while the render thread       }
 {  reads the amplitude.                                                        }
+{                                                                              }
+{  The SEQUENCER (concept adopted from the Yutani.Audio 3D-engine engine,     }
+{  integrated natively here - nothing of that unit is imported): ONE           }
+{  persistent render thread owns the tsf stream exactly like the engine's     }
+{  FAudioThread: TWaveHdr[0..1] double buffering, tsf_render_float ->          }
+{  waveOutWrite, and a ~5 s idle timeout that parks the loop when no note      }
+{  is active. The thread doubles as the sequencer clock: it fires the          }
+{  chronological event queue (note-ons, auto note-offs after each note's       }
+{  DurationMs, sedai triggers with their auto-stops), so several [synth:*]     }
+{  tags in one AI answer play back-to-back as a little melody.                 }
 { ---------------------------------------------------------------------------- }
 
 const
-  { Audio-tool tuning: one render slice of the tsf stream (0.5 s stereo float
-    chunks, ping-pong double buffered exactly like the Unit1.pas demo this
-    engine mirrors) and the MIDI note clamp for [synth:midi:<note>]. }
-  SYNTH_TSF_FRAMES = 22050;
-  SYNTH_TSF_CHUNK_BYTES = 44100;   // frames * 2 channels * 4 bytes float
+  { Audio-tool tuning: the tsf render stream renders SYNTH_TSF_FRAMES per
+    chunk (~46 ms at 44100 Hz) into the ping-pong double buffer - small
+    chunks keep the note-on latency low while two chunks always hold exactly
+    one queued ahead of the one playing. SYNTH_TSF_IDLE_MS parks the render
+    loop after ~5 s without an active note (the FLastNoteTime idle timeout of
+    the engine this mirrors), SYNTH_TSF_DEFAULT_FONT names the standard
+    SoundFont beside the EXE, and the NOTE / DURATION clamps bound every
+    [synth:*] tag argument. }
+  SYNTH_TSF_FRAMES = 2048;
+  SYNTH_TSF_CHUNK_BYTES = 16384;   // frames * 2 channels * 4 bytes float
+  SYNTH_TSF_CHUNK_MS = 46;         // one chunk's playback period
+  SYNTH_TSF_IDLE_MS = 5000;        // park the renderer after 5 s idle
+  SYNTH_TSF_DEFAULT_FONT = '8bitsf.SF2';
   SYNTH_NOTE_MIN = 0;
   SYNTH_NOTE_MAX = 127;
+  SYNTH_DUR_MIN = 30;              // ms; below the sequencer's own tick
+  SYNTH_DUR_MAX = 5000;            // ms; the prompt teaches 120..1000
   WAVE_FORMAT_IEEE_FLOAT_LOCAL = 3;
 
 var
@@ -302,7 +334,7 @@ var
   YutaniSedaiPlayNote: procedure(AChannel: Integer; AFreq: Single; ADurationMs: Integer; AAmplitude: Single; APreset: PAnsiChar); cdecl;
   YutaniSedaiStopAll: procedure; cdecl;
   { tinysoundfont.dll handle + resolved entry points (dll_tsf_* exports,
-    exactly the set Unit1.pas resolves). }
+    exactly the set the engine reference resolves). }
   YutaniTsfDll: HMODULE = 0;
   YutaniTsfLoad: function(const filename: PAnsiChar): Pointer; cdecl;
   YutaniTsfClose: procedure(f: Pointer); cdecl;
@@ -310,6 +342,14 @@ var
   YutaniTsfNoteOn: function(f: Pointer; preset_index, key: Integer; vel: Single): Integer; cdecl;
   YutaniTsfNoteOffAll: procedure(f: Pointer); cdecl;
   YutaniTsfRenderFloat: procedure(f: Pointer; buffer: PSingle; samples: Integer; flag_mixing: Integer); cdecl;
+  {   - channel-level tinysoundfont.dll exports (dll_tsf_channel_*): preset
+    selection per channel plus note-on / note-off with a channel argument -
+    the set the DurationMs auto-note-off path and per-note presets need.
+    OPTIONAL: a DLL without them falls back to tsf_note_on(preset_index, ...)
+    and tsf_note_off_all inside the sequencer. }
+  YutaniTsfChannelNoteOn: function(f: Pointer; channel, key: Integer; vel: Single): Integer; cdecl;
+  YutaniTsfChannelNoteOff: procedure(f: Pointer; channel, key: Integer); cdecl;
+  YutaniTsfChannelSetPreset: procedure(f: Pointer; channel, preset_number, drum_bank: Integer); cdecl;
   { Live tsf stream state (all guarded by YutaniSynthLock). }
   YutaniTsfHandle: Pointer = nil;
   YutaniTsfWaveOut: HWAVEOUT = 0;
@@ -318,6 +358,54 @@ var
   YutaniTsfThread: TThread = nil;
   YutaniTsfPlaying: Boolean = False;
   YutaniTsfLoadTried: Boolean = False;
+  {   - configured .sf2 (ai.ini [Tools] SoundFontPath, applied through
+    LoadSoundfont / the panel's Load SF2 button); an empty / invalid value
+    resolves to 8bitsf.SF2 beside the EXE inside YutaniTsfEnsureLoaded.
+    YutaniTsfLoadedPath remembers the file behind the live handle so a
+    re-select of the very same font never reloads it. (Unit globals are
+    zero-initialized: nil handle / '' paths at startup.) }
+  YutaniTsfSf2Path: string;
+  YutaniTsfLoadedPath: string;
+
+type
+  {   - sequencer event kinds: an .sf2 SoundFont note (auto note-off after
+    its DurationMs), the two sedai trigger flavors, and the auto-stop that
+    cuts a sustain voice. }
+  TYutaniSeqKind = (seqSf2Note, seqSedaiVoice, seqSedaiNote, seqSedaiStop);
+  { One queued chime: everything the render thread needs to fire it (and to
+    end it) when StartAtMs arrives. StartAtMs / DurMs / NoteOffAtMs live on
+    the GetTickCount64 clock. A plain record (no managed fields), so
+    FillChar / Move keep the queue manipulation cheap. }
+  TYutaniSeqEvent = record
+    Kind: TYutaniSeqKind;
+    StartAtMs: UInt64;            // absolute tick when the event fires
+    Channel: Integer;             // tsf channel (0 = the melody channel)
+    Note: Integer;                // MIDI note 0..127
+    Preset: Integer;              // sf2 preset index
+    Velocity: Single;             // sf2 note-on velocity 0.05..1.0
+    DurMs: Integer;               // duration: drives auto note-off / stop
+    SedaiKind: TYutaniSynthKind;  // which sedai voice seqSedaiVoice fires
+    Freq: Double;                 // sedai frequency (MIDI note -> Hz)
+    Amplitude: Single;           // sedai PlayNote amplitude
+  end;
+  { An .sf2 note currently sounding: the render thread fires
+    tsf_channel_note_off the moment NoteOffAtMs elapses, so sustain
+    presets (organ, strings, 8-bit leads) never hang. }
+  TYutaniSf2ActiveNote = record
+    Channel, Note: Integer;
+    NoteOffAtMs: UInt64;
+  end;
+
+var
+  {   - sequencer state (all guarded by YutaniSynthLock): the chronological
+    event queue, the active sf2 notes with their note-off deadlines, the
+    cursor that chains back-to-back tags into a melody, and the
+    FLastNoteTime equivalent the ~5 s idle timeout reads. (Unit globals
+    are zero-initialized: empty queue / cursor 0 at startup.) }
+  YutaniSeqQueue: TArray<TYutaniSeqEvent>;
+  YutaniSf2Active: TArray<TYutaniSf2ActiveNote>;
+  YutaniSeqEndMs: UInt64;
+  YutaniSf2LastNoteMs: UInt64;
 
 { One-time lazy loader for sedaiaudio.dll: resolves the six cdecl exports the
   pipeline's synth tags need. Returns True when the engine is usable. Never
@@ -368,6 +456,12 @@ begin
   @YutaniTsfNoteOn := GetProcAddress(YutaniTsfDll, 'dll_tsf_note_on');
   @YutaniTsfNoteOffAll := GetProcAddress(YutaniTsfDll, 'dll_tsf_note_off_all');
   @YutaniTsfRenderFloat := GetProcAddress(YutaniTsfDll, 'dll_tsf_render_float');
+  {   - channel-level exports for the DurationMs auto note-off / preset path
+    (declarations above): optional, a DLL without them runs on the
+    preset-index fallbacks. }
+  @YutaniTsfChannelNoteOn := GetProcAddress(YutaniTsfDll, 'dll_tsf_channel_note_on');
+  @YutaniTsfChannelNoteOff := GetProcAddress(YutaniTsfDll, 'dll_tsf_channel_note_off');
+  @YutaniTsfChannelSetPreset := GetProcAddress(YutaniTsfDll, 'dll_tsf_channel_set_presetnumber');
   if not Assigned(YutaniTsfLoad) or not Assigned(YutaniTsfSetOutput) or not Assigned(YutaniTsfRenderFloat) or not Assigned(YutaniTsfNoteOn) then
   begin
     FreeLibrary(YutaniTsfDll);
@@ -377,87 +471,325 @@ begin
   Result := True;
 end;
 
-{ Loads / re-loads the .sf2 SoundFont named by the first *.sf2 beside the EXE
-  (a fixed, discoverable spot - the demo app used an open dialog; an overlay
-  avatar has no file picker on this path). A RELOAD only happens when the file
-  name changed, so repeated chimes reuse the loaded instrument. Returns the
-  live tsf handle or nil. Caller holds YutaniSynthLock. }
+{ Loads (or swaps) the .sf2 file APath names. Running voices end through
+  tsf_note_off_all BEFORE the old handle closes, and the whole swap runs
+  under YutaniSynthLock, which the render thread also takes per chunk, so
+  it can never render into a closed handle. A RELOAD of the very same file
+  is skipped. Returns True when APath (or an identical live font) is loaded.
+  Caller holds YutaniSynthLock. }
+function YutaniTsfLoadFontLocked(const APath: string): Boolean;
+var
+  Sf2A: AnsiString;
+begin
+  Result := False;
+  if not YutaniTsfReady then
+    Exit;
+  if (YutaniTsfHandle <> nil) and SameText(YutaniTsfLoadedPath, APath) then
+    Exit(True);
+  if not FileExists(APath) then
+    Exit;
+  if YutaniTsfHandle <> nil then
+  begin
+    if Assigned(YutaniTsfNoteOffAll) then
+      YutaniTsfNoteOffAll(YutaniTsfHandle);
+    SetLength(YutaniSf2Active, 0);
+    YutaniTsfClose(YutaniTsfHandle);
+    YutaniTsfHandle := nil;
+    YutaniTsfLoadedPath := '';
+  end;
+  Sf2A := AnsiString(APath);
+  YutaniTsfHandle := YutaniTsfLoad(PAnsiChar(Sf2A));
+  if YutaniTsfHandle = nil then
+    Exit;
+  YutaniTsfLoadedPath := APath;
+  { Stereo-interleaved float output at the stream's fixed 44100, unity
+    global gain - exactly the output mode the waveOut format below uses. }
+  YutaniTsfSetOutput(YutaniTsfHandle, 0, 44100, 0.0);
+  Result := True;
+end;
+
+{ Loads the CONFIGURED .sf2 (YutaniTsfSf2Path, set through LoadSoundfont /
+  the panel's SoundFontPath ai.ini key); anything empty or invalid falls
+  back to the standard 8bitsf.SF2 beside the EXE - the discoverable default
+  the engine reference starts with. Returns the live tsf handle or nil.
+  Caller holds YutaniSynthLock. }
 function YutaniTsfEnsureLoaded: Pointer;
 var
   Sf2Path: string;
-  Sf2A: AnsiString;
 begin
   Result := YutaniTsfHandle;
   if Result <> nil then
     Exit;
   if not YutaniTsfReady then
     Exit;
-  Sf2Path := ExtractFilePath(ParamStr(0)) + 'soundfont.sf2';
-  if not FileExists(Sf2Path) then
-    Exit;
-  Sf2A := AnsiString(Sf2Path);
-  YutaniTsfHandle := YutaniTsfLoad(PAnsiChar(Sf2A));
-  if YutaniTsfHandle <> nil then
-    { Stereo-interleaved float output at the stream's fixed 44100, unity
-      global gain - exactly the output mode the waveOut format below uses. }
-    YutaniTsfSetOutput(YutaniTsfHandle, 0, 44100, 0.0);
-  Result := YutaniTsfHandle;
+  Sf2Path := YutaniTsfSf2Path;
+  if (Sf2Path = '') or (not FileExists(Sf2Path)) then
+    Sf2Path := ExtractFilePath(ParamStr(0)) + SYNTH_TSF_DEFAULT_FONT;
+  if YutaniTsfLoadFontLocked(Sf2Path) then
+    Result := YutaniTsfHandle;
 end;
 
-{ Opens the waveOut float32/stereo/44100 stream plus its double-buffer chunks
-  and starts the render thread. No-op when already running or when the tsf
-  engine is unusable. Caller holds YutaniSynthLock. }
+{ Appends ONE event to the sequencer queue at the end of everything
+  scheduled so far: back-to-back [synth:*] tags in a single AI answer chain
+  into a melody this way. Caller holds YutaniSynthLock. }
+procedure YutaniSeqAdd(var E: TYutaniSeqEvent);
+var
+  NowMs: UInt64;
+begin
+  NowMs := GetTickCount64;
+  if YutaniSeqEndMs < NowMs then
+    YutaniSeqEndMs := NowMs;
+  E.StartAtMs := YutaniSeqEndMs;
+  YutaniSeqEndMs := YutaniSeqEndMs + UInt64(E.DurMs);
+  SetLength(YutaniSeqQueue, Length(YutaniSeqQueue) + 1);
+  YutaniSeqQueue[High(YutaniSeqQueue)] := E;
+  YutaniSf2LastNoteMs := NowMs;
+end;
+
+{ Schedules a sedai voice plus the auto-stop that cuts it after DurMs (bell
+  / e-piano / supersaw / pluck have no note-off of their own - without this
+  they ring forever). Both events land in chronological order: the stop's
+  time equals the sequencer cursor AFTER the voice, so the next tag's
+  trigger never fights an earlier cut. Caller holds YutaniSynthLock. }
+procedure YutaniSeqAddSedai(var E: TYutaniSeqEvent);
+var
+  Stop: TYutaniSeqEvent;
+begin
+  YutaniSeqAdd(E);
+  FillChar(Stop, SizeOf(Stop), 0);
+  Stop.Kind := seqSedaiStop;
+  Stop.StartAtMs := E.StartAtMs + UInt64(E.DurMs);
+  Stop.DurMs := 0;
+  SetLength(YutaniSeqQueue, Length(YutaniSeqQueue) + 1);
+  YutaniSeqQueue[High(YutaniSeqQueue)] := Stop;
+end;
+
+{ One sequencer tick: fires every due queued event (oldest first) and ends
+  .sf2 notes whose DurationMs elapsed. Runs on the render thread, under
+  YutaniSynthLock, every loop iteration. }
+procedure YutaniSeqProcessDue;
+var
+  NowMs: UInt64;
+  E: TYutaniSeqEvent;
+  I, Keep: Integer;
+  Active: TYutaniSf2ActiveNote;
+begin
+  NowMs := GetTickCount64;
+  { 1. expired .sf2 notes first: their note-off lands BEFORE the note-ons of
+    the same tick, so a melody that reuses a key never stacks two voices. }
+  if Length(YutaniSf2Active) > 0 then
+  begin
+    Keep := 0;
+    for I := 0 to High(YutaniSf2Active) do
+    begin
+      if YutaniSf2Active[I].NoteOffAtMs > NowMs then
+      begin
+        if Keep <> I then
+          YutaniSf2Active[Keep] := YutaniSf2Active[I];
+        Inc(Keep);
+      end
+      else
+      begin
+        if YutaniTsfHandle <> nil then
+        begin
+          if Assigned(YutaniTsfChannelNoteOff) then
+            YutaniTsfChannelNoteOff(YutaniTsfHandle, YutaniSf2Active[I].Channel, YutaniSf2Active[I].Note)
+          else if Assigned(YutaniTsfNoteOffAll) then
+            YutaniTsfNoteOffAll(YutaniTsfHandle);
+        end;
+        YutaniSf2LastNoteMs := NowMs;
+      end;
+    end;
+    if Keep <> Length(YutaniSf2Active) then
+      SetLength(YutaniSf2Active, Keep);
+  end;
+  { 2. due queue events, oldest first (the queue stays chronological: every
+    schedule call appends at the monotonic sequencer cursor). }
+  while (Length(YutaniSeqQueue) > 0) and (YutaniSeqQueue[0].StartAtMs <= NowMs) do
+  begin
+    E := YutaniSeqQueue[0];
+    if Length(YutaniSeqQueue) > 1 then
+      { Shift left; dst < src for a left shift, so the plain Move is safe. }
+      Move(YutaniSeqQueue[1], YutaniSeqQueue[0], (Length(YutaniSeqQueue) - 1) * SizeOf(TYutaniSeqEvent))
+    else
+      SetLength(YutaniSeqQueue, 0);
+    case E.Kind of
+      seqSf2Note:
+        begin
+          if YutaniTsfHandle <> nil then
+          begin
+            { Per-note preset through the channel API; the preset-index
+              note-on is the fallback for DLLs without channel exports. }
+            if Assigned(YutaniTsfChannelSetPreset) then
+              YutaniTsfChannelSetPreset(YutaniTsfHandle, E.Channel, E.Preset, 0);
+            if Assigned(YutaniTsfChannelNoteOn) then
+              YutaniTsfChannelNoteOn(YutaniTsfHandle, E.Channel, E.Note, E.Velocity)
+            else if Assigned(YutaniTsfNoteOn) then
+              YutaniTsfNoteOn(YutaniTsfHandle, E.Preset, E.Note, E.Velocity);
+            SetLength(YutaniSf2Active, Length(YutaniSf2Active) + 1);
+            Active.Channel := E.Channel;
+            Active.Note := E.Note;
+            Active.NoteOffAtMs := NowMs + UInt64(E.DurMs);
+            YutaniSf2Active[High(YutaniSf2Active)] := Active;
+          end;
+          YutaniSf2LastNoteMs := NowMs;
+        end;
+      seqSedaiVoice, seqSedaiNote:
+        begin
+          { End running voices BEFORE each new trigger so nothing overlaps. }
+          if Assigned(YutaniSedaiStopAll) then
+            YutaniSedaiStopAll;
+          if E.Kind = seqSedaiNote then
+          begin
+            if Assigned(YutaniSedaiPlayNote) then
+              YutaniSedaiPlayNote(0, Single(E.Freq), E.DurMs, E.Amplitude, nil);
+          end
+          else
+            case E.SedaiKind of
+              skBeep:
+                if Assigned(YutaniSedaiPlayNote) then
+                  YutaniSedaiPlayNote(0, Single(E.Freq), E.DurMs, 0.35, nil);
+              skBell:
+                if Assigned(YutaniSedaiPlayFMBell) then
+                  YutaniSedaiPlayFMBell(Single(E.Freq));
+              skEPiano:
+                if Assigned(YutaniSedaiPlayEPiano) then
+                  YutaniSedaiPlayEPiano(Single(E.Freq));
+              skSuperSaw:
+                if Assigned(YutaniSedaiPlaySuperSaw) then
+                  YutaniSedaiPlaySuperSaw(Single(E.Freq));
+              skPluck:
+                if Assigned(YutaniSedaiPlayPluck) then
+                  YutaniSedaiPlayPluck(Single(E.Freq));
+            end;
+          YutaniSf2LastNoteMs := NowMs;
+        end;
+      seqSedaiStop:
+        begin
+          { Auto-stop: cuts a sustain voice once its DurationMs elapsed. }
+          if Assigned(YutaniSedaiStopAll) then
+            YutaniSedaiStopAll;
+          YutaniSf2LastNoteMs := NowMs;
+        end;
+    end;
+  end;
+end;
+
+{ Opens the waveOut float32/stereo/44100 stream (TWaveHdr[0..1] double
+  buffering) and starts the PERSISTENT sequencer / render thread - the
+  Yutani.Audio engine's FAudioThread concept, integrated here: the loop
+  fires the event queue, renders tsf_render_float chunks into the ping-pong
+  buffers (waveOutWrite), paces itself chunk-accurately, wakes early for
+  scheduled events and parks itself (~50 ms polling) after ~5 s without an
+  active note. Kept alive for the whole process; YutaniTsfStopStream joins
+  it. No-op when already running. Caller holds YutaniSynthLock. }
 procedure YutaniTsfStartStream;
 var
   Fmt: TWaveFormatEx;
 begin
-  if YutaniTsfWaveOut <> 0 then
+  if YutaniTsfThread <> nil then
     Exit;
-  if (YutaniTsfHandle = nil) and (YutaniTsfEnsureLoaded = nil) then
-    Exit;
-  FillChar(Fmt, SizeOf(Fmt), 0);
-  Fmt.wFormatTag := WAVE_FORMAT_IEEE_FLOAT_LOCAL;
-  Fmt.nChannels := 2;
-  Fmt.nSamplesPerSec := 44100;
-  Fmt.wBitsPerSample := 32;
-  Fmt.nBlockAlign := (Fmt.nChannels * Fmt.wBitsPerSample) div 8;
-  Fmt.nAvgBytesPerSec := Fmt.nSamplesPerSec * Fmt.nBlockAlign;
-  if waveOutOpen(@YutaniTsfWaveOut, WAVE_MAPPER, @Fmt, 0, 0, CALLBACK_NULL) <> MMSYSERR_NOERROR then
+  if YutaniTsfWaveOut = 0 then
   begin
-    YutaniTsfWaveOut := 0;
-    Exit;
+    FillChar(Fmt, SizeOf(Fmt), 0);
+    Fmt.wFormatTag := WAVE_FORMAT_IEEE_FLOAT_LOCAL;
+    Fmt.nChannels := 2;
+    Fmt.nSamplesPerSec := 44100;
+    Fmt.wBitsPerSample := 32;
+    Fmt.nBlockAlign := (Fmt.nChannels * Fmt.wBitsPerSample) div 8;
+    Fmt.nAvgBytesPerSec := Fmt.nSamplesPerSec * Fmt.nBlockAlign;
+    if waveOutOpen(@YutaniTsfWaveOut, WAVE_MAPPER, @Fmt, 0, 0, CALLBACK_NULL) <> MMSYSERR_NOERROR then
+    begin
+      { No waveOut device: the sequencer still runs (sedai voices have
+        their own audio path inside sedaiaudio.dll) - only sf2 notes stay
+        silent. }
+      YutaniTsfWaveOut := 0;
+    end
+    else
+    begin
+      GetMem(YutaniTsfBuffer, SYNTH_TSF_CHUNK_BYTES * 2);
+      FillChar(YutaniTsfBuffer^, SYNTH_TSF_CHUNK_BYTES * 2, 0);
+      FillChar(YutaniTsfHdr[0], SizeOf(TWaveHdr), 0);
+      YutaniTsfHdr[0].lpData := PAnsiChar(YutaniTsfBuffer);
+      YutaniTsfHdr[0].dwBufferLength := SYNTH_TSF_CHUNK_BYTES;
+      waveOutPrepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[0], SizeOf(TWaveHdr));
+      FillChar(YutaniTsfHdr[1], SizeOf(TWaveHdr), 0);
+      YutaniTsfHdr[1].lpData := PAnsiChar(YutaniTsfBuffer) + SYNTH_TSF_CHUNK_BYTES;
+      YutaniTsfHdr[1].dwBufferLength := SYNTH_TSF_CHUNK_BYTES;
+      waveOutPrepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[1], SizeOf(TWaveHdr));
+      timeBeginPeriod(1);
+    end;
   end;
-  GetMem(YutaniTsfBuffer, SYNTH_TSF_CHUNK_BYTES * 2);
-  FillChar(YutaniTsfBuffer^, SYNTH_TSF_CHUNK_BYTES * 2, 0);
-  FillChar(YutaniTsfHdr[0], SizeOf(TWaveHdr), 0);
-  YutaniTsfHdr[0].lpData := PAnsiChar(YutaniTsfBuffer);
-  YutaniTsfHdr[0].dwBufferLength := SYNTH_TSF_CHUNK_BYTES;
-  waveOutPrepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[0], SizeOf(TWaveHdr));
-  FillChar(YutaniTsfHdr[1], SizeOf(TWaveHdr), 0);
-  YutaniTsfHdr[1].lpData := PAnsiChar(YutaniTsfBuffer) + SYNTH_TSF_CHUNK_BYTES;
-  YutaniTsfHdr[1].dwBufferLength := SYNTH_TSF_CHUNK_BYTES;
-  waveOutPrepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[1], SizeOf(TWaveHdr));
   YutaniTsfPlaying := True;
-  timeBeginPeriod(1);
   YutaniTsfThread := TThread.CreateAnonymousThread(
     procedure
     var
       BufIndex: Integer;
+      H: Pointer;
+      Idle: Boolean;
+      NowMs, NextChunkMs, WakeMs, NextEventMs: UInt64;
     begin
       BufIndex := 0;
-      while YutaniTsfPlaying and (YutaniTsfHandle <> nil) do
+      NextChunkMs := GetTickCount64 + SYNTH_TSF_CHUNK_MS;
+      while YutaniTsfPlaying do
       begin
-        { Render one 0.5 s chunk interleaved stereo and queue it. The pace
-          (480 ms for a 500 ms chunk) keeps exactly one buffer queued
-          ahead: while chunk N plays, N+1 is already on the device, so the
-          re-queue of N only happens after the driver released it - the
-          ping-pong never hits a WAVERR_STILLPLAYING re-queue, and the
-          20 ms headroom keeps the stream gap-free. }
-        YutaniTsfRenderFloat(YutaniTsfHandle, PSingle(YutaniTsfHdr[BufIndex].lpData), SYNTH_TSF_FRAMES, 0);
-        waveOutWrite(YutaniTsfWaveOut, @YutaniTsfHdr[BufIndex], SizeOf(TWaveHdr));
-        BufIndex := BufIndex xor 1;
-        Sleep(480);
+        { --- 1. SEQUENCER TICK: fire due note-ons, auto note-offs and
+          scheduled stops under the lock, then snapshot the render state. }
+        TMonitor.Enter(YutaniSynthLock);
+        try
+          YutaniSeqProcessDue;
+          H := YutaniTsfHandle;
+          Idle := (Length(YutaniSeqQueue) = 0) and (Length(YutaniSf2Active) = 0) and
+            (GetTickCount64 > YutaniSf2LastNoteMs + SYNTH_TSF_IDLE_MS);
+          if Length(YutaniSeqQueue) > 0 then
+            NextEventMs := YutaniSeqQueue[0].StartAtMs
+          else
+            NextEventMs := 0;
+        finally
+          TMonitor.Exit(YutaniSynthLock);
+        end;
+        { --- 2. IDLE TIMEOUT: nothing active and nothing scheduled for
+          ~5 s - park the renderer (the last queued chunks ring out) and
+          poll cheaply until the next chime arrives. }
+        if Idle then
+        begin
+          Sleep(50);
+          NextChunkMs := GetTickCount64 + SYNTH_TSF_CHUNK_MS;
+          Continue;
+        end;
+        { --- 3. PACING: sleep until the earlier of the next chunk / next
+          event, so scheduled events fire on time while exactly one buffer
+          stays queued ahead (the other is playing) - the ping-pong never
+          hits a WAVERR_STILLPLAYING re-queue and the stream stays
+          gap-free. }
+        NowMs := GetTickCount64;
+        if NowMs < NextChunkMs then
+        begin
+          WakeMs := NextChunkMs;
+          if (NextEventMs > 0) and (NextEventMs < WakeMs) then
+            WakeMs := NextEventMs;
+          if WakeMs > NowMs + 1 then
+            Sleep(Cardinal(WakeMs - NowMs - 1));
+          Continue;
+        end;
+        { --- 4. RENDER one chunk (interleaved stereo float) and queue it;
+          a font swapped to nil mid-flight renders digital silence for a
+          chunk. }
+        if YutaniTsfWaveOut <> 0 then
+        begin
+          if H <> nil then
+            YutaniTsfRenderFloat(H, PSingle(YutaniTsfHdr[BufIndex].lpData), SYNTH_TSF_FRAMES, 0)
+          else
+            FillChar(YutaniTsfHdr[BufIndex].lpData^, SYNTH_TSF_CHUNK_BYTES, 0);
+          waveOutWrite(YutaniTsfWaveOut, @YutaniTsfHdr[BufIndex], SizeOf(TWaveHdr));
+          BufIndex := BufIndex xor 1; // Ping-Pong
+        end;
+        NextChunkMs := NextChunkMs + SYNTH_TSF_CHUNK_MS;
+        if NextChunkMs <= GetTickCount64 then
+          NextChunkMs := GetTickCount64 + SYNTH_TSF_CHUNK_MS; // fell behind: re-anchor
       end;
+      { Thread exit: return everything still queued to the app so the
+        teardown's UnprepareHeader calls succeed. }
       if YutaniTsfWaveOut <> 0 then
         waveOutReset(YutaniTsfWaveOut);
     end);
@@ -466,13 +798,21 @@ begin
 end;
 
 { Tears the tsf stream down (render thread join, waveOut close, buffers freed).
-  Caller holds YutaniSynthLock - and NOTE: the lock stays held during the
-  thread join, which is safe because the render thread never takes the lock
-  (it only touches the stream state fields, whose writes happen between chunks
-  under the same lock discipline). }
+  MANAGES ITS OWN LOCKING - callers must NOT hold YutaniSynthLock across this
+  call: the render loop takes the lock every iteration (sequencer tick), so
+  a WaitFor under the lock would deadlock. Step 1 parks the thread under the
+  lock, step 2 joins it OUTSIDE the lock, step 3 closes the device after the
+  thread is provably dead. }
 procedure YutaniTsfStopStream;
 begin
-  YutaniTsfPlaying := False;
+  TMonitor.Enter(YutaniSynthLock);
+  try
+    YutaniTsfPlaying := False;
+    SetLength(YutaniSeqQueue, 0);
+    SetLength(YutaniSf2Active, 0);
+  finally
+    TMonitor.Exit(YutaniSynthLock);
+  end;
   if YutaniTsfThread <> nil then
   begin
     YutaniTsfThread.WaitFor;
@@ -480,6 +820,9 @@ begin
   end;
   if YutaniTsfWaveOut <> 0 then
   begin
+    { waveOutReset first: it returns any still-queued buffer to the app so
+      the UnprepareHeader calls below succeed on every exit path. }
+    waveOutReset(YutaniTsfWaveOut);
     waveOutUnprepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[0], SizeOf(TWaveHdr));
     waveOutUnprepareHeader(YutaniTsfWaveOut, @YutaniTsfHdr[1], SizeOf(TWaveHdr));
     waveOutClose(YutaniTsfWaveOut);
@@ -573,10 +916,15 @@ begin
   end;
 
   FreeAndNil(FStt);
-  {   - synth & SoundFont tools: stop the optional waveOut stream before the
-    pipeline dies so the render thread is joined on the main thread (the
-    anonymous thread references the process-global tsf state, not Self). }
+  {   - synth & SoundFont tools: cut both engines first, then tear the
+    optional waveOut stream down (render thread join + device close) so
+    nothing outlives the pipeline - the anonymous thread references the
+    process-global tsf state, not Self. YutaniTsfStopStream manages its own
+    locking (never hold YutaniSynthLock across its WaitFor: the render loop
+    needs the lock every iteration). }
   SynthStopAll;
+  if (YutaniTsfThread <> nil) or (YutaniTsfWaveOut <> 0) then
+    YutaniTsfStopStream;
   inherited;
 end;
 
@@ -946,87 +1294,120 @@ end;
 
 { ----   - optional synth & SoundFont tools -------------------------------- }
 
-procedure TYutaniVoicePipeline.SynthPlay(AKind: TYutaniSynthKind);
+procedure TYutaniVoicePipeline.SynthPlay(AKind: TYutaniSynthKind; ADurationMs: Integer; ANote: Integer);
 const
   { Musical defaults per tool (Hz): the classic alert beep, a bright bell, a
     warm e-piano chord root, the supersaw lead and the low pluck root - the
     same register choices the SedaiAudioSample demo buttons use. }
   FREQS: array[skBeep..skPluck] of Single = (1046.5, 880.0, 440.0, 440.0, 220.0);
+var
+  E: TYutaniSeqEvent;
 begin
+  { [synth:<kind>[:<note>][:<duration_ms>]]: SCHEDULES the sedai voice on
+    the sequencer - ANote >= 0 picks the pitch by MIDI note (converted to
+    Hz via 440 * 2^((note-69)/12)), -1 keeps the kind's default register.
+    An auto-stop cuts the voice after ADurationMs (bell / e-piano /
+    supersaw / pluck have no note-off of their own - without it they ring
+    forever, the Dauerton bug), running voices end before every new
+    trigger, and back-to-back tags chain into a melody. }
   TMonitor.Enter(YutaniSynthLock);
   try
     if YutaniSedaiReady then
-      case AKind of
-        skBeep:
-          if Assigned(YutaniSedaiPlayNote) then
-          begin
-            YutaniSedaiPlayNote(0, FREQS[skBeep], 180, 0.35, nil);
-          end;
-        skBell:
-          if Assigned(YutaniSedaiPlayFMBell) then
-          begin
-            YutaniSedaiPlayFMBell(FREQS[skBell]);
-          end;
-        skEPiano:
-          if Assigned(YutaniSedaiPlayEPiano) then
-          begin
-            YutaniSedaiPlayEPiano(FREQS[skEPiano]);
-          end;
-        skSuperSaw:
-          if Assigned(YutaniSedaiPlaySuperSaw) then
-          begin
-            YutaniSedaiPlaySuperSaw(FREQS[skSuperSaw]);
-          end;
-        skPluck:
-          if Assigned(YutaniSedaiPlayPluck) then
-          begin
-            YutaniSedaiPlayPluck(FREQS[skPluck]);
-          end;
-      end;
+    begin
+      FillChar(E, SizeOf(E), 0);
+      E.Kind := seqSedaiVoice;
+      E.SedaiKind := AKind;
+      E.DurMs := EnsureRange(ADurationMs, SYNTH_DUR_MIN, SYNTH_DUR_MAX);
+      if ANote >= 0 then
+        E.Freq := 440.0 * Power(2.0, (EnsureRange(ANote, SYNTH_NOTE_MIN, SYNTH_NOTE_MAX) - 69) / 12.0)
+      else
+        E.Freq := FREQS[AKind];
+      YutaniSeqAddSedai(E);
+      YutaniTsfStartStream;
+    end;
   finally
     TMonitor.Exit(YutaniSynthLock);
   end;
 end;
 
-procedure TYutaniVoicePipeline.SynthPlayNote(ANote: Integer);
+procedure TYutaniVoicePipeline.SynthPlayNote(ANote: Integer; ADurationMs: Integer);
 var
-  Freq: Double;
-  N: Integer;
+  E: TYutaniSeqEvent;
 begin
-  { [synth:midi:<note>]: clamps the note (0..127) and plays it through the
-    sedai PlayNote helper (0.45 s, amplitude 0.4) - the audible chime the AI
-    asks for when it wants a specific pitch. }
-  N := EnsureRange(ANote, SYNTH_NOTE_MIN, SYNTH_NOTE_MAX);
-  Freq := 440.0 * Power(2.0, (N - 69) / 12.0);
+  { [synth:midi:<note>[:<duration_ms>]]: clamps the note (0..127), converts
+    it to a frequency and schedules sedai's PlayNote helper (amplitude 0.4,
+    its native duration ADurationMs plus the auto-stop backstop). }
   TMonitor.Enter(YutaniSynthLock);
   try
     if YutaniSedaiReady and Assigned(YutaniSedaiPlayNote) then
     begin
-      YutaniSedaiPlayNote(0, Single(Freq), 450, 0.4, nil);
+      FillChar(E, SizeOf(E), 0);
+      E.Kind := seqSedaiNote;
+      E.Note := EnsureRange(ANote, SYNTH_NOTE_MIN, SYNTH_NOTE_MAX);
+      E.Freq := 440.0 * Power(2.0, (E.Note - 69) / 12.0);
+      E.Amplitude := 0.4;
+      E.DurMs := EnsureRange(ADurationMs, SYNTH_DUR_MIN, SYNTH_DUR_MAX);
+      YutaniSeqAddSedai(E);
+      YutaniTsfStartStream;
     end;
   finally
     TMonitor.Exit(YutaniSynthLock);
   end;
 end;
 
-procedure TYutaniVoicePipeline.SynthPlaySf2(const APresetName: string; ANote: Integer);
+procedure TYutaniVoicePipeline.SynthPlaySf2(const ASf2Path: string; ANote: Integer; ADurationMs: Integer; APreset: Integer; AVelocity: Single);
 var
-  Sf2: Pointer;
+  E: TYutaniSeqEvent;
 begin
-  { SoundFont path: ensure DLL + soundfont.sf2 loaded, start the waveOut
-    stream, then note-on preset 0 (the first preset of the bank - preset
-    NAMES are not addressable through the resolved export set, so the first
-    preset plays; APresetName is accepted for API completeness / logging).
-    A nil handle (no .sf2 beside the EXE / DLL missing) is a silent no-op. }
+  { SoundFont note: ASf2Path <> '' switches the .sf2 first (thread-safe,
+    running voices end via tsf_note_off_all, a failed switch keeps the
+    current font); an empty path keeps whatever is loaded and falls back to
+    8bitsf.SF2 beside the EXE. The note rides the sequencer queue with its
+    OWN DurationMs - once that elapsed, the render thread fires
+    tsf_channel_note_off automatically, so sustain presets (organ, strings,
+    8-bit leads) never hang. }
   TMonitor.Enter(YutaniSynthLock);
   try
-    Sf2 := YutaniTsfEnsureLoaded;
-    if Sf2 <> nil then
+    if Trim(ASf2Path) <> '' then
+      YutaniTsfLoadFontLocked(Trim(ASf2Path));
+    if YutaniTsfEnsureLoaded <> nil then
     begin
+      FillChar(E, SizeOf(E), 0);
+      E.Kind := seqSf2Note;
+      E.Channel := 0;
+      E.Note := EnsureRange(ANote, SYNTH_NOTE_MIN, SYNTH_NOTE_MAX);
+      E.Preset := Max(0, APreset);
+      E.Velocity := EnsureRange(AVelocity, 0.05, 1.0);
+      E.DurMs := EnsureRange(ADurationMs, SYNTH_DUR_MIN, SYNTH_DUR_MAX);
+      YutaniSeqAdd(E);
       YutaniTsfStartStream;
-      if YutaniTsfWaveOut <> 0 then
-        YutaniTsfNoteOn(Sf2, 0, EnsureRange(ANote, SYNTH_NOTE_MIN, SYNTH_NOTE_MAX), 1.0);
     end;
+  finally
+    TMonitor.Exit(YutaniSynthLock);
+  end;
+end;
+
+function TYutaniVoicePipeline.LoadSoundfont(const AFilePath: string): Boolean;
+var
+  Sf2Path: string;
+begin
+  { Loads / swaps the .sf2 SoundFont for the [synth:sf2] tags - thread-safe
+    under YutaniSynthLock (running voices end through tsf_note_off_all
+    before the old handle closes; the render thread's chunk lock makes the
+    swap invisible to it). An empty / vanished AFilePath falls back to the
+    standard 8bitsf.SF2 beside the EXE; the result reports whether a font
+    is LIVE afterwards (missing DLL / unreadable file = False). }
+  Sf2Path := Trim(AFilePath);
+  if (Sf2Path <> '') and (not FileExists(Sf2Path)) then
+    Sf2Path := '';
+  if Sf2Path = '' then
+    Sf2Path := ExtractFilePath(ParamStr(0)) + SYNTH_TSF_DEFAULT_FONT;
+  TMonitor.Enter(YutaniSynthLock);
+  try
+    { Remember the requested path either way: EnsureLoaded retries it (with
+      the EXE fallback) on the next chime after a failed load. }
+    YutaniTsfSf2Path := Sf2Path;
+    Result := YutaniTsfLoadFontLocked(Sf2Path);
   finally
     TMonitor.Exit(YutaniSynthLock);
   end;
@@ -1034,18 +1415,22 @@ end;
 
 procedure TYutaniVoicePipeline.SynthStopAll;
 begin
-  { One switch cuts BOTH engines: sedai StopAll (immediate voice cutoff on
-    its own engine) and the tsf stream teardown (thread join + waveOut close).
-    Called from the avatar's StopSpeaking / StopAll so a mid-chime stop is
-    instant. }
+  { One switch cuts BOTH engines instantly: the pending schedule drops,
+    every sedai voice ends (StopAll) and every SoundFont note ends
+    (tsf_note_off_all, active-note list cleared). The waveOut stream itself
+    stays warm - the render thread parks after the idle timeout, so the
+    next chime starts without a device re-open. Called from the avatar's
+    StopSpeaking / StopAll. }
   TMonitor.Enter(YutaniSynthLock);
   try
+    SetLength(YutaniSeqQueue, 0);
+    SetLength(YutaniSf2Active, 0);
     if (YutaniSedaiDll <> 0) and Assigned(YutaniSedaiStopAll) then
     begin
       YutaniSedaiStopAll;
     end;
-    if YutaniTsfWaveOut <> 0 then
-      YutaniTsfStopStream;
+    if (YutaniTsfHandle <> nil) and Assigned(YutaniTsfNoteOffAll) then
+      YutaniTsfNoteOffAll(YutaniTsfHandle);
   finally
     TMonitor.Exit(YutaniSynthLock);
   end;
@@ -1171,15 +1556,19 @@ initialization
 
 finalization
   {   - synth tools: tear the optional tsf stream down FIRST (thread join +
-    waveOut close) while the lock still exists, then drop the lock and the
-    loaded instrument; the DLLs themselves stay loaded until process death -
-    FreeLibrary here would race the RTL's own finalization order. }
+    waveOut close) and only THEN drop the lock and close the loaded
+    instrument. YutaniTsfStopStream manages its own locking - NEVER wrap it
+    in TMonitor.Enter here: its WaitFor would deadlock against the render
+    loop, which needs the lock every iteration (the old persistent-thread
+    design never took the lock inside the loop, the sequencer does). The
+    DLLs themselves stay loaded until process death - FreeLibrary here
+    would race the RTL's own finalization order. }
+  if (YutaniTsfThread <> nil) or (YutaniTsfWaveOut <> 0) then
+    YutaniTsfStopStream;
   if YutaniSynthLock <> nil then
   begin
     TMonitor.Enter(YutaniSynthLock);
     try
-      if YutaniTsfWaveOut <> 0 then
-        YutaniTsfStopStream;
       if YutaniTsfHandle <> nil then
       begin
         YutaniTsfClose(YutaniTsfHandle);

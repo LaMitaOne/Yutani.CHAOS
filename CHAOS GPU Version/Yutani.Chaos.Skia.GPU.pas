@@ -885,6 +885,14 @@ type
     FAllowMrxControl: Boolean;
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
+    {   - configured .sf2 SoundFont behind the [synth:sf2] tags (ai.ini
+      [Tools] SoundFontPath, set by the panel's Load SF2 button / the
+      startup load): stored here so the pick survives pipeline rebuilds -
+      the property setter forwards it to the live pipeline's LoadSoundfont
+      (which falls back to 8bitsf.SF2 beside the EXE for invalid paths),
+      and SetupVoicePipeline re-applies it right after a pipeline build.
+      Empty = the pipeline's own default font. }
+    FSynthSoundFontPath: string;
     { Two INDEPENDENT voice toggles (one master switch was too coarse):
       TTS = ma_engine + PiperTTS only, STT = capture device + Vosk only.
       Both off keep the pipeline away entirely - pure text chat. }
@@ -1414,10 +1422,17 @@ type
     function WakeWordInText(const AText, AWords: string): Boolean;
     function PassesWakeWordGate(const AText: string): Boolean;
     {   - dispatcher for the [synth:*] audio-tool family (see the pipeline's
-      SynthPlay* methods): routes the already-split argument into the right
-      chime, notes the call in the log and no-ops on missing DLLs. Called
-      from HandleAICommandTag only. }
+      SynthPlay* methods): routes the already-split argument - optionally
+      parameterized as [synth:<kind>:<note>:<duration_ms>:<preset>] - into
+      the right chime, notes the call in the log and no-ops on missing DLLs.
+      Several tags in one answer chain into a melody on the pipeline's
+      sequencer. Called from HandleAICommandTag only. }
     procedure HandleSynthCommandTag(const AArg: string);
+    {   - stores the .sf2 SoundFont pick and forwards it to the live
+      pipeline's LoadSoundfont (thread-safe; falls back to 8bitsf.SF2 beside
+      the EXE when the path is invalid); a later pipeline build re-applies
+      the stored value in SetupVoicePipeline. See FSynthSoundFontPath. }
+    procedure SetSynthSoundFontPath(const AValue: string);
     {   - Webcam vision trigger detection ("schau mich an", "guck mich an",
       "sieh mich an", "look at me", "who am i", "wie sehe ich aus", ...):
       True for chat / voice turns that want the user SEEN. AskAI routes
@@ -1511,6 +1526,11 @@ type
     property AllowMrxControl: Boolean read FAllowMrxControl write FAllowMrxControl default True;
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write FAllowSedaiAudio default True;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write FAllowTinySoundFont default True;
+    {   - the .sf2 SoundFont behind the [synth:sf2] tags (see FSynthSoundFontPath
+      above): writes forward to the live pipeline's LoadSoundfont immediately;
+      while no pipeline exists the value rides along and SetupVoicePipeline
+      applies it after the build. Empty = the pipeline's own default font. }
+    property SynthSoundFontPath: string read FSynthSoundFontPath write SetSynthSoundFontPath;
     {   - Paket B - the subsumption stack (Layer 0-2 system senses).
       Read-only for the host: polling happens automatically inside
       RenderEffect; the host may call BuildAiContextSnapshot / read the
@@ -2078,7 +2098,7 @@ const
 '  if (innerCore) return;'#10 + '  vec3 pos = vec3(P[idx].px, P[idx].py, P[idx].pz);'#10 + '  vec3 tgt = vec3(P[idx].tx, P[idx].ty, P[idx].tz);'#10 + '  if (uState == 0 && tgt.y > uBuildScanY) return;'#10 + '  float viewZ = 0.0;'#10 + '  vec2 p2 = project3DDepth(pos, viewZ);'#10 + '  vec2 center = vec2(p2.x + uResolution.x * 0.5, p2.y + uResolution.y * 0.5);'#10 + '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  ivec2 basePx = ivec2(round(center));'#10 + '  if (basePx.x < -8 || basePx.x >= resX + 8 || basePx.y < -8 || basePx.y >= resY + 8) return;'#10 + '  uint depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 +
     // Biomech scales: a deterministic index-based layer step on the depth key
     // makes overlapping discs resolve shingle-like (front layer wins).
-  '  if (uHoloStyle == 7 && !isEye) {'#10 + '    uint scaleLayer = (idx * 7u) % 3u;'#10 + '    depthU32 += scaleLayer * 22u;'#10 + '  }'#10 + '  if (isEye) {'#10 + '    depthU32 += 400u;'#10 + '    for (int dy = -1; dy <= 1; ++dy) {'#10 + '      for (int dx = -1; dx <= 1; ++dx) {'#10 + '        ivec2 px = basePx + ivec2(dx, dy);'#10 + '        if (px.x >= 0 && px.x < resX && px.y >= 0 && px.y < resY) {'#10 + '          atomicMin(uDepth[px.y * resX + px.x], depthU32);'#10 + '        }'#10 + '      }'#10 + '    }'#10 + '  } else {'#10 + '    for (int dy = -3; dy <= 3; ++dy) {'#10 + '      for (int dx = -3; dx <= 3; ++dx) {'#10 + '        if (dx * dx + dy * dy > 10) continue;'#10 +
+  '  if (uHoloStyle == 7 && !isEye) {'#10 + '    uint scaleLayer = (idx * 7u) % 3u;'#10 + '    depthU32 += scaleLayer * 22u;'#10 + '  }'#10 + '  if (isEye) {'#10 + '    depthU32 += 80u;'#10 + '    for (int dy = -1; dy <= 1; ++dy) {'#10 + '      for (int dx = -1; dx <= 1; ++dx) {'#10 + '        ivec2 px = basePx + ivec2(dx, dy);'#10 + '        if (px.x >= 0 && px.x < resX && px.y >= 0 && px.y < resY) {'#10 + '          atomicMin(uDepth[px.y * resX + px.x], depthU32);'#10 + '        }'#10 + '      }'#10 + '    }'#10 + '  } else {'#10 + '    for (int dy = -3; dy <= 3; ++dy) {'#10 + '      for (int dx = -3; dx <= 3; ++dx) {'#10 + '        if (dx * dx + dy * dy > 10) continue;'#10 +
 '        ivec2 px = basePx + ivec2(dx, dy);'#10 + '        if (px.x >= 0 && px.x < resX && px.y >= 0 && px.y < resY) {'#10 + '          atomicMin(uDepth[px.y * resX + px.x], depthU32);'#10 + '        }'#10 + '      }'#10 + '    }'#10 + '  }'#10 +
 '}';
   HOLO_PARTICLE_SRC: AnsiString =
@@ -2254,7 +2274,10 @@ const
     // uEyeAlpha carries the per-style preset's eye alpha; the usual
     // fade-out factors below it (state machine, fall, blink dim) reduce
     // visibility further, so eyes vanish with the avatar, never before.
-    '  float eyeAlpha = uEyeAlpha;'#10 + '  if (uState == 0) eyeAlpha *= smoothstep(uBuildScanY + 60.0, uBuildScanY - 30.0, pos.y);'#10 + '  if (uState == 2) eyeAlpha *= smoothstep(uDespawnScanY - 40.0, uDespawnScanY + 30.0, pos.y);'#10 + '  if (falling) eyeAlpha *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + '  if (isEye) eyeAlpha *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye && eyeAlpha <= 0.004) return;'#10 + '  ivec2 basePx = ivec2(round(center));'#10 +
+    // Solid Iris (activeEyeStyle == 2) skips the blink dim here: it blinks
+    // via col.rgb darkening in the eye-style dispatch below, so the opaque
+    // solid-styles splat keeps full coverage while the eye closes.
+    '  float eyeAlpha = uEyeAlpha;'#10 + '  if (uState == 0) eyeAlpha *= smoothstep(uBuildScanY + 60.0, uBuildScanY - 30.0, pos.y);'#10 + '  if (uState == 2) eyeAlpha *= smoothstep(uDespawnScanY - 40.0, uDespawnScanY + 30.0, pos.y);'#10 + '  if (falling) eyeAlpha *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + '  if (isEye && activeEyeStyle != 2) eyeAlpha *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye && eyeAlpha <= 0.004) return;'#10 + '  ivec2 basePx = ivec2(round(center));'#10 +
     '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  uint depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 2400u;'#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
     // Rim light from the surface normal; facing fades the body, rim highlights edges.
     '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
@@ -2278,7 +2301,8 @@ const
     // surface, while eyes keep their crisp particle size so pupil and iris
     // detail stays sharp. The eye kernels additionally shrink hard so the
     // eye glow cannot bleed out over the eyelids onto the skin.
-    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && isEye) { glowRadius *= 0.45; ir = min(ir, 2); }'#10 + '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
+    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && isEye) { glowRadius *= 0.45; ir = min(ir, 2); }'#10 +
+    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
         // Base colour shared by every style: $FE marks a per-part/core tint, $FF
     // marks photo vertex colours, and $FD in colPacked marks a .glb texture/material sample.
     '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 +
@@ -2348,16 +2372,29 @@ const
     // style keeps its native eye treatment while following; they sit after
     // the glitch strobe (a spike cannot resurrect hidden eyes) and before the
     // shared pulse / uAlpha attenuation below.
-    '  if (isEye && uEyeStyle != 0) {'#10 + '    if (activeEyeStyle == 4) {'#10 + '      return;'#10 + '    } else if (activeEyeStyle == 1) {'#10 + '      col.rgb = mix(col.rgb, uAccentColor.rgb, 0.55);'#10 + '      baseIntensity = max(baseIntensity, 1.15 * uEyeBrightness * mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0)));'#10 + '    } else if (activeEyeStyle == 2) {'#10 + '      vec3 irisBase = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      float eyeEdge = smoothstep(0.18, 0.65, max(N.z, 0.0));'#10 +
-    '      float irisSpec = pow(max(N.z, 0.0), 22.0);'#10 + '      col.rgb = irisBase * (0.25 + 0.65 * eyeEdge) + vec3(0.9, 0.95, 1.0) * irisSpec * 0.32;'#10 + '      baseIntensity = (0.22 + 0.78 * eyeEdge) * uEyeBrightness * mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 +
-'    } else if (activeEyeStyle == 3) {'#10 + '      vec2 eyeLocal = (center - vec2(uResolution.x * 0.5, uResolution.y * 0.5)) / max(uResolution.y * 0.18, 1.0);'#10 + '      float ringR = length(eyeLocal);'#10 + '      float scanRing = smoothstep(0.55, 0.62, ringR) * (1.0 - smoothstep(0.72, 0.80, ringR));'#10 + '      float sweep = 0.5 + 0.5 * sin(uTime * 3.2 - ringR * 9.0);'#10 + '      col.rgb = mix(col.rgb, uAccentColor.rgb, scanRing * 0.85);'#10 + '      baseIntensity = max(baseIntensity, 0.55 + scanRing * (0.65 + 0.35 * sweep));'#10 + '    }'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
+    '  if (isEye && uEyeStyle != 0) {'#10 + '    if (activeEyeStyle == 4) {'#10 + '      return;'#10 + '    } else if (activeEyeStyle == 1) {'#10 + '      col.rgb = mix(col.rgb, uAccentColor.rgb, 0.55);'#10 + '      baseIntensity = max(baseIntensity, 1.15 * uEyeBrightness * mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0)));'#10 +
+     '    } else if (activeEyeStyle == 2) {'#10 + '      vec3 irisBase = (texel.a > 0.5) ? texel.rgb : col.rgb;'#10 + '      float eyeEdge = smoothstep(0.18, 0.65, max(N.z, 0.0));'#10 +
+    '      float irisSpec = pow(max(N.z, 0.0), 22.0);'#10 + '      col.rgb = irisBase * (0.25 + 0.65 * eyeEdge) + vec3(0.9, 0.95, 1.0) * irisSpec * 0.32;'#10 +
+    // Solid Iris blinks by darkening col.rgb instead of cutting eyeAlpha,
+    // so the opaque solid-styles splat below keeps full coverage and a
+    // closing eye reads as a dark lid rather than a see-through iris.
+    '      col.rgb *= mix(0.08, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '      baseIntensity = (0.22 + 0.78 * eyeEdge) * uEyeBrightness * mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 +
+    '    } else if (activeEyeStyle == 3) {'#10 + '      float frontMask = smoothstep(0.0, 0.25, normal.z);'#10 + '      float ringR = length(normal.xy);'#10 + '      float ang = atan(normal.y, normal.x);'#10 + '      float seg = 0.65 + 0.35 * sin(ang * 6.0 + uTime * 2.5);'#10 + '      float outerRing = smoothstep(0.26, 0.32, ringR) * (1.0 - smoothstep(0.42, 0.48, ringR));'#10 + '      float innerDot = 1.0 - smoothstep(0.08, 0.14, ringR);'#10 + '      float ringMask = clamp((outerRing * seg + innerDot) * frontMask, 0.0, 1.0);'#10 + '      col.rgb = mix(vec3(0.03, 0.05, 0.08), uEyeColor.rgb * 1.35, ringMask);'#10 + '      baseIntensity = mix(0.18, 1.35 * uEyeBrightness, ringMask);'#10 + '    }'#10 + '  }'#10 + ''#10 + '  baseIntensity *= pulse * uAlpha;'#10 +
     // Touch brightness modulation (Glow / Ripple).
-  '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 + '  depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 400u;'#10 +
+  '  baseIntensity *= 1.0 + 1.4 * touchGlow + 0.35 * touchRippleGlow;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 + '  depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 80u;'#10 +
     // Biomech scales: the splat key repeats the pass-1 layer offset so the
     // shingle winner resolves identically in both passes.
   '  if (uHoloStyle == 7 && !isEye) depthU32 += ((idx * 7u) % 3u) * 22u;'#10 + '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 + '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 + '  vec4 src = vec4(0.0);'#10 + '  vec4 dst = vec4(0.0);'#10 + '  float outA = 0.0;'#10 + '  vec3 outRGB = vec3(0.0);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 +
-  '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = 0.0;'#10 + '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) {'#10 + '        if (baseIntensity <= 0.01) continue;'#10 + '        uint frontDepth = uDepth[px.y * resX + px.x];'#10 + '        if (isEye) {'#10 + '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 16u) continue;'#10 +
-'          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 + '          dst = imageLoad(uOutput, px);'#10 + '          outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '          outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '        } else {'#10 + '          if (frontDepth == 0u || frontDepth == 4294967295u || depthU32 > frontDepth + 12u) continue;'#10 + '          float splatCov = smoothstep(0.01, 0.25, core);'#10 + '          vec2 uv = vec2(0.0);'#10 + '          float r = 1.0;'#10 +
+  '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = 0.0;'#10 + '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) {'#10 + '        if (baseIntensity <= 0.01) continue;'#10 + '        uint frontDepth = uDepth[px.y * resX + px.x];'#10 + '        if (isEye) {'#10 + '          if (activeEyeStyle == 2 || activeEyeStyle == 3) {'#10 + '            if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 1600u) continue;'#10 +
+    // Solid Iris splats opaquely in the solid styles: the depth check
+    // tolerates +120u so an outer cornea shell cannot clip away the iris /
+    // pupil shell behind it, the coverage goes straight from splatCov to
+    // alpha (uAlpha only - a blink darkens col.rgb above instead of
+    // thinning the splat), the colour keeps a vec3(0.025) floor so black
+    // pupils stay faintly visible, and the blend is a premultiplied
+    // alpha-over. Every other eye style keeps the existing path below.
+    '            float splatCov = smoothstep(0.01, 0.22, core);'#10 + '            a = clamp(splatCov * uAlpha, 0.0, 1.0);'#10 + '            if (a <= 0.004) continue;'#10 + '            src = vec4(clamp(max(col.rgb * uEyeBrightness + vec3(0.28, 0.34, 0.42) * max(uEyeBrightness - 1.0, 0.0), vec3(0.025)), 0.0, 1.0) * a, a);'#10 + '            dst = imageLoad(uOutput, px);'#10 + '            outA = clamp(dst.a + src.a * (1.0 - dst.a), 0.0, 1.0);'#10 + '            outRGB = clamp(dst.rgb + src.rgb * (1.0 - dst.a), 0.0, outA);'#10 + '          } else {'#10 +
+    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 16u) continue;'#10 + '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 + '          dst = imageLoad(uOutput, px);'#10 + '          outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '          outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '          }'#10 + '        } else {'#10 + '          if (frontDepth == 0u || frontDepth == 4294967295u || depthU32 > frontDepth + 12u) continue;'#10 + '          float splatCov = smoothstep(0.01, 0.25, core);'#10 + '          vec2 uv = vec2(0.0);'#10 + '          float r = 1.0;'#10 +
     // Biomech scale plates span the full glow disc so the dark plate rim
     // stays inside the drawn scale; uv is the local disc coordinate (-1..1).
   '          if (uHoloStyle == 7 && !innerCore) {'#10 + '            uv = d2v / max(glowRadius, 0.0001);'#10 + '            r = length(uv);'#10 + '            splatCov = 1.0 - smoothstep(0.92, 0.995, r);'#10 + '          }'#10 + '          a = clamp(splatCov * min(baseIntensity + 0.75, 1.0), 0.0, 1.0);'#10 + '          if (a <= 0.01) continue;'#10 +
@@ -2901,7 +2938,7 @@ begin
     begin
       AppendDebugLog('MRX direct trigger: ' + MrxCmd);
       if SendMrxUdpCommand(MrxCmd) then
-        SpeakVoice('Befehl gesendet.')
+        SpeakVoice('Order transmitted.')
       else
         AppendDebugLog('MRX UDP send failed (WinSock down or unreachable)');
       NotifyActivity;
@@ -3041,9 +3078,11 @@ begin
     is a Stop method in Yutani.Audio.Pipeline called here - its unit is
     not part of this package's scope.
       - the synth & SoundFont tools (YutaniAudioSynth inside the pipeline
-    unit) get their own hard stop here: SynthStopAll cuts every sedai
-    voice AND tears the tsf waveOut stream down, so a Stop press ends
-    chimes as instantly as speech. Safe while no pipeline exists. }
+    unit) get their own hard stop here: SynthStopAll drops the pending
+    chime schedule and cuts every sedai voice AND every SoundFont note
+    (tsf_note_off_all), so a Stop press ends chimes as instantly as speech;
+    the waveOut stream stays warm (the render thread parks itself after
+    its idle timeout). Safe while no pipeline exists. }
   AppendDebugLog('StopSpeaking');
   if FVoicePipeline <> nil then
     FVoicePipeline.Say('');
@@ -3353,6 +3392,23 @@ begin
     end);
 end;
 
+procedure TSkChaos.SetSynthSoundFontPath(const AValue: string);
+begin
+  {   - SF2 pick onto the avatar: ALWAYS store (a later pipeline build
+    re-applies it in SetupVoicePipeline), and forward to the live pipeline
+    when one exists. LoadSoundfont is thread-safe under the pipeline's synth
+    lock and falls back to 8bitsf.SF2 beside the EXE for empty / vanished
+    paths, so a stale ai.ini entry can never break the [synth:sf2] tags. }
+  FSynthSoundFontPath := AValue;
+  if (FVoicePipeline <> nil) and (Trim(AValue) <> '') then
+  begin
+    if FVoicePipeline.LoadSoundfont(AValue) then
+      AppendDebugLog('SoundFont loaded: ' + AValue)
+    else
+      AppendDebugLog('SoundFont load failed (kept previous font): ' + AValue);
+  end;
+end;
+
 procedure TSkChaos.SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
 var
   PiperModel, PiperTokens, PiperEspeak, PiperLexicon: string;
@@ -3435,6 +3491,19 @@ begin
       end
       else
         AppendDebugLog('TTS disabled by toggle (answers as text + gestures)');
+      {   - SF2 SoundFont: apply the configured pick (ai.ini [Tools]
+        SoundFontPath / the panel's Load SF2 button) right after the build,
+        so [synth:sf2] chimes have their instrument from the very first tag
+        on. LoadSoundfont is thread-safe (this may run on the async voice
+        task) and falls back to 8bitsf.SF2 beside the EXE when the stored
+        path is empty or vanished. }
+      if Trim(FSynthSoundFontPath) <> '' then
+      begin
+        if FVoicePipeline.LoadSoundfont(FSynthSoundFontPath) then
+          AppendDebugLog('SoundFont loaded: ' + FSynthSoundFontPath)
+        else
+          AppendDebugLog('SoundFont load failed (kept previous font): ' + FSynthSoundFontPath);
+      end;
     end;
   except
     { A hard audio failure (no microphone / MiniAudio broken) must not take
@@ -4491,7 +4560,7 @@ begin
       { Normalize the protocol word to the canonical upper-case form the
         player expects ('mrplay' from a lower-cased tag -> 'MRPLAY'). }
       if SendMrxUdpCommand(UpperCase(Copy(Arg, 1, 8)) + Copy(Arg, 9, MaxInt)) then
-        SpeakVoice('Befehl gesendet.')
+        SpeakVoice('Order transmitted.')
       else
         AppendDebugLog('MRX UDP send failed (WinSock down or unreachable)');
     end
@@ -4500,9 +4569,12 @@ begin
     Exit;
   end;
   {   - optional synth & SoundFont tools: [synth:beep|bell|epiano|supersaw|
-    pluck|midi:<note>|sf2] fire the corresponding pipeline chime (sedaiaudio
-    DLL when present, .sf2 SoundFont through tinysoundfont.dll for the sf2
-    kind). A missing DLL degrades to a logged no-op - the tag itself stays
+    pluck|midi:<note>|sf2] - each kind optionally parameterized as
+    [synth:<kind>:<note>:<duration_ms>:<preset>] - fire the corresponding
+    pipeline chime (sedaiaudio DLL when present, .sf2 SoundFont through
+    tinysoundfont.dll for the sf2 kind) through the sequencer, which chains
+    several tags into a melody and ends every note after its duration.
+    A missing DLL degrades to a logged no-op - the tag itself stays
     valid, so prompts can teach the model the full set without breaking
     deployments without the DLLs. }
   if LowTag = 'synth' then
@@ -4515,14 +4587,31 @@ end;
 
 procedure TSkChaos.HandleSynthCommandTag(const AArg: string);
 var
-  Note: Integer;
+  Parts: TArray<string>;
+  Kind: string;
+  Note, Duration, Preset: Integer;
+  SedaiKind: TYutaniSynthKind;
 begin
   {   - dispatcher for the [synth:*] family (Arg already split + lower-cased
-    by HandleAICommandTag). Empty argument logs and vanishes; every known
-    kind routes into the pipeline's SynthPlay* wrappers, which lock and
-    no-op safely when the DLLs are absent. Runs on the main thread (the
-    AI client queues the tag there), the pipeline methods handle their own
-    locking - safe against the render thread reading the amplitude. }
+    by HandleAICommandTag). Parameterized layout:
+    [synth:<kind>[:<note>[:<duration_ms>[:<preset>]]]] - every numeric
+    suffix stays optional:
+      * sf2    -> SoundFont note through TinySoundFont: [synth:sf2] plays
+        the default (note 60, 300 ms, preset 0), [synth:sf2:64:250:5] plays
+        note 64 for 250 ms on preset 5. MIDI notes 36..84 sound best,
+        durations 120..1000 ms work well.
+      * bell / epiano / supersaw / pluck / beep -> SedaiAudio voices with an
+        optional MIDI note (converted to Hz inside the pipeline via
+        440 * 2^((note-69)/12)) and duration, e.g. [synth:bell:67:400] or
+        [synth:supersaw:48:600]; without parameters the voice's own musical
+        default register and 450 ms play.
+      * midi   -> sedai PlayNote: [synth:midi:60] / [synth:midi:60:400].
+    Several tags in one answer play one AFTER another (the pipeline's
+    sequencer chains them by their durations), so the AI can play little
+    melodies / jingles. Every malformed number logs and drops the tag;
+    the pipeline methods clamp note / duration / preset themselves. Runs on
+    the main thread (the AI client queues the tag there), the pipeline
+    methods handle their own locking. }
   AppendDebugLog('AI command: synth "' + AArg + '"');
   if (FVoicePipeline = nil) or (AArg = '') then
   begin
@@ -4530,9 +4619,11 @@ begin
       AppendDebugLog('synth tag without a kind - ignored');
     Exit;
   end;
+  Parts := AArg.Split([':']);
+  Kind := Parts[0];
   { Permission gates: sf2 rides the SoundFont tool, every other kind the
     SedaiAudio synthesizer; a disabled tool logs and drops the tag. }
-  if AArg = 'sf2' then
+  if Kind = 'sf2' then
   begin
     if not FAllowTinySoundFont then
     begin
@@ -4545,23 +4636,76 @@ begin
     AppendDebugLog('synth command ignored (SedaiAudio disabled): "' + AArg + '"');
     Exit;
   end;
-  if AArg = 'beep' then
-    FVoicePipeline.SynthPlay(skBeep)
-  else if AArg = 'bell' then
-    FVoicePipeline.SynthPlay(skBell)
-  else if AArg = 'epiano' then
-    FVoicePipeline.SynthPlay(skEPiano)
-  else if AArg = 'supersaw' then
-    FVoicePipeline.SynthPlay(skSuperSaw)
-  else if AArg = 'pluck' then
-    FVoicePipeline.SynthPlay(skPluck)
-  else if AArg = 'sf2' then
-    FVoicePipeline.SynthPlaySf2('', 60)
-  else if Pos('midi:', AArg) = 1 then
+  if Kind = 'sf2' then
   begin
-    { [synth:midi:<note>]: '60' = middle C, 0..127 clamped inside. }
-    if TryStrToInt(Copy(AArg, 6, MaxInt), Note) then
-      FVoicePipeline.SynthPlayNote(Note)
+    { [synth:sf2[:<note>[:<duration_ms>[:<preset>]]]] - the defaults are
+      the pipeline's SynthPlaySf2 signature (60 / 300 / 0). }
+    Note := 60;
+    Duration := 300;
+    Preset := 0;
+    if Length(Parts) >= 2 then
+      if not TryStrToInt(Parts[1], Note) then
+      begin
+        AppendDebugLog('synth sf2: malformed note "' + Copy(Parts[1], 1, 20) + '" - ignored');
+        Exit;
+      end;
+    if Length(Parts) >= 3 then
+      if not TryStrToInt(Parts[2], Duration) then
+      begin
+        AppendDebugLog('synth sf2: malformed duration "' + Copy(Parts[2], 1, 20) + '" - ignored');
+        Exit;
+      end;
+    if Length(Parts) >= 4 then
+      if not TryStrToInt(Parts[3], Preset) then
+      begin
+        AppendDebugLog('synth sf2: malformed preset "' + Copy(Parts[3], 1, 20) + '" - ignored');
+        Exit;
+      end;
+    FVoicePipeline.SynthPlaySf2('', Note, Duration, Preset);
+  end
+  else if (Kind = 'beep') or (Kind = 'bell') or (Kind = 'epiano') or
+    (Kind = 'supersaw') or (Kind = 'pluck') then
+  begin
+    { [synth:<voice>[:<note>[:<duration_ms>]]] - no note = the voice's own
+      default register, no duration = 450 ms (both clamped / converted
+      inside the pipeline). }
+    SedaiKind := skBeep;
+    if Kind = 'bell' then
+      SedaiKind := skBell
+    else if Kind = 'epiano' then
+      SedaiKind := skEPiano
+    else if Kind = 'supersaw' then
+      SedaiKind := skSuperSaw
+    else if Kind = 'pluck' then
+      SedaiKind := skPluck;
+    Note := -1;
+    Duration := 450;
+    if Length(Parts) >= 2 then
+      if not TryStrToInt(Parts[1], Note) then
+      begin
+        AppendDebugLog('synth ' + Kind + ': malformed note "' + Copy(Parts[1], 1, 20) + '" - ignored');
+        Exit;
+      end;
+    if Length(Parts) >= 3 then
+      if not TryStrToInt(Parts[2], Duration) then
+      begin
+        AppendDebugLog('synth ' + Kind + ': malformed duration "' + Copy(Parts[2], 1, 20) + '" - ignored');
+        Exit;
+      end;
+    FVoicePipeline.SynthPlay(SedaiKind, Duration, Note);
+  end
+  else if Kind = 'midi' then
+  begin
+    { [synth:midi:<note>[:<duration_ms>]]: '60' = middle C, 0..127 clamped
+      inside the pipeline; a malformed duration keeps the 450 ms default. }
+    if (Length(Parts) >= 2) and TryStrToInt(Parts[1], Note) then
+    begin
+      Duration := 450;
+      if Length(Parts) >= 3 then
+        if not TryStrToInt(Parts[2], Duration) then
+          Duration := 450;
+      FVoicePipeline.SynthPlayNote(Note, Duration);
+    end
     else
       AppendDebugLog('synth midi: malformed note "' + Copy(AArg, 6, 20) + '" - ignored');
   end
