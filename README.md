@@ -10,8 +10,11 @@ Unlike heavy Electron or game-engine overlays, Yutani C.H.A.O.S. GPU runs native
      
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani.CHAOS)  
      
-      
-<img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/259fb660-3919-4576-8c8f-2a39fddffe42" />
+Holo, Android Circuit with inner brain & Darkmode Style:         
+<img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/259fb660-3919-4576-8c8f-2a39fddffe42" />
+<img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
+<img height="300" alt="Unbenannt" src="https://github.com/user-attachments/assets/1736f58d-ddd0-4b47-87db-cc8ba828329b" />
+    
 
 https://github.com/user-attachments/assets/ea00aa21-54c7-4403-a10e-86d1bb049e98
 
@@ -32,9 +35,6 @@ v0.41: https://youtube.com/shorts/KJQ-Pby8XWk
 v0.4:  https://youtu.be/sGEjN7L1UJA         
     
 ---
-Android Circuit with inner brain & Darkmode Style:    
-<img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/c8d77d6d-e47f-4c69-8baf-b1d659d2362d" />
-<img height="350" alt="Unbenannt" src="https://github.com/user-attachments/assets/ec981457-2b99-4c95-b010-be83cca3d452" />
     
 2 hours in despawned mode:    
     
