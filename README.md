@@ -79,7 +79,8 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
      
 - **Self-Reflection & Embodied Avatar Control:** Giving the AI direct runtime control over its own visual appearance—switching meshes (`angelica.glb`, `cyberhead`, etc.), hologram styles, colors, emotions, and `HeadLook` / `EyeLook` vectors to express context and mood.
 - **Expanded Fullscreen Desktop Overlay Drawing & Writing:** Extending the decoupled `DirtyRect` fullscreen overlay layer so the AI can draw callouts, annotations, arrows, and live desktop hints directly alongside `TAliveHighlighter`.
-- **Mobile Version:** Trying to get it running on...old...phones :D.    
+- **Mobile Version:** Trying to get it running on...old...phones :D.
+- **Future Idea:** We could use this for ultra-low-bandwidth holophony—just take a one-time 3D head scan as a "profile pic" (.glb), render the avatar locally on the receiver's old GPU, and during a call only send voice as text (STT → TTS) plus lightweight eye, mouth, and head tracking data.    
      
 ---     
     
