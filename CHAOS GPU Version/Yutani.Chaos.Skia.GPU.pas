@@ -1,6 +1,6 @@
 ﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
- *  Yutani C.H.A.O.S. Skia GPU v0.52 - Holographic AI Desktop Overlay
+ *  Yutani C.H.A.O.S. Skia GPU v0.53 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
  *  Module : Yutani.Chaos.Skia.GPU
  *  Type   : GPU-Accelerated Holographic AI Interface & Desktop Canvas
@@ -34,14 +34,25 @@
 interface
 
 uses
-  Winapi.Windows, Winapi.ShellAPI, Winapi.WinSock2, System.SysUtils,
-  System.Types, System.Classes, System.Math, System.Math.Vectors, System.UITypes,
+  {$IFDEF MSWINDOWS}
+  Winapi.Windows, Winapi.ShellAPI, Winapi.WinSock2,
+  {$ENDIF}
+  System.SysUtils, System.Types, System.Classes, System.Math, System.Math.Vectors, System.UITypes,
   System.SyncObjs, System.IniFiles, System.IOUtils, System.Generics.Collections,
-  System.Threading, System.StrUtils, System.JSON, FMX.Types, FMX.Controls,
-  FMX.Graphics, FMX.Forms, FMX.Platform.Win, FMX.Skia, System.Skia,
-  uSkiaCustomThreadedBase, uSkiaAliveHighlighter, Yutani.MeshLoader,
-  Yutani.PhotoTo3D, Yutani.AI.Client, Yutani.Audio.Pipeline, Yutani.GPUInfo,
-  Yutani.SystemSenses, Yutani.Webcam;
+  System.Threading, System.StrUtils, System.JSON, System.Diagnostics,
+  FMX.Types, FMX.Controls,
+  FMX.Graphics, FMX.Forms,
+  {$IFDEF MSWINDOWS}
+  FMX.Platform.Win,
+  {$ENDIF}
+  FMX.Skia, System.Skia,
+  uSkiaCustomThreadedBase, Yutani.MeshLoader
+  {$IFDEF MSWINDOWS}
+  , uSkiaAliveHighlighter, Yutani.PhotoTo3D, Yutani.AI.Client,
+  Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam
+  {$ELSE}
+  , Posix.Dlfcn
+  {$ENDIF};
 
 const
   CHAOS_WIDTH = 236;
@@ -51,6 +62,18 @@ const
     pool simply grows; the tier recommendation logic is untouched). }
   PARTICLE_MAX = 2000000;
   DEFAULT_PARTICLE_BUDGET = 250000;
+  {   v0.53 - Mobile particle budget: phones / tablets get a reduced default
+    so the compute dispatch, the SSBO upload and the per-particle splat loop
+    all stay inside the thermal + memory envelope of a GLES 3.1 class GPU.
+    Desktop (WGL) keeps the unchanged 250k default - only the non-Windows
+    builds scale down. }
+  MOBILE_PARTICLE_BUDGET = 120000;
+  { Hard SSBO pool cap for the non-Windows builds: the desktop pool
+    reserves PARTICLE_MAX (2M * 64 B = 128 MB), far too much for a phone
+    heap / GPU allocation. 400k * 64 B = 25.6 MB keeps headroom above the
+    mobile default while staying allocation-friendly. SetParticleBudget
+    clamps writes against this on the non-Windows builds. }
+  MOBILE_PARTICLE_MAX = 400000;
   {   - 64-byte particle stride: the .glb texture upgrade grew the SSBO
     struct by a fourth 16-byte word (color/flags/pad0/pad1 + colPacked/
     pad2/pad3 after the 36 bytes of position/velocity/target floats), so
@@ -68,10 +91,12 @@ const
     per frame because FSkiaImages[0] caches FPixelBuffer. Set to True to
     re-enable the persistent path on drivers known to behave. }
   USE_PERSISTENT_PBO_READBACK = False;
+{$IFDEF MSWINDOWS}
   WGL_CONTEXT_MAJOR_VERSION_ARB = $2091;
   WGL_CONTEXT_MINOR_VERSION_ARB = $2092;
   WGL_CONTEXT_PROFILE_MASK_ARB = $9126;
   WGL_CONTEXT_CORE_PROFILE_BIT_ARB = $00000001;
+{$ENDIF}
   GL_COMPUTE_SHADER = $91B9;
   GL_SHADER_STORAGE_BUFFER = $90D2;
   GL_SHADER_STORAGE_BARRIER_BIT = $00002000;
@@ -101,6 +126,34 @@ const
   GL_MAP_PERSISTENT_BIT = $0040;
   GL_MAP_COHERENT_BIT = $0080;
   GL_DYNAMIC_COPY = $88EA;
+  {   v0.53 - cross-platform additions: FBO-based texture readback (GLES 3.1
+    has no glGetTexImage) and the runtime version probe via glGetString. }
+  GL_RGBA = $1907;
+  GL_VERSION = $1F00;
+  GL_RENDERER = $1F01;
+  GL_FRAMEBUFFER = $8D40;
+  GL_COLOR_ATTACHMENT0 = $8CE0;
+  {$IFNDEF MSWINDOWS}
+  { Headless EGL constants for the Android / Linux offscreen context - the
+    exact recipe uDataSetGLESFilter.pas uses, kept in sync here. }
+  EGL_SURFACE_TYPE = $3033;
+  EGL_PBUFFER_BIT = $0001;
+  EGL_RENDERABLE_TYPE = $3040;
+  EGL_OPENGL_ES3_BIT = $0004;
+  EGL_NONE = $3038;
+  EGL_RED_SIZE = $3024;
+  EGL_GREEN_SIZE = $3025;
+  EGL_BLUE_SIZE = $3026;
+  EGL_ALPHA_SIZE = $3028;
+  EGL_CONTEXT_CLIENT_VERSION = $3098;
+  EGL_CONTEXT_MINOR_VERSION = $30FB;
+  EGL_WIDTH = $3057;
+  EGL_HEIGHT = $3056;
+  EGL_DEFAULT_DISPLAY: Pointer = nil;
+  EGL_NO_SURFACE: Pointer = nil;
+  EGL_NO_CONTEXT: Pointer = nil;
+  {$ENDIF}
+{$IFDEF MSWINDOWS}
   { Monitor enumeration (value not exposed by Winapi.Windows): the
     primary flag of MONITORINFOEX.dwFlags. The SetWindowPos flags
     (SWP_NOSIZE / SWP_NOZORDER / SWP_NOACTIVATE) come from
@@ -114,6 +167,7 @@ const
     (learn.microsoft.com/windows/win32/shell/knownfolderid). }
   FOLDERID_Programs: TGUID = '{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}';
   FOLDERID_CommonPrograms: TGUID = '{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}';
+{$ENDIF}
   { Visual style identifiers sent to the holo shader as uHoloStyle; the
     values must stay in sync with Ord(THoloStyle). }
   HOLO_STYLE_HOLOGRAM = 0;
@@ -141,9 +195,33 @@ const
     classic 192.168.0.x home-network broadcast so a player on another box
     hears it too. Sending NEVER binds port 1777 (that is the player's bind),
     so the helper coexists with a running player on the same machine. }
+{$IFDEF MSWINDOWS}
   MRX_UDP_PORT = 1777;
   MRX_UDP_HOST_LOCAL = '127.0.0.1';
   MRX_UDP_HOST_BROADCAST = '192.168.0.255';
+{$ENDIF}
+  { Cross-platform pointer source: a touch / mouse sample older than this
+    (in seconds) counts as "pointer left the control" on the render thread. }
+  TOUCH_SAMPLE_TIMEOUT = 0.5;
+
+{   v0.53 - runtime shader translation: rewrites the desktop GLSL 4.30
+  header of every compute source (#version 430 core) into the GLSL ES 3.10
+  header when the CURRENT context reports itself as OpenGL ES (detected via
+  glGetString(GL_VERSION) / Pos('OpenGL ES'), see TSkChaos.DetectIsGLES):
+    #version 310 es
+    precision highp float;
+    precision highp int;
+    precision highp image2D;
+  The bodies themselves are written strictly enough for BOTH dialects:
+  every int/uint/float conversion is an explicit constructor (uint(x),
+  int(x), float(x)), the coherent / writeonly image2D uniforms carry
+  layout(rgba8, binding = 0), and buffer clears run through the CLEAR_SRC
+  compute shader - glClearBufferData / glClearTexImage are never called,
+  and the GLES readback uses glMapBufferRange + Move + glUnmapBuffer
+  instead of the desktop-only glGetBufferSubData. AIsGLES = False passes
+  the source through unchanged (desktop WGL 4.3 core). }
+function PrepareShaderForGL(const ASrc: AnsiString; AIsGLES: Boolean): AnsiString;
+{$IFDEF MSWINDOWS}
 {   - MRX Player remote control: fires one UDP datagram carrying ACmd (the
   exact protocol command, e.g. 'MRPLAY', 'MRSTOP', 'MRSETVOL50',
   'MRSEARCHquery') to 127.0.0.1:1777 AND to 192.168.0.255:1777. Plain
@@ -157,6 +235,7 @@ const
   the one that matters). }
 
 function SendMrxUdpCommand(const ACmd: string): Boolean;
+{$ENDIF}
 {   - Parses an MRX voice / chat trigger ('mrx play', 'mrx stop', 'mrx
   vollbild', 'mrx suche titel', 'mrx lautstärke 40', 'mrx volume 65',
   also with the word mrx at the END or plain 'mrplay' style): returns the
@@ -215,31 +294,25 @@ type
   end;
 
 type
-  PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; stdcall;
-
-  PFNGLDELETESHADERPROC = procedure(shader: Cardinal); stdcall;
   {   - Paket B - touch poke zones: where the cursor rests on the avatar.
     tzEye = the upper/middle eye band (a "poke in the eye"), tzFace =
     anywhere else on the hologram face / body. }
-
   TAvatarTouchZone = (tzFace, tzEye);
   {   - Paket B - fired on the MAIN thread (TThread.Queue from the render
     thread's touch accumulation) when the cursor has been resting on the
     avatar long enough to trigger the AI: AZoneName is 'eye' or 'face',
     ADurationSec the unbroken touch duration in seconds. The host wires
     this to FAiClient.SendEvent; unassigned, the pokes stay unreported. }
-
   TAvatarTouchedEvent = procedure(Sender: TObject; const AZoneName: string; ADurationSec: Double) of object;
   { Physical (device / pixel) bounds of one attached monitor plus its
     primary flag - what SendToDisplay snaps the host window onto. }
-
   TChaosDisplayInfo = record
     Bounds: TRect;
     Primary: Boolean;
   end;
+{$IFDEF MSWINDOWS}
   { MONITORINFOEXW for the EnumDisplayMonitors callback; TChaosDisplayInfo
     is the trimmed public view the panel consumes. }
-
   TMonitorInfoEx = record
     cbSize: Cardinal;
     rcMonitor: TRect;
@@ -251,6 +324,12 @@ type
   PMonitorInfoEx = ^TMonitorInfoEx;
 
   TMonitorEnumProc = function(hMonitor: THandle; hdcMonitor: HDC; lprcMonitor: PRect; dwData: NativeInt): LongBool; stdcall;
+
+{$ENDIF}
+{$IFDEF MSWINDOWS}
+  PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; stdcall;
+
+  PFNGLDELETESHADERPROC = procedure(shader: Cardinal); stdcall;
 
   PFNGLSHADERSOURCEPROC = procedure(shader: Cardinal; count: Integer; str: PPAnsiChar; len: PInteger); stdcall;
 
@@ -299,8 +378,8 @@ type
   PFNGLBINDBUFFERPROC = procedure(target: Cardinal; buffer: Cardinal); stdcall;
 
   PFNGLBUFFERDATAPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; usage: Cardinal); stdcall;
-  { glBufferStorage (GL 4.4): immutable storage, flags allow persistent mapping. }
 
+  { glBufferStorage (GL 4.4): immutable storage, flags allow persistent mapping. }
   PFNGLBUFFERSTORAGEPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; flags: Cardinal); stdcall;
 
   PFNGLBUFFERSUBDATAPROC = procedure(target: Cardinal; offset: NativeInt; size: NativeInt; data: Pointer); stdcall;
@@ -327,6 +406,21 @@ type
 
   PFNGLGETTEXIMAGEPROC = procedure(target: Cardinal; level: Integer; format: Cardinal; type_: Cardinal; pixels: Pointer); stdcall;
 
+  {   v0.53 - shared entry points for the runtime version probe and the
+    GLES FBO readback; loaded on BOTH platforms (they are core GL 2.0 /
+    GL 3.0 / ES 2.0+ / ES 3.0+ functions). }
+  PFNGLGETSTRINGPROC = function(name: Cardinal): PAnsiChar; stdcall;
+
+  PFNGLGENFRAMEBUFFERSPROC = procedure(n: Integer; framebuffers: PCardinal); stdcall;
+
+  PFNGLDELETEFRAMEBUFFERSPROC = procedure(n: Integer; framebuffers: PCardinal); stdcall;
+
+  PFNGLBINDFRAMEBUFFERPROC = procedure(target: Cardinal; framebuffer: Cardinal); stdcall;
+
+  PFNGLFRAMEBUFFERTEXTURE2DPROC = procedure(target, attachment, textarget, texture: Cardinal; level: Integer); stdcall;
+
+  PFNGLREADPIXELSPROC = procedure(x, y, width, height: Integer; format, type_: Cardinal; pixels: Pointer); stdcall;
+
   PFNWGLCREATECONTEXTATTRIBSARBPROC = function(hdc: HDC; shareContext: HGLRC; const attribList: PInteger): HGLRC; stdcall;
 
 function wglCreateContext(hdc: HDC): HGLRC; stdcall; external 'opengl32.dll';
@@ -336,22 +430,146 @@ function wglDeleteContext(hglrc: HGLRC): BOOL; stdcall; external 'opengl32.dll';
 function wglMakeCurrent(hdc: HDC; hglrc: HGLRC): BOOL; stdcall; external 'opengl32.dll';
 
 function wglGetProcAddress(name: PAnsiChar): Pointer; stdcall; external 'opengl32.dll';
+{$ELSE}
+  { Android / Linux: the SAME entry-point types, but cdecl - resolved at
+    runtime from libEGL.so / libGLESv2.so (+ libGLESv3.so where it exists)
+    via eglGetProcAddress with a dlsym fallback, exactly the loader recipe
+    of uDataSetGLESFilter.pas. The class fields (Fn*) keep one name on
+    both platforms, so every call site in the render pipeline below stays
+    byte-identical. }
+  PFNGLCREATESHADERPROC = function(shaderType: Cardinal): Cardinal; cdecl;
+
+  PFNGLDELETESHADERPROC = procedure(shader: Cardinal); cdecl;
+
+  PFNGLSHADERSOURCEPROC = procedure(shader: Cardinal; count: Integer; str: PPAnsiChar; len: PInteger); cdecl;
+
+  PFNGLCOMPILESHADERPROC = procedure(shader: Cardinal); cdecl;
+
+  PFNGLGETSHADERIVPROC = procedure(shader: Cardinal; pname: Cardinal; params: PInteger); cdecl;
+
+  PFNGLGETSHADERINFOLOGPROC = procedure(shader: Cardinal; bufSize: Integer; length: PInteger; infoLog: PAnsiChar); cdecl;
+
+  PFNGLCREATEPROGRAMPROC = function: Cardinal; cdecl;
+
+  PFNGLATTACHSHADERPROC = procedure(programObj: Cardinal; shader: Cardinal); cdecl;
+
+  PFNGLLINKPROGRAMPROC = procedure(programObj: Cardinal); cdecl;
+
+  PFNGLDELETEPROGRAMPROC = procedure(programObj: Cardinal); cdecl;
+
+  PFNGLGETPROGRAMIVPROC = procedure(programObj: Cardinal; pname: Cardinal; params: PInteger); cdecl;
+
+  PFNGLGETPROGRAMINFOLOGPROC = procedure(programObj: Cardinal; bufSize: Integer; length: PInteger; infoLog: PAnsiChar); cdecl;
+
+  PFNGLUSEPROGRAMPROC = procedure(programObj: Cardinal); cdecl;
+
+  PFNGLGETUNIFORMLOCATIONPROC = function(programObj: Cardinal; name: PAnsiChar): Integer; cdecl;
+
+  PFNGLUNIFORM1FPROC = procedure(location: Integer; v: Single); cdecl;
+
+  PFNGLUNIFORM2FPROC = procedure(location: Integer; x, y: Single); cdecl;
+
+  PFNGLUNIFORM3FPROC = procedure(location: Integer; x, y, z: Single); cdecl;
+
+  PFNGLUNIFORM4FPROC = procedure(location: Integer; x, y, z, w: Single); cdecl;
+
+  PFNGLUNIFORM1IPROC = procedure(location: Integer; v: Integer); cdecl;
+
+  PFNGLUNIFORM1UIPROC = procedure(location: Integer; v: Cardinal); cdecl;
+
+  PFNGLDISPATCHCOMPUTEPROC = procedure(gx, gy, gz: Cardinal); cdecl;
+
+  PFNGLMEMORYBARRIERPROC = procedure(barriers: Cardinal); cdecl;
+
+  PFNGLGENBUFFERSPROC = procedure(n: Integer; buffers: PCardinal); cdecl;
+
+  PFNGLDELETEBUFFERSPROC = procedure(n: Integer; buffers: PCardinal); cdecl;
+
+  PFNGLBINDBUFFERPROC = procedure(target: Cardinal; buffer: Cardinal); cdecl;
+
+  PFNGLBUFFERDATAPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; usage: Cardinal); cdecl;
+
+  { GLES 3.1 has no glBufferStorage (that is GL 4.4 / ES 3.2): the field
+    exists so the desktop code compiles, stays nil on this branch and the
+    classic glMapBufferRange readback path runs instead. }
+  PFNGLBUFFERSTORAGEPROC = procedure(target: Cardinal; size: NativeInt; data: Pointer; flags: Cardinal); cdecl;
+
+  PFNGLBUFFERSUBDATAPROC = procedure(target: Cardinal; offset: NativeInt; size: NativeInt; data: Pointer); cdecl;
+
+  PFNGLBINDBUFFERBASEPROC = procedure(target: Cardinal; index: Cardinal; buffer: Cardinal); cdecl;
+
+  PFNGLMAPBUFFERRANGEPROC = function(target: Cardinal; offset: NativeInt; length: NativeInt; access: Cardinal): Pointer; cdecl;
+
+  PFNGLUNMAPBUFFERPROC = function(target: Cardinal): ByteBool; cdecl;
+
+  PFNGLGENTEXTURESPROC = procedure(n: Integer; textures: PCardinal); cdecl;
+
+  PFNGLDELETETEXTURESPROC = procedure(n: Integer; textures: PCardinal); cdecl;
+
+  PFNGLBINDTEXTUREPROC = procedure(target: Cardinal; texture: Cardinal); cdecl;
+
+  PFNGLTEXPARAMETERIPROC = procedure(target: Cardinal; pname: Cardinal; param: Integer); cdecl;
+
+  PFNGLTEXSTORAGE2DPROC = procedure(target: Cardinal; levels: Integer; internalformat: Cardinal; width, height: Integer); cdecl;
+
+  PFNGLACTIVETEXTUREPROC = procedure(texture: Cardinal); cdecl;
+
+  PFNGLBINDIMAGETEXTUREPROC = procedure(unit_: Cardinal; texture: Cardinal; level: Integer; layered: Cardinal; layer: Integer; access: Cardinal; format: Cardinal); cdecl;
+
+  { GLES never calls glGetTexImage (it does not exist there) - kept so the
+    shared field list and LoadGLFunctions stay symmetric. }
+  PFNGLGETTEXIMAGEPROC = procedure(target: Cardinal; level: Integer; format: Cardinal; type_: Cardinal; pixels: Pointer); cdecl;
+
+  PFNGLGETSTRINGPROC = function(name: Cardinal): PAnsiChar; cdecl;
+
+  PFNGLGENFRAMEBUFFERSPROC = procedure(n: Integer; framebuffers: PCardinal); cdecl;
+
+  PFNGLDELETEFRAMEBUFFERSPROC = procedure(n: Integer; framebuffers: PCardinal); cdecl;
+
+  PFNGLBINDFRAMEBUFFERPROC = procedure(target: Cardinal; framebuffer: Cardinal); cdecl;
+
+  PFNGLFRAMEBUFFERTEXTURE2DPROC = procedure(target, attachment, textarget, texture: Cardinal; level: Integer); cdecl;
+
+  PFNGLREADPIXELSPROC = procedure(x, y, width, height: Integer; format, type_: Cardinal; pixels: Pointer); cdecl;
+{$ENDIF}
 
 type
   TSkChaos = class(TSkiaCustomThreadedBase)
   private
     FMouthState: TMouthState;
     FEyeState: TEyeState;
+{$IFDEF MSWINDOWS}
+    { Windows: classic WGL offscreen context on a hidden dummy window
+      (Desktop OpenGL 4.3 Core via wglCreateContextAttribsARB). }
     FDummyWnd: HWND;
     FDummyDC: HDC;
     FGLContext: HGLRC;
+{$ELSE}
+    { Android / Linux: headless OpenGL ES 3.1 context (eglGetDisplay /
+      eglInitialize / eglChooseConfig with EGL_PBUFFER_BIT +
+      EGL_OPENGL_ES3_BIT / eglCreatePbufferSurface / eglCreateContext with
+      EGL_CONTEXT_CLIENT_VERSION = 3 + EGL_CONTEXT_MINOR_VERSION = 1 /
+      eglMakeCurrent) - fully independent of the FMX UI thread, so the
+      compute render thread works headless and can never conflict with the
+      platform's own surface context. }
+    FEGLDisplay: Pointer;
+    FEGLSurface: Pointer;
+    FEGLContext: Pointer;
+{$ENDIF}
     FGLReady: Boolean;
     FGLFailed: Boolean;
   { True once wglMakeCurrent(FDummyDC, FGLContext) has been issued on the
     render thread. RenderEffect always runs on that one thread, so the
     binding is done once at init instead of per frame. }
     FContextBound: Boolean;
+    {   v0.53 - runtime GL dialect flag: True while the current context is
+      OpenGL ES (detected once via glGetString(GL_VERSION) after context
+      creation, see DetectIsGLES). Drives PrepareShaderForGL (the
+      #version 310 es header rewrite) and the GLES readback branch
+      (FBO + glReadPixels instead of glGetTexImage). }
+    FIsGLES: Boolean;
     FOutputTex: Cardinal;
+    FPrevTex: Cardinal;
     FParticleSSBO: Cardinal;
     FParticleCount: Cardinal;
     FParticleCPU: TBytes;
@@ -565,6 +783,17 @@ type
     FMouseLocalX, FMouseLocalY: Single;
     FMouseVelX, FMouseVelY: Single;
     FMouseInside: Boolean;
+    {   v0.53 - cross-platform pointer source: the last MouseMove /
+      MouseDown position in control-local coordinates plus its TStopwatch
+      age stamp. Published from the UI thread (PublishTouchSample) and
+      polled on the render thread (TouchSample) - plain Single / Int64
+      reads, so at worst one frame sees one stale coordinate, the exact
+      contract FScreenOrigin already uses. Windows keeps the global
+      GetCursorPos sampling (it also works while the overlay window is
+      click-through); Android / Linux run purely on these samples. }
+    FTouchLocalX, FTouchLocalY: Single;
+    FTouchSampleTick: Int64;
+    FTouchHasSample: Boolean;
     { Thread-safe screen geometry: the control's top-left in screen
       coordinates plus its size, refreshed by RefreshScreenGeometry on
       the UI thread (every Draw, on ParentChanged, while dragging and on
@@ -603,10 +832,12 @@ type
     FOnDespawnComplete: TNotifyEvent;
     FEmotionMode: TEmotionMode;
     FAccentColor, FEyeColor, FMouthColor, FFaceColor: TAlphaColor;
+{$IFDEF MSWINDOWS}
     { Alive highlighter entity (organic light-snake overlay) drawn on top of
       the avatar image in RenderEffect. }
     FHighlighter: TAliveHighlighter;
     FHighlightActive: Boolean;
+{$ENDIF}
     FDepthMap: FMX.Graphics.TBitmap;
     FParticleBudget: Cardinal;
     FScaleFactor: Single;
@@ -649,7 +880,23 @@ type
     FnActiveTexture: PFNGLACTIVETEXTUREPROC;
     FnBindImageTexture: PFNGLBINDIMAGETEXTUREPROC;
     FnGetTexImage: PFNGLGETTEXIMAGEPROC;
+    {   v0.53 - GLES readback: throwaway framebuffer the RGBA8 image gets
+      attached to for glReadPixels (ES 3.1 has no glGetTexImage). 0 = not
+      created yet; EnsureOutputTexture creates it once, the per-frame
+      readback re-attaches the current FOutputTex. }
+    FFBO: Cardinal;
+    {   v0.53 - shared cross-platform entry points: version probe and the
+      GLES FBO readback (loaded on both platforms; the Windows path simply
+      does not call the FBO trio). }
+    FnGetString: PFNGLGETSTRINGPROC;
+    FnGenFramebuffers: PFNGLGENFRAMEBUFFERSPROC;
+    FnDeleteFramebuffers: PFNGLDELETEFRAMEBUFFERSPROC;
+    FnBindFramebuffer: PFNGLBINDFRAMEBUFFERPROC;
+    FnFramebufferTexture2D: PFNGLFRAMEBUFFERTEXTURE2DPROC;
+    FnReadPixels: PFNGLREADPIXELSPROC;
+{$IFDEF MSWINDOWS}
     FnCreateContextAttribs: PFNWGLCREATECONTEXTATTRIBSARBPROC;
+{$ENDIF}
     { Holographic style + multi-source state }
     FHoloStyle: THoloStyle;
     FSourceType: TChaosSource;
@@ -846,6 +1093,7 @@ type
     FActiveSequence: Integer;
     FAnimTime: Double;
     FAutoMeshFile: string;
+{$IFDEF MSWINDOWS}
     { ---- AI + voice pipeline state ----------------------------------------
       The avatar talks to any OpenAI-compatible endpoint through TYutaniAIClient
       and (optionally) runs the full microphone -> Vosk STT -> AI -> Piper TTS
@@ -853,6 +1101,8 @@ type
       the pipeline's own events marshal into it. }
     FAIClient: TYutaniAIClient;
     FVoicePipeline: TYutaniVoicePipeline;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
     {   - Zero-dependency webcam module (Yutani.Webcam): hidden 1x1 VFW
       capture window on its own worker thread. FaceFollowEnabled + the
       tracking snapshot drive the render-thread gaze layer
@@ -861,6 +1111,7 @@ type
       Created in the constructor, released in the destructor (Stop is
       thread-safe and joins the worker before anything is freed). }
     FWebcam: TYutaniWebcam;
+{$ENDIF}
     {   - Auto AI cam glance state (persisted by the controls panel in
       ai.ini [Webcam]): when AutoCamWatchEnabled is True, the HOST's
       one-second timer (Unit1) counts AutoCamWatchIntervalSec down and
@@ -985,7 +1236,9 @@ type
     FActiveVoskModelDir: string;
     FActivePiperVoice: string;
     { ----   - Paket B: system senses + avatar touch poke ------------------
-      FSystemSenses is the subsumption stack (battery / RAM / CPU reflexes,
+
+
+   {   FSystemSenses is the subsumption stack (battery / RAM / CPU reflexes,
       hardware class, process watchdog, AI context snapshot), polled from
       RenderEffect on the render thread at the senses' own intervals (the
       object locks itself, several calls cost ~0 % CPU). FSensesContextSec
@@ -994,7 +1247,11 @@ type
       (not per respawn), FStartupGreetAtMS stamps when the greeting may
       run (2.5 s after the first rendered frame - the GL init / forming
       animation gets the CPU to itself first). }
+
+{$IFDEF MSWINDOWS}
+
     FSystemSenses: TYutaniSystemSenses;
+{$ENDIF}
     FSensesContextSec: Double;
     FStartupGreeted: Boolean;
     FStartupGreetAtMS: UInt64;
@@ -1029,17 +1286,16 @@ type
     FDebugLogLock: TObject;
     FDebugLog: TList<string>;
     FDebugLogSerial: Integer;
-    { GPU detection snapshot (renderer, tier, VRAM, compute score) filled
-      once by DetectGPUCapabilities right after InitOffscreenGL - the panel's
-      Info / Debug tab shows GpuInfoText and offers GpuRecommendedParticles
-      as the particle budget. }
     FGpuInfoText: string;
     FGpuRecommendedParticles: Integer;
+{$IFDEF MSWINDOWS}
     FGpuCaps: TGpuCapabilities;
+{$ENDIF}
     { 60-FPS lip-sync: FMouthAutoTarget is what CurrentAmplitude drives the
       mouth toward while the pipeline speaks; it eases back to the manual
       FMouthOpen rest value when the voice goes silent. }
     FMouthAutoTarget: Single;
+{$IFDEF MSWINDOWS}
     { AI / voice wiring handlers (main thread). }
     procedure HandleSpeechFinal(Sender: TObject; const AText: string; AIsFinal: Boolean);
     procedure HandleSpeechPartial(Sender: TObject; const AText: string; AIsFinal: Boolean);
@@ -1051,6 +1307,7 @@ type
       and queues a reflex event (BATTERY_CRITICAL, HIGH_LOAD, ...) to the
       main thread through SendAiEvent when a state change came back. }
     procedure PollSystemSenses(ADeltaTime: Double);
+{$ENDIF}
     {   - Paket B: touch poke accumulator (render thread): counts the
       unbroken cursor-on-avatar duration, classifies the eye zone from the
       normalised cursor position and queues OnAvatarTouched to the main
@@ -1060,6 +1317,7 @@ type
     { Strips every bracketed action tag ([nod] ... [alert]) from anywhere in
       the text so the TTS never speaks them; ARemoved lists them for the log. }
     function StripActionTags(const AText: string; out ARemoved: string): string;
+{$IFDEF MSWINDOWS}
     procedure HandleAIError(Sender: TObject; const AErrorMsg: string);
     procedure HandleVoiceTtsStart(Sender: TObject; const AMsg: string);
     procedure HandleVoiceTtsEnd(Sender: TObject; const AMsg: string);
@@ -1069,6 +1327,8 @@ type
       event. Missing Vosk / piper files degrade gracefully (STT off, SAPI
       fallback) - Setup only raises on a genuinely broken microphone. }
     procedure SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
+{$ENDIF}
+{$IFDEF MSWINDOWS}
     { Non-blocking wrapper around ActivatePendingVoice: SetupVoicePipeline
       (the piper ONNX model load is the heavy part, multi-second on big
       voices) runs on a background thread while the avatar keeps forming /
@@ -1085,6 +1345,7 @@ type
     { First .onnx directly in the folder or one subfolder level deeper. }
     function FindFirstOnnxNested(const AFolder: string): string;
     procedure UpdateLipSync(ADeltaTime: Double);
+{$ENDIF}
     procedure UpdateGestureSprings(ADeltaTime: Double);
     procedure ApplyHeadGesture(const ATag: string);
     {   v0.7 - gaze wander state machine (render thread): advances the
@@ -1092,6 +1353,7 @@ type
       rest) and eases the cursor anchor FCursorLookX/Y toward the
       wander target at the phase's own speed factor. }
     procedure UpdateWanderGaze(ADeltaTime: Double);
+{$IFDEF MSWINDOWS}
     {   - Webcam face-follow gaze layer (render thread): reads the webcam's
       single-lock tracking snapshot once per frame and eases the cursor
       ANCHOR toward the mirrored face position while FaceFollowEnabled,
@@ -1102,6 +1364,7 @@ type
       4.5/s neck-pivot filter below plus the webcam's own EMA make the
       head follow the user gently. }
     procedure UpdateWebcamFaceGaze(DeltaTime: Double; AMouseIdle: Boolean);
+{$ENDIF}
     {   v0.7 - re-rolls the next wander phase: ~40 % wide swings (target
       in the opposite quadrant, 0.7..1.3x chase speed), ~35 % fast
       2-4-look saccade series (0.35..0.85 s spacing, snappy chase),
@@ -1111,6 +1374,7 @@ type
       linearly from 1.0 to 0 over FGlitchDuration; snaps to 0 below
       0.01 so the shader gate reads exactly "off". }
     procedure UpdateGlitch(ADeltaTime: Double);
+{$IFDEF MSWINDOWS}
     { ----   - AI autonomy: confirmation engine, look override, mood ---- }
     { Parks a critical action for confirmation, stamps the expiry tick and
       asks the question through the voice pipeline (main thread). }
@@ -1128,10 +1392,12 @@ type
     procedure ExecuteConfirmedAction(const AActionId, AActionArg: string);
     { True while a confirmation request is parked and not yet expired. }
     function HasPendingConfirmation: Boolean;
+{$ENDIF}
     { [look_*] command entry: sets the override direction, (re)starts the
       3-second hold; 'look_user' cancels the override so tracking fades
       back in. Main-thread callable (HandleAIActionTag). }
     procedure CommandLookDirection(const ADirection: string);
+{$IFDEF MSWINDOWS}
     { Searches the per-user and the common start-menu Programs folders
       (FOLDERID_Programs / FOLDERID_CommonPrograms, recursive) for the
       first .lnk whose file name contains ASearchTerm (case-insensitive).
@@ -1140,9 +1406,11 @@ type
     { [open_app:<name>] pipeline: resolve the shortcut, then either park the
       confirmation request (path found) or answer that nothing matched. }
     procedure HandleOpenAppCommand(const ASearchTerm: string);
+{$ENDIF}
     { Per-frame mood-accent fade (render thread): eases FMoodTintStrength
       toward FMoodTintTargetStrength and decays the hold timer back to 0. }
     procedure UpdateMoodAccentTint(ADeltaTime: Double);
+{$IFDEF MSWINDOWS}
     { Split toggle setters: enabling either side activates the pending
       pipeline setup (the pipeline internally skips the capture device /
       engine per side), disabling stops feeding that side. }
@@ -1155,6 +1423,7 @@ type
     function GetVoiceSpeakerId: Integer;
     procedure SetVoiceSpeakerId(const Value: Integer);
     function GetVoiceSpeakerCount: Integer;
+{$ENDIF}
     procedure UploadTrigUniforms(ALocY, ALocX: Integer);
     procedure SetHoloStyle(const Value: THoloStyle);
     procedure SetStepFilter(const Value: Integer);
@@ -1216,8 +1485,10 @@ type
     procedure SetMouseFollow(const Value: Boolean);
     { Clamps the auto-cam-glance interval into the spec'd 15..300 s window. }
     procedure SetAutoCamWatchIntervalSec(const Value: Integer);
+{$IFDEF MSWINDOWS}
     procedure SetStayOnTop(const Value: Boolean);
     procedure SetClickThrough(const Value: Boolean);
+{$ENDIF}
     { Drag session management: enabling drag drops click-through and takes
       the saved value back on disable. }
     procedure SetDragMode(const Value: Boolean);
@@ -1234,7 +1505,9 @@ type
       parent; FMX fires this once Parent is finally assigned. }
     procedure ParentChanged; override;
     function FindOwnerForm: TForm;
+{$IFDEF MSWINDOWS}
     procedure ApplyStayOnTop;
+{$ENDIF}
     procedure BuildMeshTargets(const APoints: TArray<TMeshParticlePoint>);
     {   - Part B1: .glb texture / material color extraction. Parses the
       .glb container (12-byte header + JSON chunk + BIN chunk), decodes the
@@ -1271,6 +1544,14 @@ type
     procedure DispatchClear;
     procedure DispatchFrame(ADeltaTime, ATime: Double);
     procedure ReadbackToPixelBuffer;
+    {   v0.53 - cross-platform helpers: runtime ES dialect probe, the GL
+      teardown after the render thread joined (inherited destructor), and
+      the touch-sample plumbing between the FMX mouse handlers and the
+      render thread. }
+    function DetectIsGLES: Boolean;
+    procedure CleanupGLContext;
+    procedure PublishTouchSample(const AX, AY: Single);
+    function TouchSample(out ALocal: TPointF): Boolean;
     procedure ReinitParticlesForForming;
     procedure SetMouthState(const Value: TMouthState);
     procedure SetEyeState(const Value: TEyeState);
@@ -1289,6 +1570,7 @@ type
       convert cursor samples with plain arithmetic. Never call from
       RenderEffect - it runs on the render thread. }
     procedure RefreshScreenGeometry;
+{$IFDEF MSWINDOWS}
     { Send-to-monitor plumbing: RefreshDisplays re-reads the WinAPI
       monitor list into FDisplays; AddDisplay appends one entry (called
       by the ChaosEnumDisplaysProc callback through dwData = Self, which
@@ -1296,6 +1578,7 @@ type
       on the stack). }
     procedure RefreshDisplays;
     procedure AddDisplay(const AInfo: TMonitorInfoEx);
+{$ENDIF}
     procedure Draw(const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single); override;
     procedure RenderEffect(const ACanvas: ISkCanvas; const ADest: TRectF; const ATime: Double); override;
   public
@@ -1303,8 +1586,10 @@ type
     destructor Destroy; override;
     procedure LoadDepthMap(const AFileName: string);
     procedure LoadMeshFile(const AFileName: string; ATargetRadius: Single = 150.0; AStep: Integer = 1; AMaxParticles: Integer = 120000);
+{$IFDEF MSWINDOWS}
     procedure LoadPhotoFile(const AFileName: string; ATargetRadius: Single = 130.0; AStep: Integer = 2; AMaxParticles: Integer = 80000);
     procedure LoadHybrid(const AMeshFile, APhotoFile: string);
+{$ENDIF}
     { Re-applies the currently loaded source (mesh or photo) with the current
       StepFilter / ParticleBudget / MeshIncludeNames. Used by the controls
       panel so a per-part checkbox toggle or a budget change can re-load the
@@ -1357,7 +1642,9 @@ type
       form's window handle is (re)created: FMX recreates the HWND for
       Transparency / FormStyle changes, which drops the raw WS_EX_TRANSPARENT
       flag this sets, so the style must be re-applied once the handle is stable. }
+{$IFDEF MSWINDOWS}
     procedure ApplyClickThrough;
+{$ENDIF}
     { Rebuilds the particle cloud from the current source points (flags,
       colours and inner-core placement are baked per build) and restarts
       the forming animation, shared by the inner-core setters, loaders and
@@ -1408,12 +1695,16 @@ type
       both voice toggles off, so pure text chat works without any audio
       stack. The values the panel passes come straight from the AI & Voice
       tab. }
+{$IFDEF MSWINDOWS}
     procedure EnsureAIClient(const ABaseURL, AModel, AApiKey, ASystemPrompt: string);
+{$ENDIF}
     { Sends AText to the AI (works with or without voice). While the TTS
       toggle is active and the pipeline exists, the response speaks through
       the pipeline; otherwise the status returns to Idle after the
       gestures. }
+{$IFDEF MSWINDOWS}
     procedure AskAI(const AText: string);
+{$ENDIF}
     {   - configurable wake word helpers (see FWakeWord): SplitWakeWords
       parses the comma list, WakeWordInText is the pure matcher,
       PassesWakeWordGate is the policy gate HandleSpeechFinal applies
@@ -1427,26 +1718,34 @@ type
       the right chime, notes the call in the log and no-ops on missing DLLs.
       Several tags in one answer chain into a melody on the pipeline's
       sequencer. Called from HandleAICommandTag only. }
+{$IFDEF MSWINDOWS}
     procedure HandleSynthCommandTag(const AArg: string);
+{$ENDIF}
     {   - stores the .sf2 SoundFont pick and forwards it to the live
       pipeline's LoadSoundfont (thread-safe; falls back to 8bitsf.SF2 beside
       the EXE when the path is invalid); a later pipeline build re-applies
       the stored value in SetupVoicePipeline. See FSynthSoundFontPath. }
+{$IFDEF MSWINDOWS}
     procedure SetSynthSoundFontPath(const AValue: string);
+{$ENDIF}
     {   - Webcam vision trigger detection ("schau mich an", "guck mich an",
       "sieh mich an", "look at me", "who am i", "wie sehe ich aus", ...):
       True for chat / voice turns that want the user SEEN. AskAI routes
       exactly those turns through AskAIWithWebcam instead of the plain
       text request. Public so the sidebar / panel could screen their own
       text against the same phrase list. }
+{$IFDEF MSWINDOWS}
     function WantsWebcamVision(const AText: string): Boolean;
+{$ENDIF}
     {   - On-demand webcam vision turn: captures one webcam frame in the
       background (the camera starts for the snapshot and stops right
       after - pure on-demand blinks the LED only for the picture) and
       sends text + image through the AI client's SendPromptWithScreenshot
       on the MAIN thread. A failed capture ('') degrades to the plain
       AskAsync request, so the question is still answered without eyes. }
+{$IFDEF MSWINDOWS}
     procedure AskAIWithWebcam(const AText: string);
+{$ENDIF}
     { Live voice / AI state for the panel's status label (Idle / Listening /
     Thinking / Speaking / Fallback: ...). }
     property VoiceStatusText: string read FVoiceStatusText;
@@ -1474,21 +1773,26 @@ type
       Verts / Tris read the loader results' raw counts (0 when no mesh /
       photo-depth source is active), Particles the live GPU count. }
     function PrimsUsedText: string;
+{$IFDEF MSWINDOWS}
     { Raw GPU renderer string (first line of GpuInfoText) for the panel's
       live GPU-stats preset: the spoken demo line names the ACTUAL detected
       GPU instead of a placeholder. }
     property GpuRendererName: string read FGpuCaps.Renderer;
+{$ENDIF}
     { GPU-recommended particle budget (GpuInfoText's companion value);
       0 while no detection ran or the benchmark failed. }
     property GpuRecommendedParticles: Integer read FGpuRecommendedParticles;
+{$IFDEF MSWINDOWS}
     { Split toggles + pipeline access for the controls panel. }
     property VoiceTtsEnabled: Boolean read FVoiceTtsEnabled write SetVoiceTtsEnabled;
     property VoiceSttEnabled: Boolean read FVoiceSttEnabled write SetVoiceSttEnabled;
+{$ENDIF}
     {   - configurable wake word (see the field block above): the panel's
       Voice tab writes the live list / always-flag through these; the
       audio-thread handler reads them after each marshalled final result. }
     property WakeWord: string read FWakeWord write FWakeWord;
     property WakeWordAlways: Boolean read FWakeWordAlways write FWakeWordAlways;
+{$IFDEF MSWINDOWS}
     property VoicePipeline: TYutaniVoicePipeline read FVoicePipeline;
     property AIClient: TYutaniAIClient read FAIClient;
     {   - The zero-dependency webcam module (local face tracking + on-demand
@@ -1497,12 +1801,14 @@ type
       Cam hook, auto-watch timer). The render thread only reads the
       single-lock FaceSnapshot - all methods are thread-safe. }
     property Webcam: TYutaniWebcam read FWebcam;
+{$ENDIF}
     {   - Auto AI Cam Glance master switch + interval (seconds, clamped
       15..300 on write, default 60): stored here so the panel and the
       host timer share one truth; Unit1's one-second countdown timer
       reads both and sends the webcam glance only on detected motion. }
     property AutoCamWatchEnabled: Boolean read FAutoCamWatchEnabled write FAutoCamWatchEnabled;
     property AutoCamWatchIntervalSec: Integer read FAutoCamWatchIntervalSec write SetAutoCamWatchIntervalSec;
+{$IFDEF MSWINDOWS}
     {   - Paket B - Piper speaker selection, forwarded to the live voice
       pipeline (multi-speaker VITS voices): writes are clamped to the
       model's num_speakers and stored for the NEXT pipeline build, reads
@@ -1513,6 +1819,7 @@ type
       .onnx.json sidecar, default 1) - the panel clamps its Speaker ID
       spinner against this. }
     property VoiceSpeakerCount: Integer read GetVoiceSpeakerCount;
+{$ENDIF}
     {   - LLM master switch: False makes AskAI ignore incoming chat
       requests (offline demos without HTTP-429 quota noise); voice /
       direct speak are unaffected. Mirrors the panel's "Enable AI (LLM
@@ -1526,6 +1833,7 @@ type
     property AllowMrxControl: Boolean read FAllowMrxControl write FAllowMrxControl default True;
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write FAllowSedaiAudio default True;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write FAllowTinySoundFont default True;
+{$IFDEF MSWINDOWS}
     {   - the .sf2 SoundFont behind the [synth:sf2] tags (see FSynthSoundFontPath
       above): writes forward to the live pipeline's LoadSoundfont immediately;
       while no pipeline exists the value rides along and SetupVoicePipeline
@@ -1536,6 +1844,7 @@ type
       RenderEffect; the host may call BuildAiContextSnapshot / read the
       properties (IsUserInFullscreen, BatteryPercent, ...) any time. }
     property SystemSenses: TYutaniSystemSenses read FSystemSenses;
+{$ENDIF}
     {   - Paket B - main-thread hook fired when the cursor has been
       resting on the avatar long enough (zone 'eye' or 'face', duration in
       seconds). Wire to FAiClient.SendEvent; unassigned stays silent. }
@@ -1545,7 +1854,9 @@ type
       model paths (empty strings fall back to what the INI last stored),
       so toggling the master switch takes effect without an app restart.
       Public because uControls drives it from the AI & Voice tab. }
+{$IFDEF MSWINDOWS}
     procedure ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
+{$ENDIF}
     { Non-blocking wrapper around ActivatePendingVoice: SetupVoicePipeline
       (the piper ONNX model load is the heavy part, multi-second on big
       voices) runs on a background thread while the avatar keeps forming /
@@ -1556,14 +1867,21 @@ type
       Public (moved from private): uControls drives this async activation
       directly, e.g. when the Direct Speak tab warms the voice up before
       the first Speak press. }
+{$IFDEF MSWINDOWS}
     procedure ActivatePendingVoiceAsync(const AVoskModelDir: string = ''; const APiperVoice: string = '');
+{$ENDIF}
     { Makes the avatar say something through the piper/SAPI voice; no-op
       while no pipeline exists. }
+{$IFDEF MSWINDOWS}
     procedure SpeakVoice(const AText: string);
+{$ENDIF}
     { Package D - Stop: asks the voice pipeline to halt the current
       speech and resets the speaking status + mouth. Public for the
       Direct Speak tab's Stop button. }
+{$IFDEF MSWINDOWS}
     procedure StopSpeaking;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
     { ----   - AI autonomy & desktop actions (public) ------------------
       RequestConfirmation parks a critical action and asks the multi-word
       confirmation question; ConfirmPendingAction validates the answer
@@ -1602,6 +1920,7 @@ type
       [SYSTEM_SENSES] hardware / uptime / unusual time of day. Public so
       the host could trigger it manually (e.g. a tray entry). }
     procedure SendStartupGreeting;
+{$ENDIF}
     {   v0.7 - visible glitch burst: arms the uGlitch shader uniform at
       full strength; horizontal scanline slice jumps, accent-colour /
       brightness strobe and single-particle spikes decay over
@@ -1619,6 +1938,9 @@ type
       point. Callable from the UI thread like the command tags. }
     procedure LookAtNormalized(AX, AY: Single; ADurationSec: Single = 2.5);
     property State: TChaosState read FState;
+    {   v0.53 - True while the live GL context is OpenGL ES (Android /
+      Linux headless EGL); False on the desktop WGL 4.3 core path. }
+    property IsGLES: Boolean read FIsGLES;
     property MouthState: TMouthState read FMouthState write SetMouthState;
     property EyeState: TEyeState read FEyeState write SetEyeState;
     property FaceColor: TAlphaColor read FFaceColor write FFaceColor;
@@ -1648,6 +1970,7 @@ type
       rhythm is fully automatic (see FNextBlinkDelay). }
     property BlinkDuration: Single read FBlinkDuration write SetBlinkDuration;
     property EmotionMode: TEmotionMode read FEmotionMode write SetEmotionMode;
+{$IFDEF MSWINDOWS}
     property HighlightActive: Boolean read FHighlightActive write FHighlightActive;
     { Alive-highlighter overlay control: send the entity to a screen point
       or rectangle (it flies there and orbits), or dismiss it with its exit
@@ -1676,6 +1999,7 @@ type
       canvas so only the ~entity-sized region is rasterized instead of
       the entire desktop. Empty rect while the entity is idle. }
     function HighlighterDirtyRect: TRect;
+{$ENDIF}
     property ParticleBudget: Cardinal read FParticleBudget write SetParticleBudget;
     { Live count of particles currently on the GPU (clamped by the budget):
       read-only snapshot for the panel's GPU-stats preset - "three hundred
@@ -1769,10 +2093,12 @@ type
       head particles above the pivot rotate toward the cursor, shoulders
       below stay. Auto-set to 0.33 on build, tunable live. }
     property NeckPivotRatio: Single read FNeckPivotRatio write SetNeckPivotRatio;
+{$IFDEF MSWINDOWS}
     { Keep the host window above all other top-level windows. }
     property StayOnTop: Boolean read FStayOnTop write SetStayOnTop default False;
     { Let mouse clicks pass through the host window to what is behind. }
     property ClickThrough: Boolean read FClickThrough write SetClickThrough default False;
+{$ENDIF}
     { Interactive dragging: the left button moves the avatar inside its
       parent. Enabling temporarily drops click-through so the control
       actually receives mouse input; disabling restores it. }
@@ -1781,6 +2107,7 @@ type
       centre inside the parent and, for mesh sources, re-fits the particle
       clouds and the offscreen buffer to the new size. }
     procedure SetAvatarSize(AWidth: Single);
+{$IFDEF MSWINDOWS}
     { ---- Send to Monitor ------------------------------------------------
       DisplayCount / DisplayInfo enumerate the currently attached
       monitors (list refreshed on every call, hot-plug safe): Index
@@ -1797,6 +2124,7 @@ type
     function DisplayInfo(AIndex: Integer): TChaosDisplayInfo;
     function CurrentDisplayIndex: Integer;
     procedure SendToDisplay(AIndex: Integer);
+{$ENDIF}
     property AutoMeshFile: string read FAutoMeshFile;
     { Per-part include filter. Pass the mesh-name keywords (e.g. ['head','torso','arm_l','leg_l'])
       to load only those parts on the next LoadMeshFile call; pass nil to clear
@@ -1856,12 +2184,143 @@ implementation
 var
   VoiceInitLock: TObject = nil;
   VoiceInitShuttingDown: Boolean = False;
+{$IFDEF MSWINDOWS}
   {   - MRX UDP state: WSAStartup runs ONCE per process (the first command
     lazily brings the socket layer up), failures latch so a dead WinSock
     never retries on every command. }
   MrxWsaStarted: Boolean = False;
   MrxWsaFailed: Boolean = False;
+{$ENDIF}
+{$IFNDEF MSWINDOWS}
+{==============================================================================
+  Headless EGL loader (Android / Linux) - v0.53
+  ----------------------------------------------------------------------------
+  Mirrors uDataSetGLESFilter.pas: libEGL.so / libGLESv2.so (plus
+  libGLESv3.so where a driver ships it) are dlopen'ed once per process and
+  ref-counted across TSkChaos instances; the EGL entry points come from
+  dlsym, every GLES 3.1 entry point through eglGetProcAddress with a dlsym
+  fallback. The render thread owns the resulting Pbuffer context
+  exclusively - the FMX UI thread never needs a GL context of its own, so
+  the headless context cannot conflict with the platform window surface.
+==============================================================================}
+type
+  TEglGetDisplayFn = function(nativeDisplay: Pointer): Pointer; cdecl;
+  TEglInitializeFn = function(dpy: Pointer; major, minor: PInteger): LongBool; cdecl;
+  TEglChooseConfigFn = function(dpy: Pointer; const attribs: PInteger; configs: PPointer; configSize: Integer; numConfig: PInteger): LongBool; cdecl;
+  TEglCreatePbufferSurfaceFn = function(dpy: Pointer; config: Pointer; const attribs: PInteger): Pointer; cdecl;
+  TeGlCreateContextFn = function(dpy: Pointer; config: Pointer; shareContext: Pointer; const attribs: PInteger): Pointer; cdecl;
+  TEglMakeCurrentFn = function(dpy: Pointer; draw, read, ctx: Pointer): LongBool; cdecl;
+  TEglGetProcAddressFn = function(const procname: PAnsiChar): Pointer; cdecl;
+  TEglDestroyContextFn = function(dpy: Pointer; ctx: Pointer): LongBool; cdecl;
+  TEglDestroySurfaceFn = function(dpy: Pointer; surface: Pointer): LongBool; cdecl;
+  TEglTerminateFn = function(dpy: Pointer): LongBool; cdecl;
 
+var
+  GEglLib: THandle = 0;
+  GGlesLib: THandle = 0;
+  GEglUsers: Integer = 0;
+  FnEglGetDisplay: TEglGetDisplayFn;
+  FnEglInitialize: TEglInitializeFn;
+  FnEglChooseConfig: TEglChooseConfigFn;
+  FnEglCreatePbufferSurface: TEglCreatePbufferSurfaceFn;
+  FnEglCreateContext: TeGlCreateContextFn;
+  FnEglMakeCurrent: TEglMakeCurrentFn;
+  FnEglGetProcAddress: TEglGetProcAddressFn;
+  FnEglDestroyContext: TEglDestroyContextFn;
+  FnEglDestroySurface: TEglDestroySurfaceFn;
+  FnEglTerminate: TEglTerminateFn;
+
+{ One entry-point resolver for the whole GLES side: eglGetProcAddress first
+  (covers every extension + core function on Android), dlsym on the
+  libGLESv2 handle as the fallback (desktop Linux stacks). }
+function GLESLoadProc(const AName: AnsiString): Pointer;
+begin
+  Result := nil;
+  if Assigned(FnEglGetProcAddress) then
+    Result := FnEglGetProcAddress(PAnsiChar(AName));
+  if (Result = nil) and (GGlesLib <> 0) then
+    Result := dlsym(GGlesLib, PAnsiChar(AName));
+end;
+
+{ dlopen + dlsym the EGL side once per process; ref-counted so several
+  avatars (and their teardowns) share one library handle pair. }
+procedure EglEnsureLoaded;
+begin
+  Inc(GEglUsers);
+  if GEglLib <> 0 then
+    Exit;
+  GEglLib := dlopen('libEGL.so', RTLD_NOW or RTLD_GLOBAL);
+  if GEglLib = 0 then
+    GEglLib := dlopen('libEGL.so.1', RTLD_NOW or RTLD_GLOBAL);
+  GGlesLib := dlopen('libGLESv2.so', RTLD_NOW or RTLD_GLOBAL);
+  if GGlesLib = 0 then
+    GGlesLib := dlopen('libGLESv2.so.2', RTLD_NOW or RTLD_GLOBAL);
+  if GGlesLib = 0 then
+    GGlesLib := dlopen('libGLESv3.so', RTLD_NOW or RTLD_GLOBAL);
+  if (GEglLib = 0) or (GGlesLib = 0) then
+    raise Exception.Create('libEGL / libGLESv2 could not be loaded (headless GLES unavailable).');
+  @FnEglGetDisplay := dlsym(GEglLib, 'eglGetDisplay');
+  @FnEglInitialize := dlsym(GEglLib, 'eglInitialize');
+  @FnEglChooseConfig := dlsym(GEglLib, 'eglChooseConfig');
+  @FnEglCreatePbufferSurface := dlsym(GEglLib, 'eglCreatePbufferSurface');
+  @FnEglCreateContext := dlsym(GEglLib, 'eglCreateContext');
+  @FnEglMakeCurrent := dlsym(GEglLib, 'eglMakeCurrent');
+  @FnEglGetProcAddress := dlsym(GEglLib, 'eglGetProcAddress');
+  @FnEglDestroyContext := dlsym(GEglLib, 'eglDestroyContext');
+  @FnEglDestroySurface := dlsym(GEglLib, 'eglDestroySurface');
+  @FnEglTerminate := dlsym(GEglLib, 'eglTerminate');
+  if not Assigned(FnEglGetProcAddress) then
+    raise Exception.Create('eglGetProcAddress missing.');
+end;
+
+{ Drop the reference; the LAST user closes the libraries. }
+procedure EglRelease;
+begin
+  if GEglUsers > 0 then
+    Dec(GEglUsers);
+  if (GEglUsers = 0) and (GEglLib <> 0) then
+  begin
+    dlclose(GEglLib);
+    if GGlesLib <> 0 then
+      dlclose(GGlesLib);
+    GEglLib := 0;
+    GGlesLib := 0;
+    FnEglGetDisplay := nil;
+    FnEglInitialize := nil;
+    FnEglChooseConfig := nil;
+    FnEglCreatePbufferSurface := nil;
+    FnEglCreateContext := nil;
+    FnEglMakeCurrent := nil;
+    FnEglGetProcAddress := nil;
+    FnEglDestroyContext := nil;
+    FnEglDestroySurface := nil;
+    FnEglTerminate := nil;
+  end;
+end;
+
+{ RGBA -> BGRA in-place swap (one 32-bit mask pass): the GLES readback
+  arrives as GL_RGBA (ES has no guaranteed BGRA pack format), while the
+  cached Skia image wraps a BGRA8888 pixmap on every platform. }
+procedure SwizzleRGBAToBGRA(APixels: Pointer; AByteCount: NativeInt);
+var
+  W: PLongWord;
+  V: LongWord;
+begin
+  if (APixels = nil) or (AByteCount < 4) then
+    Exit;
+  W := PLongWord(APixels);
+  while AByteCount >= 4 do
+  begin
+    V := W^;
+    W^ := (V and $FF00FF00) or ((V and $000000FF) shl 16) or ((V and $00FF0000) shr 16);
+    Inc(W);
+    Dec(AByteCount, 4);
+  end;
+end;
+{$ENDIF}
+
+
+{$IFDEF MSWINDOWS}
 function SendMrxUdpCommand(const ACmd: string): Boolean;
 var
   WsaData: TWSAData;
@@ -1929,6 +2388,7 @@ begin
     closesocket(Sock);
   end;
 end;
+{$ENDIF}
 
 function MrxCommandFromText(const AText: string): string;
 var
@@ -2008,6 +2468,7 @@ begin
   if Result = '' then
     Result := SearchAfter('find ');
 end;
+{$IFDEF MSWINDOWS}
 { ----   - SHGetKnownFolderPath import ------------------------------------
   Shell32 exports it since Vista, but the older Winapi.ShellAPI translation
   units do not declare it (the newer ones gate the declaration behind
@@ -2021,6 +2482,7 @@ end;
 function SHGetKnownFolderPath(const rfid: TGUID; dwFlags: DWORD; hToken: THandle; out ppszPath: PWideChar): HResult; stdcall; external 'Shell32.dll' name 'SHGetKnownFolderPath';
 
 procedure CoTaskMemFree(pv: Pointer); stdcall; external 'Ole32.dll' name 'CoTaskMemFree';
+{$ENDIF}
 
 const
   { PARTICLE_SRC: per-particle update + single-pixel premultiplied splat.
@@ -2037,7 +2499,25 @@ const
     // GLSL 4.30 compute shader - one work item per particle.
     '#version 430 core'#10 + 'layout(local_size_x = 256) in;'#10 +
     // Particle pool in a std430 SSBO; uOutput is the RGBA8 splat target.
-    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
+    'struct Particle {'#10 +
+    '  float px, py, pz;'#10 +
+    '  float vx, vy, vz;'#10 +
+    '  float tx, ty, tz;'#10 +
+    '  uint  color;'#10 +
+    '  uint  flags;'#10 +
+    '  uint  pad0, pad1;'#10 +
+    '  uint  colPacked;'#10 +
+    '  uint  pad2, pad3;'#10 +
+    '};'#10 +
+    'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 +
+    {$IFDEF MSWINDOWS}
+    'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 +
+    {$ELSE}
+    'layout(rgba8, binding = 0) readonly  uniform highp image2D uInput;'#10 +
+    'layout(rgba8, binding = 1) writeonly uniform highp image2D uOutput;'#10 +
+    {$ENDIF}
+    ''#10 +
+
     // CPU uniforms: timing, resolution, state machine, look/pivot, palette.
     'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform int   uState;'#10 + 'uniform float uChaosLevel;'#10 + 'uniform float uMouthOpen;'#10 + 'uniform float uEyeOpeness;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uEmotionMode;'#10 + 'uniform vec4  uFaceColor;'#10 + 'uniform vec4  uEyeColor;'#10 + 'uniform vec4  uMouthColor;'#10 + 'uniform vec4  uAccentColor;'#10 +
     // uTrigY/uTrigX: cos/sin of the neck-pivot rotation at the smoothstep
@@ -2073,7 +2553,13 @@ const
     '  float flick = 0.90 + 0.10 * sin(uTime * 14.0 + float(idx) * 1.31);'#10 + '  float baseIntensity = mix(0.14, 1.05, depth) * radialFade * flick * typeBoost;'#10 + '  if (falling) baseIntensity *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + ''#10 +
     // Splat a core+glow kernel into uOutput with premultiplied-alpha compositing.
     '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 + '  float glowDenom = glowR2 * 0.4;'#10 + '  for (int dy = -4; dy <= 4; ++dy) {'#10 + '    for (int dx = -4; dx <= 4; ++dx) {'#10 + '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 +
-    '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '      if (a <= 0.004) continue;'#10 + '      // Strict premultiplied alpha (rgb <= a) for clean desktop transparency'#10 + '      vec4 src = vec4(col.rgb * a, a);'#10 + '      vec4 dst = imageLoad(uOutput, px);'#10 + '      float outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '      vec3 outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
+    '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '      if (a <= 0.004) continue;'#10 + '      // Strict premultiplied alpha (rgb <= a) for clean desktop transparency'#10 + '      vec4 src = vec4(col.rgb * a, a);'#10 +
+    {$IFDEF MSWINDOWS}
+    '      vec4 dst = imageLoad(uOutput, px);'#10 +
+    {$ELSE}
+    '      vec4 dst = imageLoad(uInput, px);'#10 +
+    {$ENDIF}
+    '      float outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '      vec3 outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
   CLEAR_SRC: AnsiString =
     // CLEAR_SRC - zero out uOutput (one 16x16 tile per invocation).
     '#version 430 core'#10 + 'layout(local_size_x = 16, local_size_y = 16) in;'#10 + 'layout(rgba8, binding = 0) writeonly uniform image2D uOutput;'#10 + 'uniform vec2 uResolution;'#10 + 'void main() {'#10 + '  ivec2 px = ivec2(gl_GlobalInvocationID.xy);'#10 + '  if (px.x >= int(uResolution.x) || px.y >= int(uResolution.y)) return;'#10 + '  imageStore(uOutput, px, vec4(0.0));'#10 + '}';
@@ -2105,7 +2591,15 @@ const
     // GLSL 4.30 compute shader - holo-style renderer, one work item per particle.
     '#version 430 core'#10 + 'layout(local_size_x = 256) in;'#10 +
     // Particle pool in a std430 SSBO; uDepth holds Pass 1 frontmost Z; uOutput is the RGBA8 splat target.
-    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(std430, binding = 4) buffer DepthBuf { uint uDepth[]; };'#10 + 'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 + ''#10 +
+    'struct Particle {'#10 + '  float px, py, pz;'#10 + '  float vx, vy, vz;'#10 + '  float tx, ty, tz;'#10 + '  uint  color;'#10 + '  uint  flags;'#10 + '  uint  pad0, pad1;'#10 + '  uint  colPacked;'#10 + '  uint  pad2, pad3;'#10 + '};'#10 + 'layout(std430, binding = 0) buffer SSBO { Particle P[]; };'#10 + 'layout(std430, binding = 4) buffer DepthBuf { uint uDepth[]; };'#10 +
+    {$IFDEF MSWINDOWS}
+    'layout(rgba8, binding = 0) coherent uniform image2D uOutput;'#10 +
+    {$ELSE}
+    'layout(rgba8, binding = 0) readonly  uniform highp image2D uInput;'#10 +
+    'layout(rgba8, binding = 1) writeonly uniform highp image2D uOutput;'#10 +
+    {$ENDIF}
+    ''#10 +
+
     // CPU uniforms: timing, resolution, state machine, look/pivot, style, palette.
     'uniform float uDeltaTime;'#10 + 'uniform float uTime;'#10 + 'uniform vec2  uResolution;'#10 + 'uniform uint  uParticleCount;'#10 + 'uniform int   uState;'#10 + 'uniform float uBuildScanY;'#10 + 'uniform float uDespawnScanY;'#10 + 'uniform float uLookX;'#10 + 'uniform float uLookY;'#10 + 'uniform float uPivotY;'#10 + 'uniform int   uHoloStyle;'#10 + 'uniform float uParticleSize;'#10 + 'uniform float uGlowIntensity;'#10 + 'uniform float uRimLightStrength;'#10 + 'uniform float uAlpha;'#10 + 'uniform float uJitter;'#10 + 'uniform int   uEyeStyle;'#10 + 'uniform float uEyeFrontRatio;'#10 +
     // Glitch burst strength (0 = off, 1 = full): while it decays
@@ -2278,7 +2772,7 @@ const
     // via col.rgb darkening in the eye-style dispatch below, so the opaque
     // solid-styles splat keeps full coverage while the eye closes.
     '  float eyeAlpha = uEyeAlpha;'#10 + '  if (uState == 0) eyeAlpha *= smoothstep(uBuildScanY + 60.0, uBuildScanY - 30.0, pos.y);'#10 + '  if (uState == 2) eyeAlpha *= smoothstep(uDespawnScanY - 40.0, uDespawnScanY + 30.0, pos.y);'#10 + '  if (falling) eyeAlpha *= clamp(1.0 - (pos.y - 60.0) / 90.0, 0.0, 1.0);'#10 + '  if (isEye && activeEyeStyle != 2) eyeAlpha *= mix(0.28, 1.0, clamp(uEyeOpeness, 0.0, 1.0));'#10 + '  if (isEye && eyeAlpha <= 0.004) return;'#10 + '  ivec2 basePx = ivec2(round(center));'#10 +
-    '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  uint depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 2400u;'#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
+    '  int resX = int(uResolution.x);'#10 + '  int resY = int(uResolution.y);'#10 + '  if (basePx.x < -9 || basePx.x >= resX + 9 ||'#10 + '      basePx.y < -9 || basePx.y >= resY + 9) return;'#10 + ''#10 + '  uint depthU32 = uint(clamp((viewZ + 2000.0) * 256.0, 0.0, 4294967000.0));'#10 + '  if (isEye) depthU32 += 80u;'#10 + '  float rawDepth = clamp(pos.z / 110.0, 0.0, 1.0);'#10 + '  float depth = rawDepth * rawDepth;'#10 + ''#10 +
     // Rim light from the surface normal; facing fades the body, rim highlights edges.
     '  float rim = clamp(1.0 - abs(normal.z), 0.0, 1.0);'#10 + '  rim = pow(rim, innerCore ? uInnerAppearance.w : uRimPower) * uRimLightStrength;'#10 + '  float facing = clamp(normal.z * 0.5 + 0.5, 0.0, 1.0);'#10 + ''#10 +
     // Styles 4-7 shade a lit surface, so they need the normal in world
@@ -2393,8 +2887,20 @@ const
     // thinning the splat), the colour keeps a vec3(0.025) floor so black
     // pupils stay faintly visible, and the blend is a premultiplied
     // alpha-over. Every other eye style keeps the existing path below.
-    '            float splatCov = smoothstep(0.01, 0.22, core);'#10 + '            a = clamp(splatCov * uAlpha, 0.0, 1.0);'#10 + '            if (a <= 0.004) continue;'#10 + '            src = vec4(clamp(max(col.rgb * uEyeBrightness + vec3(0.28, 0.34, 0.42) * max(uEyeBrightness - 1.0, 0.0), vec3(0.025)), 0.0, 1.0) * a, a);'#10 + '            dst = imageLoad(uOutput, px);'#10 + '            outA = clamp(dst.a + src.a * (1.0 - dst.a), 0.0, 1.0);'#10 + '            outRGB = clamp(dst.rgb + src.rgb * (1.0 - dst.a), 0.0, outA);'#10 + '          } else {'#10 +
-    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 16u) continue;'#10 + '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 + '          dst = imageLoad(uOutput, px);'#10 + '          outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '          outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '          }'#10 + '        } else {'#10 + '          if (frontDepth == 0u || frontDepth == 4294967295u || depthU32 > frontDepth + 12u) continue;'#10 + '          float splatCov = smoothstep(0.01, 0.25, core);'#10 + '          vec2 uv = vec2(0.0);'#10 + '          float r = 1.0;'#10 +
+    '            float splatCov = smoothstep(0.01, 0.22, core);'#10 + '            a = clamp(splatCov * uAlpha, 0.0, 1.0);'#10 + '            if (a <= 0.004) continue;'#10 + '            src = vec4(clamp(max(col.rgb * uEyeBrightness + vec3(0.28, 0.34, 0.42) * max(uEyeBrightness - 1.0, 0.0), vec3(0.025)), 0.0, 1.0) * a, a);'#10 +
+    {$IFDEF MSWINDOWS}
+    '            dst = imageLoad(uOutput, px);'#10 +
+    {$ELSE}
+    '            dst = imageLoad(uInput, px);'#10 +
+    {$ENDIF}
+    '            outA = clamp(dst.a + src.a * (1.0 - dst.a), 0.0, 1.0);'#10 + '            outRGB = clamp(dst.rgb + src.rgb * (1.0 - dst.a), 0.0, outA);'#10 + '          } else {'#10 +
+    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 16u) continue;'#10 + '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 +
+    {$IFDEF MSWINDOWS}
+    '          dst = imageLoad(uOutput, px);'#10 +
+    {$ELSE}
+    '          dst = imageLoad(uInput, px);'#10 +
+    {$ENDIF}
+    '          outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '          outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '          }'#10 + '        } else {'#10 + '          if (frontDepth == 0u || frontDepth == 4294967295u || depthU32 > frontDepth + 12u) continue;'#10 + '          float splatCov = smoothstep(0.01, 0.25, core);'#10 + '          vec2 uv = vec2(0.0);'#10 + '          float r = 1.0;'#10 +
     // Biomech scale plates span the full glow disc so the dark plate rim
     // stays inside the drawn scale; uv is the local disc coordinate (-1..1).
   '          if (uHoloStyle == 7 && !innerCore) {'#10 + '            uv = d2v / max(glowRadius, 0.0001);'#10 + '            r = length(uv);'#10 + '            splatCov = 1.0 - smoothstep(0.92, 0.995, r);'#10 + '          }'#10 + '          a = clamp(splatCov * min(baseIntensity + 0.75, 1.0), 0.0, 1.0);'#10 + '          if (a <= 0.01) continue;'#10 +
@@ -2417,10 +2923,16 @@ const
   '          if (uHoloStyle == 7 && !innerCore) {'#10 + '            uint scaleLayer = (idx * 7u) % 3u;'#10 + '            float edgeMask = 1.0 - smoothstep(0.62, 0.98, r);'#10 + '            vec3 scaleN = normalize(N + vec3(uv.x * 0.72, uv.y * 0.72, 0.25));'#10 + '            float shoulderMask = smoothstep(-0.78, -0.55, N.y);'#10 + '            vec3 scaleKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '            float ndlPlate = clamp(dot(scaleN, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 +
   '            float plateSpec = pow(max(dot(scaleN, scaleKeyDir), 0.0), 26.0) * shoulderMask;'#10 + '            vec3 plateCol;'#10 + '            vec3 plateObsidian = mix(vec3(0.03, 0.035, 0.055), uFaceColor.rgb, 0.35) * vec3(0.5);'#10 + '            if (scaleLayer == 0u) {'#10 + '              plateCol = mix(col.rgb, vec3(0.72, 0.56, 0.24) * (0.55 + 0.45 * ndlPlate), 0.82);'#10 + '              plateCol += uAccentColor.rgb * 0.08 * (0.5 + 0.5 * sin(uTime * 1.6 + float(idx) * 0.71));'#10 +
   '              plateCol += plateSpec * mix(vec3(0.95, 0.97, 1.0), uAccentColor.rgb, 0.20) * 1.20;'#10 + '            } else {'#10 + '              plateCol = mix(col.rgb, mix(plateObsidian, uAccentColor.rgb, 0.30 + 0.70 * ndlPlate), 0.85);'#10 + '              plateCol += plateSpec * mix(vec3(0.85, 0.92, 1.0), uAccentColor.rgb, 0.35) * 0.85;'#10 + '            }'#10 + '            outRGB = clamp(plateCol * edgeMask, 0.0, 1.0) * finalAlpha;'#10 + '          } else {'#10 + '            outRGB = clamp(col.rgb, 0.0, 1.0) * finalAlpha;'#10 + '          }'#10 + '        }'#10 +
-'      } else {'#10 + '        a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '        if (a <= 0.004) continue;'#10 + '        src = vec4(col.rgb * a, a);'#10 + '        dst = imageLoad(uOutput, px);'#10 + '        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '        outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      }'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
+'      } else {'#10 + '        a = clamp((core + glow) * baseIntensity, 0.0, 1.0);'#10 + '        if (a <= 0.004) continue;'#10 + '        src = vec4(col.rgb * a, a);'#10 +
+{$IFDEF MSWINDOWS}
+'        dst = imageLoad(uOutput, px);'#10 +
+{$ELSE}
+'        dst = imageLoad(uInput, px);'#10 +
+{$ENDIF}
+'        outA = clamp(max(dst.a, src.a) + min(dst.a, src.a) * 0.25, 0.0, 1.0);'#10 + '        outRGB = clamp(max(dst.rgb, src.rgb) + min(dst.rgb, src.rgb) * 0.25, 0.0, outA);'#10 + '      }'#10 + '      imageStore(uOutput, px, vec4(outRGB, outA));'#10 + '    }'#10 + '  }'#10 + '}';
 
 
-    //==============================================================================
+//==============================================================================
 // Construct / Destroy
 //==============================================================================
 constructor TSkChaos.Create(AOwner: TComponent);
@@ -2494,14 +3006,25 @@ begin
   FMouthColor := $FF00BFFF;
   FMouthState := msMin;
   FEyeState := esOpen;
+{$IFDEF MSWINDOWS}
   FHighlightActive := False;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
   { Alive highlighter entity for the organic overlay; tinted from the
     accent colour and advanced / drawn by the full-desktop overlay control
     through RenderHighlighterOverlay (this control is too small to host
     it without clipping the entity at its edges). }
   FHighlighter := TAliveHighlighter.Create;
   FHighlighter.Color := FAccentColor;
+{$ENDIF}
+  {$IFDEF MSWINDOWS}
   FParticleBudget := DEFAULT_PARTICLE_BUDGET;
+  {$ELSE}
+  {   v0.53 - mobile default: ~120k keeps the GLES 3.1 compute dispatch,
+    the SSBO upload and the splat loop inside a phone's thermal envelope
+    (MOBILE_PARTICLE_BUDGET); desktop keeps the unchanged 250k default. }
+  FParticleBudget := MOBILE_PARTICLE_BUDGET;
+  {$ENDIF}
   { uChaosLevel stays wired for the legacy depth-map shader; with no UI
     knob the drift level is fixed at 0 = none. }
   FChaosLevel := 0.0;
@@ -2623,8 +3146,10 @@ begin
   { AI / voice defaults: nothing audio is created until the panel activates
     it (both toggles stay False; the pipeline is built on demand). The
     gesture springs start at rest. }
+{$IFDEF MSWINDOWS}
   FAIClient := nil;
   FVoicePipeline := nil;
+{$ENDIF}
   FVoiceTtsEnabled := False;
   FVoiceSttEnabled := False;
   FPendingVoiceActivation := False;
@@ -2637,11 +3162,13 @@ begin
     pushed from the panel's Voice tab through ai.ini [Voice]. }
   FWakeWord := 'chaos';
   FWakeWordAlways := False;
+{$IFDEF MSWINDOWS}
   {   - webcam: the module itself is cheap (locks + events, no device is
     touched until Start) so it always exists; FaceFollowEnabled /
     AutoCamWatch state arrive from ai.ini through ApplyAiSettingsToChaos /
     the panel toggles. Face-follow blend starts detached (0). }
   FWebcam := TYutaniWebcam.Create;
+{$ENDIF}
   FAutoCamWatchEnabled := False;
   FAutoCamWatchIntervalSec := 60;
   FFaceFollowBlend := 0;
@@ -2701,12 +3228,14 @@ begin
   FGpuRecommendedParticles := 0;
   FActiveVoskModelDir := '';
   FActivePiperVoice := '';
+{$IFDEF MSWINDOWS}
   {   - Paket B: system senses stack (created here, polled from the render
     thread in RenderEffect; the object owns its interval timers and locks
     itself), touch poke state starts cold (cursor outside, threshold
     pre-rolled so the first touch-in counts toward a fresh random trigger)
     and the pending speaker id starts at the first voice. }
   FSystemSenses := TYutaniSystemSenses.Create;
+{$ENDIF}
   FSensesContextSec := 0;
   FStartupGreeted := False;
   FStartupGreetAtMS := 0;
@@ -2768,28 +3297,39 @@ begin
   finally
     TMonitor.Exit(VoiceInitLock);
   end;
+{$IFDEF MSWINDOWS}
   FreeAndNil(FVoicePipeline);
   FreeAndNil(FAIClient);
+{$ENDIF}
   {   - webcam first, before the locks below die: ShutdownAndWait flags the
     module, waits for in-flight capture sessions (the background "look at
     me" / auto-glance threads bracket themselves with BeginSession /
     EndSession), Stop disconnects the driver and JOINS the worker thread.
     After this no callback can reference the avatar's webcam any more. }
   FWebcamShutdownIssued := True;
+{$IFDEF MSWINDOWS}
   if FWebcam <> nil then
   begin
     FWebcam.ShutdownAndWait(4500);
     FWebcam.Stop;
   end;
   FreeAndNil(FWebcam);
+{$ENDIF}
+{$IFDEF MSWINDOWS}
   {   - Paket B: the senses stack is a plain TObject with no threads -
     freeing it right after the pipeline / client is safe; a queued
     TThread.Queue callback may still reference Self, but those guards
     (csDestroying) ran before inherited destroyed the component. }
   FreeAndNil(FSystemSenses);
+{$ENDIF}
   inherited;
   FreeAndNil(FDepthMap);
+  {   v0.53 - GL teardown after the render thread joined (inherited
+    destructor -> StopThread -> WaitFor): WGL / EGL symmetric cleanup. }
+  CleanupGLContext;
+{$IFDEF MSWINDOWS}
   FreeAndNil(FHighlighter);
+{$ENDIF}
   FreeAndNil(FDataLock);
   FreeAndNil(FDebugLog);
   FreeAndNil(FDebugLogLock);
@@ -2873,6 +3413,7 @@ end;
   AI client + voice pipeline integration
 ==============================================================================}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.EnsureAIClient(const ABaseURL, AModel, AApiKey, ASystemPrompt: string);
 begin
   { On-demand creation - independent of the voice toggles: pure text chat
@@ -2899,7 +3440,9 @@ begin
   FAIClient.OnResponse := HandleAIResponse;
   FAIClient.OnError := HandleAIError;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.AskAI(const AText: string);
 var
   MrxCmd: string;
@@ -2968,7 +3511,9 @@ begin
   FAIClient.AskAsync(AText);
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.WantsWebcamVision(const AText: string): Boolean;
 const
   {   - on-demand cam phrases (voice + chat trigger, spec list plus the
@@ -2986,7 +3531,9 @@ begin
       Exit(True);
   Result := False;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.AskAIWithWebcam(const AText: string);
 begin
   {   - multimodal webcam turn. The capture (camera start -> one fresh
@@ -3034,6 +3581,7 @@ begin
         end);
     end).Start;
 end;
+{$ENDIF}
 
 procedure TSkChaos.SetAutoCamWatchIntervalSec(const Value: Integer);
 begin
@@ -3042,6 +3590,7 @@ begin
   FAutoCamWatchIntervalSec := EnsureRange(Value, 15, 300);
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SpeakVoice(const AText: string);
 begin
   { Every direct TTS trigger (panel Test-TTS button, Direct Speak, tray menu)
@@ -3065,7 +3614,9 @@ begin
   end;
   FVoicePipeline.Say(AText);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.StopSpeaking;
 begin
   { Package D - Stop button on the Direct Speak tab. ASSUMPTION: the
@@ -3095,7 +3646,9 @@ end;
 {==============================================================================
     - Paket B: system senses, startup greeting, avatar touch poke
 ==============================================================================}
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SendAiEvent(const AEventText: string; AWake: Boolean);
 begin
   {   - Paket B: internal event bridge (MAIN thread - the render thread
@@ -3121,7 +3674,9 @@ begin
   AppendDebugLog('AI internal event: "' + Copy(Trim(AEventText), 1, 140) + '"');
   FAIClient.SendEvent(AEventText);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SendStartupGreeting;
 begin
   {   - Paket B: one-time startup greeting, 2.5 s after the first rendered
@@ -3136,7 +3691,9 @@ begin
   FStartupGreeted := True;
   SendAiEvent('Startup complete. Greet the user briefly in character and ' + 'make a witty, natural remark based on the current [SYSTEM_SENSES] ' + 'hardware specs or uptime. You may also playfully react to unusual ' + 'times of day if the clock shows one (middle of the night / very early ' + 'morning). Keep it short - one spoken sentence plus one witty remark.', True);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.PollSystemSenses(ADeltaTime: Double);
 var
   Reflex: string;
@@ -3182,6 +3739,7 @@ begin
       end);
   end;
 end;
+{$ENDIF}
 
 procedure TSkChaos.UpdateTouchPoke(ADeltaTime: Double; const ALocal: TPointF; AInsideControl: Boolean);
 var
@@ -3221,7 +3779,7 @@ begin
       FNextTouchTriggerSec := 2.0 + Random * 3.5;
     end;
     FTouchDurationSec := FTouchDurationSec + ADeltaTime;
-    if (FTouchDurationSec >= FNextTouchTriggerSec) and (UInt64(GetTickCount64) >= FTouchCooldownUntilMS) then
+    if (FTouchDurationSec >= FNextTouchTriggerSec) and (UInt64(TThread.GetTickCount) >= FTouchCooldownUntilMS) then
     begin
       { Classify the zone from the normalised cursor position. }
       RelX := FMouseNormX;
@@ -3233,7 +3791,7 @@ begin
       Duration := FTouchDurationSec;
       { Cooldown: 15 s + a random 0..5 s (spec: at least 15-20 s) so the
         AI is never poked-spammed while the user plays with the field. }
-      FTouchCooldownUntilMS := UInt64(GetTickCount64) + 15000 + UInt64(Trunc(Random * 5.0) * 1000);
+      FTouchCooldownUntilMS := UInt64(TThread.GetTickCount) + 15000 + UInt64(Trunc(Random * 5.0) * 1000);
       AppendDebugLog(Format('Avatar touched: zone %s, %.1f s', [ZoneName, Duration]));
       TThread.Queue(nil,
         procedure
@@ -3260,6 +3818,7 @@ begin
   end;
 end;
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.GetVoiceSpeakerId: Integer;
 begin
   {   - Paket B: live pipeline wins (the worker reads it per utterance);
@@ -3269,7 +3828,9 @@ begin
   else
     Result := FPendingSpeakerId;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetVoiceSpeakerId(const Value: Integer);
 var
   Clamped: Integer;
@@ -3288,7 +3849,9 @@ begin
     FVoicePipeline.SpeakerId := Clamped;
   AppendDebugLog(Format('Piper speaker id set to %d', [Clamped]));
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.GetVoiceSpeakerCount: Integer;
 begin
   {   - Paket B: the live pipeline's num_speakers (from the .onnx.json
@@ -3299,7 +3862,9 @@ begin
   else
     Result := 1;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
 var
   AVoskModelDirBefore, APiperVoiceBefore: string;
@@ -3332,7 +3897,9 @@ begin
   if FVoiceTtsEnabled or FVoiceSttEnabled then
     SetupVoicePipeline(AVoskModelDir, APiperVoice);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.ActivatePendingVoiceAsync(const AVoskModelDir: string; const APiperVoice: string);
 var
   Chaos: TSkChaos;
@@ -3391,7 +3958,9 @@ begin
       end;
     end);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetSynthSoundFontPath(const AValue: string);
 begin
   {   - SF2 pick onto the avatar: ALWAYS store (a later pipeline build
@@ -3408,7 +3977,9 @@ begin
       AppendDebugLog('SoundFont load failed (kept previous font): ' + AValue);
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
 var
   PiperModel, PiperTokens, PiperEspeak, PiperLexicon: string;
@@ -3516,7 +4087,9 @@ begin
     end;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.ResolvePiperSidecars(const AOnnxPath, AOnnxFolder: string; out ATokens, AEspeak, ALexicon: string);
 var
   Base, Cand: string;
@@ -3559,7 +4132,9 @@ begin
       CheckBase;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.FindFirstOnnxNested(const AFolder: string): string;
 var
   SR: TSearchRec;
@@ -3588,7 +4163,9 @@ begin
     FindClose(SR);
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.FindFirstOnnxInFolder(const AFolder: string): string;
 var
   SR: TSearchRec;
@@ -3604,7 +4181,9 @@ begin
     FindClose(SR);
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetVoiceTtsEnabled(const Value: Boolean);
 begin
   if FVoiceTtsEnabled = Value then
@@ -3628,7 +4207,9 @@ begin
     FVoiceStatusText := 'Idle';
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetVoiceSttEnabled(const Value: Boolean);
 begin
   if FVoiceSttEnabled = Value then
@@ -3652,12 +4233,16 @@ begin
   end;
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleSpeechPartial(Sender: TObject; const AText: string; AIsFinal: Boolean);
 begin
   { Live partial transcription - nothing to drive yet. }
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleSpeechFinal(Sender: TObject; const AText: string; AIsFinal: Boolean);
 var
   Low: string;
@@ -3734,6 +4319,7 @@ begin
   FVoiceStatusText := 'Thinking';
   AskAI(AText);
 end;
+{$ENDIF}
 
 function TSkChaos.SplitWakeWords(const AValue: string): TArray<string>;
 var
@@ -3802,6 +4388,7 @@ begin
   Result := Matched;
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleAIThinking(Sender: TObject);
 begin
   { Slight thinking tilt while the request runs. }
@@ -3810,7 +4397,9 @@ begin
   FVoiceStatusText := 'Thinking';
   AppendDebugLog('AI request sent - waiting for response');
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleAIActionTag(Sender: TObject; const ATag: string);
 begin
   AppendDebugLog('AI action tag: ' + ATag);
@@ -3821,7 +4410,9 @@ begin
     there before firing. }
   HandleAICommandTag(ATag);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleAIResponse(Sender: TObject; const ASpokenText: string);
 var
   Cleaned, RemovedTags: string;
@@ -3855,6 +4446,7 @@ begin
     FVoiceStatusText := 'Idle';
   NotifyActivity;
 end;
+{$ENDIF}
 
 function TSkChaos.StripActionTags(const AText: string; out ARemoved: string): string;
 var
@@ -3903,13 +4495,16 @@ begin
     Delete(Result, Pos('  ', Result), 1);
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleAIError(Sender: TObject; const AErrorMsg: string);
 begin
   { The exact failure reason stays visible on the panel's status label. }
   FVoiceStatusText := 'Fallback: ' + AErrorMsg;
   AppendDebugLog('AI request error: ' + AErrorMsg);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleVoiceTtsStart(Sender: TObject; const AMsg: string);
 begin
   { Debug-log EVERY TTS start: a failure in AttachEngine or SpeakViaSherpa
@@ -3919,7 +4514,9 @@ begin
   FVoiceStatusText := 'Speaking';
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleVoiceTtsEnd(Sender: TObject; const AMsg: string);
 begin
   AppendDebugLog('TTS finished');
@@ -3941,7 +4538,9 @@ begin
   end;
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleVoiceError(Sender: TObject; const AMsg: string);
 begin
   { EVERY TTS error goes to the debug log too (AttachEngine /
@@ -3951,12 +4550,15 @@ begin
   FVoiceStatusText := 'Fallback: ' + AMsg;
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleVoiceFallback(Sender: TObject; const AMsg: string);
 begin
   FVoiceStatusText := 'Fallback: ' + AMsg;
   AppendDebugLog('Voice fallback: ' + AMsg);
 end;
+{$ENDIF}
 
 procedure TSkChaos.ApplyHeadGesture(const ATag: string);
 var
@@ -4019,6 +4621,7 @@ end;
     - AI autonomy: confirmation engine, look overrides, desktop actions
 ==============================================================================}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.RequestConfirmation(const AActionId, AActionArg, AQuestionText: string; ATimeoutSec: Integer);
 var
   Question: string;
@@ -4046,7 +4649,9 @@ begin
   FVoiceStatusText := 'Confirm? ' + AActionId;
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.ConfirmPendingAction(const AUtterance: string): Boolean;
 var
   Low: string;
@@ -4092,7 +4697,9 @@ begin
     FPendingExpireTick := 0;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.CancelPendingAction(const AReason: string);
 begin
   { Drops the parked action immediately - 'nein' / 'abbrechen' / 'cancel',
@@ -4105,7 +4712,9 @@ begin
   FPendingActionArg := '';
   FPendingExpireTick := 0;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.HasPendingConfirmation: Boolean;
 begin
   { True while a request is parked AND still inside its window; an expired
@@ -4115,6 +4724,8 @@ begin
     CancelPendingAction('timeout');
 end;
 
+{$IFDEF MSWINDOWS}
+{$ENDIF}
 procedure TSkChaos.ExecuteConfirmedAction(const AActionId, AActionArg: string);
 var
   LowId: string;
@@ -4158,6 +4769,7 @@ begin
   else
     AppendDebugLog('Confirmed action has no handler: "' + AActionId + '"');
 end;
+{$ENDIF}
 
 procedure TSkChaos.CommandLookDirection(const ADirection: string);
 var
@@ -4230,6 +4842,7 @@ begin
   NotifyActivity;
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleClickCommand(const AArg: string);
 var
   CommaPos: Integer;
@@ -4286,7 +4899,9 @@ begin
       RunBezierCursorGlide(TargetX, TargetY, 500);
     end).Start;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.RunBezierCursorGlide(ATargetX, ATargetY: Integer; AMoveMs: Integer);
 var
   StartPt, CtrlPt: TPoint;
@@ -4344,6 +4959,8 @@ begin
   mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
 end;
 
+{$IFDEF MSWINDOWS}
+{$ENDIF}
 function TSkChaos.FindStartMenuShortcut(const ASearchTerm: string): string;
 var
   LowTerm: string;
@@ -4397,7 +5014,9 @@ begin
     CoTaskMemFree(CommonPrograms);
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleOpenAppCommand(const ASearchTerm: string);
 var
   LnkPath: string;
@@ -4421,7 +5040,9 @@ begin
   end;
   RequestConfirmation('open_app', LnkPath, 'Ich habe "' + ChangeFileExt(ExtractFileName(LnkPath), '') + '" gefunden. Soll ich es starten?', 15);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleAICommandTag(const ATag: string);
 var
   LowTag, Arg: string;
@@ -4584,7 +5205,9 @@ begin
   end;
   AppendDebugLog('Unknown AI command tag: "' + ATag + '"');
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HandleSynthCommandTag(const AArg: string);
 var
   Parts: TArray<string>;
@@ -4712,6 +5335,7 @@ begin
   else
     AppendDebugLog('Unknown synth kind: "' + AArg + '"');
 end;
+{$ENDIF}
 
 procedure TSkChaos.UpdateGestureSprings(ADeltaTime: Double);
 begin
@@ -4842,6 +5466,7 @@ begin
   FCursorLookY := EnsureRange(FCursorLookY, -0.65, 0.65);
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.UpdateWebcamFaceGaze(DeltaTime: Double; AMouseIdle: Boolean);
 var
   HasFace, FollowOn: Boolean;
@@ -4895,6 +5520,7 @@ begin
   FCursorLookX := FCursorLookX + (FFaceTargetX - FCursorLookX) * FFaceFollowBlend;
   FCursorLookY := FCursorLookY + (FFaceTargetY - FCursorLookY) * FFaceFollowBlend;
 end;
+{$ENDIF}
 
 procedure TSkChaos.UpdateGlitch(ADeltaTime: Double);
 begin
@@ -4916,6 +5542,7 @@ begin
     FGlitchAmount := 1.0;
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.UpdateLipSync(ADeltaTime: Double);
 var
   Target: Single;
@@ -4953,6 +5580,7 @@ begin
       NotifyActivity;
   end;
 end;
+{$ENDIF}
 
 procedure TSkChaos.LoadDepthMap(const AFileName: string);
 begin
@@ -4985,6 +5613,7 @@ end;
 // GL Setup
 //==============================================================================
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.InitOffscreenGL: Boolean;
 var
   PFD: TPixelFormatDescriptor;
@@ -5059,6 +5688,10 @@ begin
   //renderer on thread 1 and higher
   SetThreadAffinityMask(GetCurrentThread, $03);
   SetThreadPriority(GetCurrentThread, THREAD_PRIORITY_ABOVE_NORMAL);
+  {   v0.53 - runtime dialect probe: a desktop 4.3 Core context reports
+    plain "4.3.x ..." (no 'OpenGL ES'), so FIsGLES stays False and every
+    shader keeps its original #version 430 core header. }
+  FIsGLES := DetectIsGLES;
   InitShaders;
   InitGLResources;
   FGLReady := True;
@@ -5083,7 +5716,113 @@ begin
   end;
   Result := True;
 end;
+{$ELSE}
+function TSkChaos.InitOffscreenGL: Boolean;
+var
+  CfgAttribs: array[0..12] of Integer;
+  CtxAttribs: array[0..4] of Integer;
+  PbufAttribs: array[0..4] of Integer;
+  Cfg: Pointer;
+  NumCfg, Major, Minor: Integer;
+  Renderer, Version: AnsiString;
+begin
+  { Android / Linux: headless EGL + Pbuffer OpenGL ES 3.1 context, the
+    uDataSetGLESFilter.pas recipe. Runs on the render thread (the only
+    thread that ever touches GL), long before the first dispatch, so the
+    FMX UI thread and its own surface context stay completely untouched. }
+  Result := False;
+  if FGLReady then
+    Exit(True);
+  if FGLFailed then
+    Exit(False);
+  try
+    EglEnsureLoaded;
+    FEGLDisplay := FnEglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if FEGLDisplay = nil then
+      raise Exception.Create('eglGetDisplay failed.');
+    if not FnEglInitialize(FEGLDisplay, @Major, @Minor) then
+      raise Exception.Create('eglInitialize failed.');
 
+    CfgAttribs[0] := EGL_SURFACE_TYPE;    CfgAttribs[1] := EGL_PBUFFER_BIT;
+    CfgAttribs[2] := EGL_RENDERABLE_TYPE; CfgAttribs[3] := EGL_OPENGL_ES3_BIT;
+    CfgAttribs[4] := EGL_RED_SIZE;        CfgAttribs[5] := 8;
+    CfgAttribs[6] := EGL_GREEN_SIZE;      CfgAttribs[7] := 8;
+    CfgAttribs[8] := EGL_BLUE_SIZE;       CfgAttribs[9] := 8;
+    CfgAttribs[10] := EGL_ALPHA_SIZE;     CfgAttribs[11] := 8;
+    CfgAttribs[12] := EGL_NONE;
+    NumCfg := 0;
+    Cfg := nil;
+    if (not FnEglChooseConfig(FEGLDisplay, @CfgAttribs[0], @Cfg, 1, @NumCfg)) or (NumCfg < 1) then
+      raise Exception.Create('eglChooseConfig found no ES3 pbuffer config.');
+
+    PbufAttribs[0] := EGL_WIDTH;  PbufAttribs[1] := 1;
+    PbufAttribs[2] := EGL_HEIGHT; PbufAttribs[3] := 1;
+    PbufAttribs[4] := EGL_NONE;
+    FEGLSurface := FnEglCreatePbufferSurface(FEGLDisplay, Cfg, @PbufAttribs[0]);
+    if FEGLSurface = nil then
+      raise Exception.Create('eglCreatePbufferSurface failed.');
+
+    { Request OpenGL ES 3.1 (CLIENT_VERSION 3 + MINOR_VERSION 1); drivers
+      that reject the minor attribute get a plain 3.0 request - the
+      compute support check below still gates everything hard. }
+    CtxAttribs[0] := EGL_CONTEXT_CLIENT_VERSION; CtxAttribs[1] := 3;
+    CtxAttribs[2] := EGL_CONTEXT_MINOR_VERSION;  CtxAttribs[3] := 1;
+    CtxAttribs[4] := EGL_NONE;
+    FEGLContext := FnEglCreateContext(FEGLDisplay, Cfg, EGL_NO_CONTEXT, @CtxAttribs[0]);
+    if FEGLContext = nil then
+    begin
+      CtxAttribs[0] := EGL_CONTEXT_CLIENT_VERSION; CtxAttribs[1] := 3;
+      CtxAttribs[2] := EGL_NONE;
+      FEGLContext := FnEglCreateContext(FEGLDisplay, Cfg, EGL_NO_CONTEXT, @CtxAttribs[0]);
+    end;
+    if FEGLContext = nil then
+      raise Exception.Create('eglCreateContext failed.');
+    if not FnEglMakeCurrent(FEGLDisplay, FEGLSurface, FEGLSurface, FEGLContext) then
+      raise Exception.Create('eglMakeCurrent failed.');
+    FContextBound := True;
+
+    LoadGLFunctions;
+    if (not Assigned(FnDispatchCompute)) or (not Assigned(FnBindImageTexture)) then
+      raise Exception.Create('OpenGL ES 3.1 compute shaders not available on this device.');
+    {$IFDEF ANDROID}
+    FIsGLES := True;
+    {$ELSE}
+    FIsGLES := DetectIsGLES;
+    {$ENDIF}
+    if not FIsGLES then
+      AppendDebugLog('EGL context does not report OpenGL ES - shader headers stay desktop GLSL 4.30');
+    InitShaders;
+    InitGLResources;
+    FGLReady := True;
+
+
+    { Lightweight GPU snapshot for GLES: renderer + version strings instead
+      of the desktop Yutani.GPUInfo benchmark, plus the mobile budget as
+      the recommendation. }
+    Renderer := '';
+    Version := '';
+    if Assigned(FnGetString) then
+    begin
+      Renderer := AnsiString(FnGetString(GL_RENDERER));
+      Version := AnsiString(FnGetString(GL_VERSION));
+    end;
+    FGpuInfoText := string(Renderer) + ' / ' + string(Version);
+    FGpuRecommendedParticles := MOBILE_PARTICLE_BUDGET;
+    AppendDebugLog('Headless EGL GLES context ready: ' + FGpuInfoText +
+      Format(' (EGL %d.%d, budget %d)', [Major, Minor, MOBILE_PARTICLE_BUDGET]));
+    Result := True;
+  except
+    on E: Exception do
+    begin
+      FGLFailed := True;
+      AppendDebugLog('EGL init FAILED: ' + E.Message);
+      EglRelease;
+      Result := False;
+    end;
+  end;
+end;
+{$ENDIF}
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.LoadGLFunctions;
 
   function GetProc(const Name: AnsiString): Pointer;
@@ -5133,6 +5872,14 @@ begin
   FnActiveTexture := GetProc('glActiveTexture');
   FnBindImageTexture := GetProc('glBindImageTexture');
   FnGetTexImage := GetProc('glGetTexImage');
+  {   v0.53 - shared cross-platform additions (version probe + GLES FBO
+    readback); core functions, present on desktop GL as well. }
+  FnGetString := GetProc('glGetString');
+  FnGenFramebuffers := GetProc('glGenFramebuffers');
+  FnDeleteFramebuffers := GetProc('glDeleteFramebuffers');
+  FnBindFramebuffer := GetProc('glBindFramebuffer');
+  FnFramebufferTexture2D := GetProc('glFramebufferTexture2D');
+  FnReadPixels := GetProc('glReadPixels');
   FnCreateContextAttribs := GetProc('wglCreateContextAttribsARB');
   if not Assigned(FnDispatchCompute) or not Assigned(FnBindImageTexture) then
     raise Exception.Create('OpenGL 4.3 Compute Shaders nicht verfuegbar');
@@ -5141,7 +5888,235 @@ begin
      back to the classic map/copy path. }
   FHasBufferStorage := USE_PERSISTENT_PBO_READBACK and Assigned(FnBufferStorage);
 end;
+{$ELSE}
+procedure TSkChaos.LoadGLFunctions;
 
+  function GetProc(const Name: AnsiString): Pointer;
+  begin
+    Result := GLESLoadProc(Name);
+  end;
+
+begin
+  FnCreateShader := GetProc('glCreateShader');
+  FnDeleteShader := GetProc('glDeleteShader');
+  FnShaderSource := GetProc('glShaderSource');
+  FnCompileShader := GetProc('glCompileShader');
+  FnGetShaderiv := GetProc('glGetShaderiv');
+  FnGetShaderInfoLog := GetProc('glGetShaderInfoLog');
+  FnCreateProgram := GetProc('glCreateProgram');
+  FnAttachShader := GetProc('glAttachShader');
+  FnLinkProgram := GetProc('glLinkProgram');
+  FnDeleteProgram := GetProc('glDeleteProgram');
+  FnGetProgramiv := GetProc('glGetProgramiv');
+  FnGetProgramInfoLog := GetProc('glGetProgramInfoLog');
+  FnUseProgram := GetProc('glUseProgram');
+  FnGetUniformLocation := GetProc('glGetUniformLocation');
+  FnUniform1f := GetProc('glUniform1f');
+  FnUniform2f := GetProc('glUniform2f');
+  FnUniform3f := GetProc('glUniform3f');
+  FnUniform4f := GetProc('glUniform4f');
+  FnUniform1i := GetProc('glUniform1i');
+  FnUniform1ui := GetProc('glUniform1ui');
+  FnDispatchCompute := GetProc('glDispatchCompute');
+  FnMemoryBarrier := GetProc('glMemoryBarrier');
+  FnGenBuffers := GetProc('glGenBuffers');
+  FnDeleteBuffers := GetProc('glDeleteBuffers');
+  FnBindBuffer := GetProc('glBindBuffer');
+  FnBufferData := GetProc('glBufferData');
+  FnBufferSubData := GetProc('glBufferSubData');
+  FnBindBufferBase := GetProc('glBindBufferBase');
+  FnMapBufferRange := GetProc('glMapBufferRange');
+  FnBufferStorage := GetProc('glBufferStorage');
+  FnUnmapBuffer := GetProc('glUnmapBuffer');
+  FnGenTextures := GetProc('glGenTextures');
+  FnDeleteTextures := GetProc('glDeleteTextures');
+  FnBindTexture := GetProc('glBindTexture');
+  FnTexParameteri := GetProc('glTexParameteri');
+  FnTexStorage2D := GetProc('glTexStorage2D');
+  FnActiveTexture := GetProc('glActiveTexture');
+  FnBindImageTexture := GetProc('glBindImageTexture');
+  FnGetTexImage := GetProc('glGetTexImage');
+  FnGetString := GetProc('glGetString');
+  FnGenFramebuffers := GetProc('glGenFramebuffers');
+  FnDeleteFramebuffers := GetProc('glDeleteFramebuffers');
+  FnBindFramebuffer := GetProc('glBindFramebuffer');
+  FnFramebufferTexture2D := GetProc('glFramebufferTexture2D');
+  FnReadPixels := GetProc('glReadPixels');
+  if not Assigned(FnDispatchCompute) or not Assigned(FnBindImageTexture) then
+    raise Exception.Create('OpenGL ES 3.1 Compute Shaders nicht verfuegbar');
+  { glBufferStorage is GL 4.4 / ES 3.2 - GLES 3.1 has neither the function
+    nor the persistent-mapped readback, so the classic glMapBufferRange +
+    System.Move + glUnmapBuffer path below is the ONLY readback here. }
+  FHasBufferStorage := False;
+end;
+{$ENDIF}
+
+{   v0.53 - runtime shader header translation (see the interface comment):
+  swaps the leading '#version 430 core' of a compute source for the GLSL ES
+  3.10 header and leaves every other line untouched. }
+function PrepareShaderForGL(const ASrc: AnsiString; AIsGLES: Boolean): AnsiString;
+const
+  DESKTOP_HEADER: AnsiString = '#version 430 core';
+  ES_HEADER: AnsiString =
+    '#version 310 es'#10 +
+    'precision highp float;'#10 +
+    'precision highp int;'#10 +
+    'precision highp image2D;'#10;
+var
+  P: Integer;
+begin
+  if not AIsGLES then
+    Exit(ASrc);
+  P := Pos(DESKTOP_HEADER, ASrc);
+  if P > 0 then
+    Result := Copy(ASrc, 1, P - 1) + ES_HEADER + Copy(ASrc, P + Length(DESKTOP_HEADER) + 1, MaxInt)
+  else
+  begin
+    { Unexpected header layout: prepend the ES header verbatim and let the
+      compiler log report the (then duplicated) version line. }
+    Result := ES_HEADER + ASrc;
+  end;
+end;
+
+{ Runtime dialect probe: True while the current context identifies itself
+  as OpenGL ES (glGetString(GL_VERSION) -> 'OpenGL ES 3.1 ...'). Called
+  once per context creation on the render thread. }
+function TSkChaos.DetectIsGLES: Boolean;
+var
+  V: AnsiString;
+begin
+  Result := False;
+  if not Assigned(FnGetString) then
+    Exit;
+  V := AnsiString(FnGetString(GL_VERSION));
+  if V = '' then
+    Exit;
+  Result := Pos(AnsiString('OpenGL ES'), V) > 0;
+end;
+
+{ UI thread (MouseDown / MouseMove): store the pointer position in
+  control-local coordinates plus its age stamp. Plain field writes - see
+  the field comment for the threading contract. }
+procedure TSkChaos.PublishTouchSample(const AX, AY: Single);
+begin
+  FTouchLocalX := AX;
+  FTouchLocalY := AY;
+  FTouchSampleTick := TStopwatch.GetTimestamp;
+  FTouchHasSample := True;
+end;
+
+{ Render thread: fresh sample? A finger lift / mouse leave simply stops
+  refreshing the stamp, so after TOUCH_SAMPLE_TIMEOUT the pointer counts
+  as outside the control (uMouseLocal parks at -9999, hover dim releases). }
+function TSkChaos.TouchSample(out ALocal: TPointF): Boolean;
+var
+  AgeSec: Double;
+begin
+  Result := False;
+  if (not FTouchHasSample) or (FTouchSampleTick = 0) then
+    Exit;
+  AgeSec := (TStopwatch.GetTimestamp - FTouchSampleTick) / TStopwatch.Frequency;
+  if AgeSec > TOUCH_SAMPLE_TIMEOUT then
+    Exit;
+  ALocal := PointF(FTouchLocalX, FTouchLocalY);
+  Result := True;
+end;
+
+{   v0.53 - GL teardown, called from the destructor AFTER inherited joined
+  the render thread (TSkiaCustomThreadedBase.Destroy -> StopThread ->
+  WaitFor), so this is the only thread left holding the context. Windows:
+  classic WGL teardown; Android / Linux: EGL release in the
+  uDataSetGLESFilter order (delete GL objects while the context is still
+  current, then unbind, destroy, terminate, dlclose ref-counted). }
+{$IFDEF MSWINDOWS}
+procedure TSkChaos.CleanupGLContext;
+begin
+  if FGLContext <> 0 then
+  begin
+    wglMakeCurrent(FDummyDC, FGLContext);
+    if Assigned(FnDeleteTextures) and (FOutputTex <> 0) then
+      FnDeleteTextures(1, @FOutputTex);
+    if Assigned(FnDeleteBuffers) then
+    begin
+      if FParticleSSBO <> 0 then
+        FnDeleteBuffers(1, @FParticleSSBO);
+      if FDepthSSBO <> 0 then
+        FnDeleteBuffers(1, @FDepthSSBO);
+      if FPBOs[0] <> 0 then
+        FnDeleteBuffers(1, @FPBOs[0]);
+      if FPBOs[1] <> 0 then
+        FnDeleteBuffers(1, @FPBOs[1]);
+    end;
+    if Assigned(FnDeleteProgram) then
+    begin
+      if FParticleProgram <> 0 then
+        FnDeleteProgram(FParticleProgram);
+      if FClearProgram <> 0 then
+        FnDeleteProgram(FClearProgram);
+      if FDepthProgram <> 0 then
+        FnDeleteProgram(FDepthProgram);
+      if FHoloProgram <> 0 then
+        FnDeleteProgram(FHoloProgram);
+    end;
+    wglMakeCurrent(0, 0);
+    wglDeleteContext(FGLContext);
+    FGLContext := 0;
+  end;
+  if (FDummyDC <> 0) and (FDummyWnd <> 0) then
+    ReleaseDC(FDummyWnd, FDummyDC);
+  if FDummyWnd <> 0 then
+    DestroyWindow(FDummyWnd);
+  FDummyWnd := 0;
+  FDummyDC := 0;
+  FGLReady := False;
+end;
+{$ELSE}
+procedure TSkChaos.CleanupGLContext;
+begin
+  if FEGLContext <> nil then
+  begin
+    { Delete the GL objects while the context is STILL current ... }
+    FnEglMakeCurrent(FEGLDisplay, FEGLSurface, FEGLSurface, FEGLContext);
+    if Assigned(FnDeleteTextures) and (FOutputTex <> 0) then
+      FnDeleteTextures(1, @FOutputTex);
+    if Assigned(FnDeleteBuffers) then
+    begin
+      if FParticleSSBO <> 0 then
+        FnDeleteBuffers(1, @FParticleSSBO);
+      if FDepthSSBO <> 0 then
+        FnDeleteBuffers(1, @FDepthSSBO);
+      if FPBOs[0] <> 0 then
+        FnDeleteBuffers(1, @FPBOs[0]);
+      if FPBOs[1] <> 0 then
+        FnDeleteBuffers(1, @FPBOs[1]);
+      if FFBO <> 0 then
+        FnDeleteFramebuffers(1, @FFBO);
+    end;
+    if Assigned(FnDeleteProgram) then
+    begin
+      if FParticleProgram <> 0 then
+        FnDeleteProgram(FParticleProgram);
+      if FClearProgram <> 0 then
+        FnDeleteProgram(FClearProgram);
+      if FDepthProgram <> 0 then
+        FnDeleteProgram(FDepthProgram);
+      if FHoloProgram <> 0 then
+        FnDeleteProgram(FHoloProgram);
+    end;
+    { ... now safe to detach + destroy the context itself. }
+    FnEglMakeCurrent(FEGLDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    FnEglDestroyContext(FEGLDisplay, FEGLContext);
+    FnEglDestroySurface(FEGLDisplay, FEGLSurface);
+    FnEglTerminate(FEGLDisplay);
+    FEGLContext := nil;
+    FEGLSurface := nil;
+    FEGLDisplay := nil;
+  end;
+  { Drop this instance's library reference (the last one closes the libs). }
+  EglRelease;
+  FGLReady := False;
+end;
+{$ENDIF}
 function TSkChaos.CompileShader(AShaderType: Cardinal; const ASrc: AnsiString): Cardinal;
 var
   SrcPtr: PAnsiChar;
@@ -5192,8 +6167,8 @@ procedure TSkChaos.InitShaders;
 var
   PS, CS, HS, DS: Cardinal;
 begin
-  PS := CompileShader(GL_COMPUTE_SHADER, PARTICLE_SRC);
-  CS := CompileShader(GL_COMPUTE_SHADER, CLEAR_SRC);
+  PS := CompileShader(GL_COMPUTE_SHADER, PrepareShaderForGL(PARTICLE_SRC, FIsGLES));
+  CS := CompileShader(GL_COMPUTE_SHADER, PrepareShaderForGL(CLEAR_SRC, FIsGLES));
   FParticleProgram := LinkProgram([PS]);
   FClearProgram := LinkProgram([CS]);
   FnUseProgram(FParticleProgram);
@@ -5225,9 +6200,9 @@ begin
   FLocC_Resolution := FnGetUniformLocation(FClearProgram, 'uResolution');
   FnUseProgram(0);
   { Holographic style shader for mesh / photo / hybrid sources. }
-  DS := CompileShader(GL_COMPUTE_SHADER, HOLO_DEPTH_SRC);
+  DS := CompileShader(GL_COMPUTE_SHADER, PrepareShaderForGL(HOLO_DEPTH_SRC, FIsGLES));
   FDepthProgram := LinkProgram([DS]);
-  HS := CompileShader(GL_COMPUTE_SHADER, HOLO_PARTICLE_SRC);
+  HS := CompileShader(GL_COMPUTE_SHADER, PrepareShaderForGL(HOLO_PARTICLE_SRC, FIsGLES));
   FHoloProgram := LinkProgram([HS]);
 
   FnUseProgram(FHoloProgram);
@@ -5296,7 +6271,14 @@ var
   SSBOSize: NativeInt;
 begin
   FnGenBuffers(1, @FParticleSSBO);
+  {   v0.53 - desktop keeps the full 2M pool; the mobile build caps the
+    GPU-side (and CPU mirror) allocation at MOBILE_PARTICLE_MAX * 64 B =
+    25.6 MB so a phone never has to carve 128 MB out of its heap / GPU. }
+{$IFDEF MSWINDOWS}
   SSBOSize := NativeInt(PARTICLE_MAX) * SSBO_PARTICLE_SIZE;
+{$ELSE}
+  SSBOSize := NativeInt(MOBILE_PARTICLE_MAX) * SSBO_PARTICLE_SIZE;
+{$ENDIF}
   FnBindBuffer(GL_SHADER_STORAGE_BUFFER, FParticleSSBO);
   FnBufferData(GL_SHADER_STORAGE_BUFFER, SSBOSize, nil, GL_DYNAMIC_COPY);
   FnBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
@@ -5333,6 +6315,19 @@ begin
     FnDeleteTextures(1, @FOutputTex);
   FnGenTextures(1, @FOutputTex);
   SetupTex(FOutputTex);
+
+if FPrevTex <> 0 then FnDeleteTextures(1, @FPrevTex);
+FnGenTextures(1, @FPrevTex);
+SetupTex(FPrevTex);
+
+
+  {$IFNDEF MSWINDOWS}
+  { GLES readback target: the throwaway FBO glReadPixels pulls the image
+    through (ES 3.1 has no glGetTexImage). Created once; the per-frame
+    readback re-attaches the live FOutputTex, so resizes need no handling. }
+  if FFBO = 0 then
+    FnGenFramebuffers(1, @FFBO);
+  {$ENDIF}
   { FPixelBuffer stays as the zero-initialised staging area of the classic
     readback fallback; the persistent path below does not touch it per frame. }
   SetLength(FPixelBuffer, W * H * 4);
@@ -5400,6 +6395,9 @@ begin
   FPBOIndex := 0;
   FPBOHasData := False;
 end;
+
+
+
 //==============================================================================
 // Face-Targets
 //==============================================================================
@@ -5656,7 +6654,10 @@ begin
   { The clear grid follows the live buffer size: mesh resizes swap the
     buffer dimensions, and a fixed grid would leave a smearing border. }
   FnUniform2f(FLocC_Resolution, FBufW, FBufH);
-  FnBindImageTexture(0, FOutputTex, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8);
+  FnBindImageTexture(0, FOutputTex, 0, 0, 0, $88B9, GL_RGBA8); // GL_WRITE_ONLY
+
+
+
   GX := (Cardinal(FBufW) + 15) div 16;
   GY := (Cardinal(FBufH) + 15) div 16;
   FnDispatchCompute(GX, GY, 1);
@@ -5670,7 +6671,14 @@ var
 begin
   FnUseProgram(FParticleProgram);
   ApplyUniforms(ATime, ADeltaTime);
+  {$IFDEF MSWINDOWS}
   FnBindImageTexture(0, FOutputTex, 0, 0, 0, GL_READ_WRITE, GL_RGBA8);
+  {$ELSE}
+  FnBindImageTexture(0, FPrevTex,   0, 0, 0, $88B8, GL_RGBA8); // GL_READ_ONLY (andere Textur!)
+  FnBindImageTexture(1, FOutputTex, 0, 0, 0, $88B9, GL_RGBA8); // GL_WRITE_ONLY
+  {$ENDIF}
+
+
   FnBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FParticleSSBO);
   TotalGroups := (FParticleCount + 255) div 256;
   GX := TotalGroups;
@@ -5686,15 +6694,21 @@ begin
 end;
 
 procedure TSkChaos.ReadbackToPixelBuffer;
+{$IFDEF MSWINDOWS}
 var
   ReadPBO, WritePBO: Cardinal;
   Mapped: Pointer;
+{$ELSE}
+type
+  TGlGetErrorFunc = function: Cardinal; cdecl;
+var
+  PGetErr: TGlGetErrorFunc;
+  Err: Cardinal;
+{$ENDIF}
 begin
+{$IFDEF MSWINDOWS}
   if not (FHasBufferStorage and Assigned(FPBOMaps[0]) and Assigned(FPBOMaps[1])) then
   begin
-    { Classic fallback (no glBufferStorage on this driver): map the PBO the
-      previous glGetTexImage filled and copy its bytes into FPixelBuffer,
-      which the per-frame ISkImage then wraps. }
     if FPBOHasData then
     begin
       ReadPBO := FPBOs[FPBOIndex xor 1];
@@ -5708,11 +6722,6 @@ begin
       FnBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     end;
   end;
-  { Both paths issue the same download: glGetTexImage into the current write
-    PBO. On the persistent path the PBOs stay mapped for their lifetime, and
-    last frame's download lands in the read PBO (FPBOIndex already moved on),
-    whose mapped bytes the cached FSkiaImages[read index] wrap directly -
-    zero-copy. The index flip below must match the draw in RenderEffect. }
   WritePBO := FPBOs[FPBOIndex];
   FnBindBuffer(GL_PIXEL_PACK_BUFFER, WritePBO);
   FnBindTexture(GL_TEXTURE_2D, FOutputTex);
@@ -5721,7 +6730,41 @@ begin
   FnBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
   FPBOIndex := FPBOIndex xor 1;
   FPBOHasData := True;
+{$ELSE}
+  @PGetErr := GLESLoadProc('glGetError');
+  if Assigned(PGetErr) then
+  begin
+    Err := PGetErr();
+    if Err <> 0 then
+      AppendDebugLog(Format('Err BEFORE Readback: $%x', [Err]));
+  end;
+  FnBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+  FnBindFramebuffer($8D40, FFBO);
+  FnFramebufferTexture2D($8D40, $8CE0, $0DE1, FOutputTex, 0);
+  if Assigned(PGetErr) then
+  begin
+    Err := PGetErr();
+    if Err <> 0 then
+      AppendDebugLog(Format('Err at FBO attach: $%x', [Err]));
+  end;
+  FnReadPixels(0, 0, FBufW, FBufH, $1908, $1401, Pointer(FPixelBuffer));
+  if Assigned(PGetErr) then
+  begin
+    Err := PGetErr();
+    if Err <> 0 then
+      AppendDebugLog(Format('Err at ReadPixels: $%x (W=%d H=%d Len=%d)',
+        [Err, FBufW, FBufH, Length(FPixelBuffer)]));
+  end;
+  FnBindFramebuffer($8D40, 0);
+  SwizzleRGBAToBGRA(Pointer(FPixelBuffer), FPBOSize);
+  FPBOHasData := True;
+{$ENDIF}
 end;
+
+
+
+
+
 //==============================================================================
 // RenderEffect
 //==============================================================================
@@ -5789,7 +6832,9 @@ begin
     Exit;
   if not FGLReady then
   begin
+    {$IFDEF MSWINDOWS}
     wglMakeCurrent(0, 0);
+    {$ENDIF}
     if not InitOffscreenGL then
       Exit;
     { First frame: create the buffer at the requested size. It equals the
@@ -5817,7 +6862,14 @@ begin
     frame after the context is created. }
   if not FContextBound then
   begin
+{$IFDEF MSWINDOWS}
     wglMakeCurrent(FDummyDC, FGLContext);
+{$ELSE}
+    { EGL: InitOffscreenGL already bound the headless context on this
+      render thread and nothing else ever steals it; the defensive rebind
+      keeps that invariant explicit (one eglMakeCurrent, first frame only). }
+    FnEglMakeCurrent(FEGLDisplay, FEGLSurface, FEGLSurface, FEGLContext);
+{$ENDIF}
     FContextBound := True;
   end;
   { Deferred buffer resize (SetAvatarSize / LoadMeshFile on the UI thread):
@@ -5867,20 +6919,33 @@ begin
   if (DeltaTime <= 0) or (DeltaTime > 0.25) then
     DeltaTime := 1.0 / 60.0;
 
-  { Mouse sampling: one GetCursorPos per frame feeds every cursor-driven
-    feature - mouse-follow look target, idle-still detection, the saccade /
-    drift idle life below and the touch force field. GetCursorPos works
-    while the window is click-through (WS_EX_TRANSPARENT), unlike mouse
-    messages. The screen point is converted into the control's local frame
-    with pure subtraction against the UI-thread-cached origin: the FMX
-    scene tree behind ScreenToLocal must not be walked from this render
-    thread. }
+  { Mouse / touch sampling: one pointer sample per frame feeds every
+    cursor-driven feature - mouse-follow look target, idle-still detection,
+    the saccade / drift idle life below and the touch force field.
+    Windows: GetCursorPos works while the window is click-through
+    (WS_EX_TRANSPARENT), unlike mouse messages; the screen point is
+    converted into the control's local frame with pure subtraction against
+    the UI-thread-cached origin (the FMX scene tree behind ScreenToLocal
+    must never be walked from this render thread).
+    Android / Linux: the UI thread's MouseMove / MouseDown handlers
+    publish the pointer through PublishTouchSample; TouchSample reads it
+    back here with the freshness window, so finger lifts and leaving the
+    control read as "outside" exactly like the desktop cursor does - no
+    global cursor query exists there. }
+  local := PointF(0, 0);
+  Cur := Point(0, 0);
+{$IFDEF MSWINDOWS}
   CurValid := GetCursorPos(Cur);
   if CurValid then
   begin
     local.X := Cur.X - FScreenOrigin.X;
     local.Y := Cur.Y - FScreenOrigin.Y;
   end;
+{$ELSE}
+  CurValid := TouchSample(local);
+  if CurValid then
+    Cur := Point(FScreenOrigin.X + Trunc(local.X), FScreenOrigin.Y + Trunc(local.Y));
+{$ENDIF}
   if CurValid then
   begin
     if (FLastCursorPos.X = -99999) or (Abs(Cur.X - FLastCursorPos.X) > 2) or (Abs(Cur.Y - FLastCursorPos.Y) > 2) then
@@ -5928,7 +6993,10 @@ begin
     only rises while FMouseStillTimer > 0.35 ("Maus nicht gerade aktiv
     bewegt"), so a moving cursor instantly fades the face anchor out and
     the tracking above takes over again. See UpdateWebcamFaceGaze. }
+  {$IFDEF MSWINDOWS}
+  {   - Webcam face-follow (Windows-only module) ... render-thread cadence. }
   UpdateWebcamFaceGaze(DeltaTime, FMouseStillTimer > 0.35);
+  {$ENDIF}
 
   {   v0.7 - saccade OFFSET layer (layer 2). MouseFollow ON: lively
     mini-BURSTS around the cursor anchor - 2-3 quick fixations inside the
@@ -6065,8 +7133,10 @@ begin
   { 60-FPS lip-sync: while the voice pipeline speaks (or mirrors the live
     microphone in LipSyncOnly mode) the mouth follows the amplitude envelope;
     when silent it eases back to the manual MouthOpen rest value. }
+  {$IFDEF MSWINDOWS}
   if FVoicePipeline <> nil then
     UpdateLipSync(DeltaTime);
+  {$ENDIF}
 
   { Send-to-monitor jump: the host window was moved by SendToDisplay on
     the UI thread. Park the touch state outside and zero the velocity
@@ -6151,7 +7221,9 @@ begin
     compares fields it already computed above). UpdateTouchPoke consumes
     the same cursor sample (CurValid / local) the force field used, so
     pokes and force feel share one truth about "cursor on avatar". }
+  {$IFDEF MSWINDOWS}
   PollSystemSenses(DeltaTime);
+  {$ENDIF}
   UpdateTouchPoke(DeltaTime, local, CurValid and (local.X >= 0) and (local.Y >= 0) and (local.X < FControlW) and (local.Y < FControlH));
 
   FGlobalTime := ATime;
@@ -7278,8 +8350,15 @@ begin
 
   FnUseProgram(FHoloProgram);
   ApplyHoloUniforms(ATime, ADeltaTime);
+  {$IFDEF MSWINDOWS}
   FnBindImageTexture(0, FOutputTex, 0, 0, 0, GL_READ_WRITE, GL_RGBA8);
+  {$ELSE}
+  FnBindImageTexture(0, FPrevTex,   0, 0, 0, $88B8, GL_RGBA8); // GL_READ_ONLY (andere Textur!)
+  FnBindImageTexture(1, FOutputTex, 0, 0, 0, $88B9, GL_RGBA8); // GL_WRITE_ONLY
+  {$ENDIF}
+
   FnBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, FParticleSSBO);
+
   if FDepthSSBO <> 0 then
     FnBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, FDepthSSBO);
   FnDispatchCompute(GX, GY, 1);
@@ -7502,6 +8581,7 @@ begin
   NotifyActivity;
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.LoadPhotoFile(const AFileName: string; ATargetRadius: Single; AStep: Integer; AMaxParticles: Integer);
 var
   Opt: TPhotoLoadOptions;
@@ -7556,7 +8636,9 @@ begin
   end;
   NotifyActivity;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.LoadHybrid(const AMeshFile, APhotoFile: string);
 var
   MeshOpt: TMeshLoadOptions;
@@ -7626,6 +8708,7 @@ begin
   end;
   NotifyActivity;
 end;
+{$ENDIF}
 
 procedure TSkChaos.ReloadCurrentSource;
 begin
@@ -7635,8 +8718,11 @@ begin
     path itself. A depth-map source has no file-based reload path. }
   if (FSourceType = srcMesh) and (FCurrentMeshFile <> '') then
     LoadMeshFile(FCurrentMeshFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+  {$IFDEF MSWINDOWS}
   else if (FSourceType = srcPhoto) and (FCurrentPhotoFile <> '') then
-    LoadPhotoFile(FCurrentPhotoFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget);
+    LoadPhotoFile(FCurrentPhotoFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+  {$ENDIF}
+  ;
 end;
 
 procedure TSkChaos.SetMorphTargetWeight(const AName: string; AWeight: Single);
@@ -7686,8 +8772,11 @@ begin
       snaps back to the auto-detected demo mesh. }
     if (FSourceType = srcMesh) and (FCurrentMeshFile <> '') then
       LoadMeshFile(FCurrentMeshFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+    {$IFDEF MSWINDOWS}
     else if (FSourceType = srcPhoto) and (FCurrentPhotoFile <> '') then
-      LoadPhotoFile(FCurrentPhotoFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget);
+      LoadPhotoFile(FCurrentPhotoFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+    {$ENDIF}
+    ;
   end;
 end;
 
@@ -8414,6 +9503,7 @@ begin
   Result := FInnerPartColors[AIndex];
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HighlightPoint(AX, AY: Single);
 begin
   { Forward the screen point to the alive entity; RenderEffect updates and
@@ -8426,7 +9516,9 @@ begin
   if Assigned(FOnHighlighterWake) then
     FOnHighlighterWake(Self);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.HighlightRect(const ARect: TRectF);
 begin
   { The entity flies to the rectangle and orbits its centre; the wake hook
@@ -8436,7 +9528,9 @@ begin
   if Assigned(FOnHighlighterWake) then
     FOnHighlighterWake(Self);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.DismissHighlight;
 begin
   { The exit animation walks the entity off-screen, so the overlay clears
@@ -8444,7 +9538,9 @@ begin
   if Assigned(FHighlighter) then
     FHighlighter.ExitToVoid;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.HighlighterBusy: Boolean;
 begin
   { Busy = anything left to animate: alive, approaching / orbiting, or
@@ -8453,7 +9549,9 @@ begin
     per-frame work completely. }
   Result := Assigned(FHighlighter) and (FHighlighter.Active or FHighlightFollowMouse);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetHighlighterBounds(AWidth, AHeight: Single);
 begin
   { The entity's wall / boundary model mirrors the caller's canvas - the
@@ -8462,7 +9560,9 @@ begin
   if Assigned(FHighlighter) then
     FHighlighter.SetBounds(AWidth, AHeight);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.RenderHighlighterOverlay(const ACanvas: ISkCanvas; ADeltaTime: Single; AMouseX, AMouseY: Single; AHasMouse: Boolean);
 var
   DirtyRect: TRect;
@@ -8495,7 +9595,9 @@ begin
   else
     FHighlighter.Draw(ACanvas);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.HighlighterDirtyRect: TRect;
 begin
   { Straight pass-through: the rect is already in the host's buffer
@@ -8506,12 +9608,19 @@ begin
   else
     Result := TRect.Create(0, 0, 0, 0);
 end;
+{$ENDIF}
 
 procedure TSkChaos.SetParticleBudget(const Value: Cardinal);
 begin
   if FParticleBudget <> Value then
   begin
     FParticleBudget := Value;
+    {$IFNDEF MSWINDOWS}
+    { The mobile SSBO pool caps at MOBILE_PARTICLE_MAX - clamp so a UI
+      slider can never request particles the pool cannot hold. }
+    if FParticleBudget > Cardinal(MOBILE_PARTICLE_MAX) then
+      FParticleBudget := MOBILE_PARTICLE_MAX;
+    {$ENDIF}
     { Budget caps how many source points the loader samples; FMeshResult.Points
       is already clipped at the previous budget, so rebuild-from-points cannot
       raise the count above the old cap. Reload the current source file with the
@@ -8519,8 +9628,10 @@ begin
       for hybrid / depth-map sources that have no single file to reload. }
     if (FSourceType = srcMesh) and (FCurrentMeshFile <> '') then
       LoadMeshFile(FCurrentMeshFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+    {$IFDEF MSWINDOWS}
     else if (FSourceType = srcPhoto) and (FCurrentPhotoFile <> '') then
       LoadPhotoFile(FCurrentPhotoFile, Min(Width, Height) * 0.45, FStepFilter, FParticleBudget)
+    {$ENDIF}
     else if FGLReady and (Length(FMeshResult.Points) > 0) then
     begin
       BuildMeshTargets(FMeshResult.Points);
@@ -8557,6 +9668,7 @@ begin
   end;
 end;
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetStayOnTop(const Value: Boolean);
 begin
   if FStayOnTop <> Value then
@@ -8565,7 +9677,9 @@ begin
     ApplyStayOnTop;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SetClickThrough(const Value: Boolean);
 begin
   if FClickThrough <> Value then
@@ -8574,6 +9688,7 @@ begin
     ApplyClickThrough;
   end;
 end;
+{$ENDIF}
 
 function TSkChaos.FindOwnerForm: TForm;
 var
@@ -8594,8 +9709,11 @@ end;
   Windows loader, no extra uses entry needed. SetWindowPos and its
   SWP_* flags come from Winapi.Windows (already in uses). }
 
+{$IFDEF MSWINDOWS}
 function EnumDisplayMonitors(hdc: hdc; lprcClip: PRect; lpfnEnum: TMonitorEnumProc; dwData: NativeInt): LongBool; stdcall; external user32 name 'EnumDisplayMonitors';
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function GetMonitorInfoW(hMonitor: THandle; lpmi: PMonitorInfoEx): LongBool; stdcall; external user32 name 'GetMonitorInfoW';
 { Fills one TChaosDisplayInfo slot from the MONITORINFOEX the callback
   received. Keeps the physical rcMonitor bounds - the very coordinates
@@ -8603,6 +9721,8 @@ function GetMonitorInfoW(hMonitor: THandle; lpmi: PMonitorInfoEx): LongBool; std
   double-scaling on mixed-DPI desktops) ever happens between the
   enumeration and the move. }
 
+{$IFDEF MSWINDOWS}
+{$ENDIF}
 procedure TSkChaos.AddDisplay(const AInfo: TMonitorInfoEx);
 var
   N: Integer;
@@ -8618,7 +9738,9 @@ end;
   so borrowing Self without locking is safe. BOOL/stdcall signature with
   PRect (NOT LPRECT - that type name is not FMX-safe in older Delphi
   versions) matches the WinAPI MONITORENUMPROC contract exactly. }
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function ChaosEnumDisplaysProc(hMonitor: THandle; hdcMonitor: hdc; lprcMonitor: PRect; dwData: NativeInt): BOOL; stdcall;
 var
   Info: TMonitorInfoEx;
@@ -8630,6 +9752,8 @@ begin
   Result := True;
 end;
 
+{$IFDEF MSWINDOWS}
+{$ENDIF}
 procedure TSkChaos.RefreshDisplays;
 begin
   { Re-read the WinAPI monitor list on every call: the panel rebuilds its
@@ -8640,13 +9764,17 @@ begin
   FDisplays := nil;
   EnumDisplayMonitors(0, nil, @ChaosEnumDisplaysProc, LPARAM(Self));
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.DisplayCount: Integer;
 begin
   RefreshDisplays;
   Result := Length(FDisplays);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.DisplayInfo(AIndex: Integer): TChaosDisplayInfo;
 begin
   RefreshDisplays;
@@ -8658,7 +9786,9 @@ begin
     Result.Primary := False;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 function TSkChaos.CurrentDisplayIndex: Integer;
 var
   I: Integer;
@@ -8690,7 +9820,9 @@ begin
     if FDisplays[I].Bounds.Contains(C) then
       Exit(I);
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.SendToDisplay(AIndex: Integer);
 var
   F: TForm;
@@ -8758,7 +9890,9 @@ begin
     DPI-adjusted form metrics. }
   F.Invalidate;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.ApplyStayOnTop;
 var
   F: TForm;
@@ -8774,7 +9908,9 @@ begin
     ApplyClickThrough;
   end;
 end;
+{$ENDIF}
 
+{$IFDEF MSWINDOWS}
 procedure TSkChaos.ApplyClickThrough;
 var
   F: TForm;
@@ -8790,6 +9926,7 @@ begin
       SetWindowLong(Wnd, GWL_EXSTYLE, GetWindowLong(Wnd, GWL_EXSTYLE) and not WS_EX_TRANSPARENT);
   end;
 end;
+{$ENDIF}
 
 procedure TSkChaos.SetDragMode(const Value: Boolean);
 begin
@@ -8800,15 +9937,20 @@ begin
     { Dragging needs real mouse input: drop click-through for the session
       and remember the previous state so disabling restores it. }
     FSavedClickThrough := FClickThrough;
+    {$IFDEF MSWINDOWS}
     ClickThrough := False;
+    {$ENDIF}
     HitTest := True;
   end
   else
   begin
     { Cancel an in-flight drag before giving the window back its
-      pass-through behaviour. }
+      pass-through behaviour (Windows-only property, the saved flag rides
+      along on every platform). }
     FDragging := False;
+    {$IFDEF MSWINDOWS}
     ClickThrough := FSavedClickThrough;
+    {$ENDIF}
   end;
   FDragMode := Value;
 end;
@@ -8881,6 +10023,10 @@ end;
 procedure TSkChaos.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
 begin
   inherited MouseDown(Button, Shift, X, Y);
+  {   v0.53 - publish the pointer sample (control-local) for the
+    cross-platform touch force field / look-at: Windows supplements its
+    GetCursorPos sampling, Android / Linux run purely on these samples. }
+  PublishTouchSample(X, Y);
   { Grab anchor in parent coordinates: the cursor expressed as local point
     plus the control origin stays invariant while the control itself
     moves, so later deltas track the true cursor movement with no
@@ -8898,9 +10044,14 @@ var
   NewX, NewY: Single;
 begin
   inherited MouseMove(Shift, X, Y);
+  {   v0.53 - same pointer sample publication on every move. }
+  PublishTouchSample(X, Y);
   if FDragging then
   begin
-    if (GetAsyncKeyState(VK_LBUTTON) and $8000) = 0 then
+    {   v0.53 - Shift-based instead of GetAsyncKeyState: works on touch
+      (Windows AND Android / Linux) without any WinAPI dependency; the
+      override only runs while a drag session is active. }
+    if not (ssLeft in Shift) then
     begin
       FDragging := False;
       Exit;
@@ -8932,21 +10083,36 @@ var
   SavedSequence: Integer;
 begin
   W := Max(Round(AWidth), 32);
-  { Fixed 252 / 236 aspect: the offscreen particle world is authored at
-    that ratio, so the draw never stretches the cloud out of proportion. }
+  {$IFDEF MSWINDOWS}
   H := Round(W * (CHAOS_HEIGHT / CHAOS_WIDTH));
-  if W = Round(Width) then
-    Exit;
+  {$ELSE}
+  if (Parent is TControl) and (TControl(Parent).Width > 0) and (TControl(Parent).Height > 0) then
+    H := Max(Round(W * (TControl(Parent).Height / TControl(Parent).Width)), 32)
+  else if (Width > 0) and (Height > 0) then
+    H := Max(Round(W * (Height / Width)), 32)
+  else
+    H := Round(W * (CHAOS_HEIGHT / CHAOS_WIDTH));
+  {$ENDIF}
+
+if (W = Round(Width)) and (H = Round(Height)) and (W = FBufW) and (H = FBufH) then
+  Exit;
+
   { Anchor the bottom edge and the horizontal centre so the avatar keeps
     standing on the same spot, then clamp so growing can never push it
     off the parent area. }
-  NewX := Position.X + (Width - W) * 0.5;
-  NewY := Position.Y + (Height - H);
-  Width := W;
-  Height := H;
-  ClampIntoParent(NewX, NewY);
-  Position.X := NewX;
-  Position.Y := NewY;
+  if Align <> TAlignLayout.Client then
+  begin
+    { Anchor the bottom edge and the horizontal centre so the avatar keeps
+      standing on the same spot, then clamp so growing can never push it
+      off the parent area. }
+    NewX := Position.X + (Width - W) * 0.5;
+    NewY := Position.Y + (Height - H);
+    Width := W;
+    Height := H;
+    ClampIntoParent(NewX, NewY);
+    Position.X := NewX;
+    Position.Y := NewY;
+  end;
   { The control's screen rect changed with the resize: re-cache it right
     away so the render thread scales cursor samples against the new
     width instead of the stale one for a frame. }
@@ -9228,7 +10394,9 @@ begin
     Ini.WriteFloat('Face', 'MouthWidth', FMouthWidth);
     { Legacy key kept for older builds: master on = both sides on. }
     Ini.WriteBool('AI', 'VoiceEnabled', FVoiceTtsEnabled or FVoiceSttEnabled);
+    {$IFDEF MSWINDOWS}
     Ini.WriteBool('AI', 'MicLipSyncOnly', (FVoicePipeline <> nil) and FVoicePipeline.MicLipSyncOnly);
+    {$ENDIF}
     {   - configurable wake word, persisted under [Voice] exactly like the
       panel's own SaveAiSettings writes it (same section, same keys), so
       the preset and the panel never disagree: '' = filter disabled,
