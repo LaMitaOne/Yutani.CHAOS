@@ -1,4 +1,4 @@
-unit Yutani.Chaos.Skia.GPU;
+﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
  *  Yutani C.H.A.O.S. Skia GPU v0.53 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
@@ -3007,7 +3007,7 @@ const
     // detail stays sharp. The eye kernels additionally shrink hard so the
     // eye glow cannot bleed out over the eyelids onto the skin.
     '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && isEye) { glowRadius *= 0.45; ir = min(ir, 2); }'#10 +
-    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 5) ir = 5;'#10 + ''#10 +
+    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 24) ir = 24; '#10 + ''#10 +
         // Base colour shared by every style: $FE marks a per-part/core tint, $FF
     // marks photo vertex colours, and $FD in colPacked marks a .glb texture/material sample.
     '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 +
@@ -8772,7 +8772,7 @@ begin
     { Force-clear the active particle count before rebuilding so a shorter new
       mesh cannot leak the previous mesh's leftover particles (BuildMeshTargets
       only writes up to Length(Points); anything beyond stayed stale before). }
-    FParticleCount := 0;
+   // FParticleCount := 0;
     if FGLReady then
     begin
       BuildMeshTargets(FMeshResult.Points);
@@ -10501,8 +10501,11 @@ if (W = Round(Width)) and (H = Round(Height)) and (W = FBufW) and (H = FBufH) th
     if Length(FMorphWeights) = Length(SavedWeights) then
       FMorphWeights := Copy(SavedWeights);
     FActiveSequence := SavedSequence;
-    if (FInnerMeshFile <> '') and (Length(FInnerMeshResult.Points) > 0) then
+    if FInnerCore and  (FInnerMeshFile <> '') and (Length(FInnerMeshResult.Points) > 0) then
       LoadInnerMeshFile(FInnerMeshFile);
+    if (FHeadRotX <> 0) or (FHeadRotY <> 0) or (FHeadRotZ <> 0) or
+       (FCoreRotX <> 0) or (FCoreRotY <> 0) or (FCoreRotZ <> 0) then
+      UpdateRotatedTargets;
   end;
 end;
 
