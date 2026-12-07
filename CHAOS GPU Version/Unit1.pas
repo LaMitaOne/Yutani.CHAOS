@@ -228,7 +228,7 @@ begin
   end
   else
   begin
-    { Bounds-Check: falls Preset zu groß oder außerhalb des Screens liegt }
+    { Bounds-Check: falls Preset zu groï¿½ oder auï¿½erhalb des Screens liegt }
     if (FChaos.Width < 80) or (FChaos.Width > ClientWidth - 20) then
       FChaos.Width := Min(236, Max(80, ClientWidth - 20));
     if (FChaos.Height < 80) or (FChaos.Height > ClientHeight - 20) then
@@ -892,6 +892,20 @@ begin
   FHighlightHost := nil;
   if Form2 <> nil then
     Form2.SaveSettingsIfBuilt;
+
+  { Head preset flush on the way down: the active head's visual / mesh
+    state (style slots, per-part colours, rotation, placement) lives in
+    its own preset INI, so it is written here while the avatar still
+    exists - the same save the per-change handlers and the panel's close
+    path already perform. A read-only preset folder must never block
+    quitting, hence the guard. }
+  if FChaos <> nil then
+  begin
+    try
+      FChaos.SaveCurrentMeshPreset;
+    except
+    end;
+  end;
   { - Director Sidebar: persist geometry / mode / open flag and free
     the panel while its controls are still intact (the avatar may already
     be gone - the sidebar's poll tolerates that). }

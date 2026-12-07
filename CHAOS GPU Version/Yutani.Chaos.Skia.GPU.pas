@@ -1,4 +1,4 @@
-﻿unit Yutani.Chaos.Skia.GPU;
+unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
  *  Yutani C.H.A.O.S. Skia GPU v0.53 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
@@ -263,6 +263,24 @@ type
     plates (Ord 7). }
 
   THoloStyle = (hsHologram, hsAndroidCircuit, hsCyberMatrix, hsBlueprint, hsSolid, hsDarkmode, hsCartoon, hsBiomechScales);
+  { One holo style's tuned appearance: the values a head preset's
+    [StylePreset_x] INI section stores and a runtime style switch applies
+    onto the live avatar. PrimaryColor is the head colour (FaceColor),
+    AccentColor the style's accent colour, EyeColor the eye particles'
+    tint, AlertColor the alert-mode accent; the shell shading (Softness /
+    RimPower) and the eyes' own glow (EyeBrightness) ride with the style
+    the same way. }
+  TStylePreset = record
+    PrimaryColor, AccentColor, EyeColor, AlertColor: TAlphaColor;
+    EyeStyle: Integer;
+    EyeSize, EyeAlpha, EyeFrontRatio, EyeBrightness: Single;
+    HoloAlpha, GlowIntensity, ParticleSize, Softness, RimPower: Single;
+    BrainMaxParticles: Cardinal;
+    AutoDim: Boolean;
+  end;
+  { The full per-head style slot ring: index 0..7 maps 1:1 onto
+    Ord(THoloStyle). }
+  TStylePresets = array[0..7] of TStylePreset;
   { Selectable touch effect style. The Ord values map 1:1 onto the
     uTouchEffectStyle values the holo shader branches on:
     0 = Forcefield (soft radial push, the original behaviour),
@@ -899,6 +917,16 @@ type
 {$ENDIF}
     { Holographic style + multi-source state }
     FHoloStyle: THoloStyle;
+    { In-memory per-style appearance slots, one per holo style (index =
+      Ord(THoloStyle)): loaded from / persisted to the active head preset
+      INI's [StylePreset_0]..[StylePreset_7] sections; a runtime style
+      switch snapshots the live look into the outgoing slot and applies the
+      target slot. }
+    FStylePresets: TStylePresets;
+    { UI hook: fires on the main thread after a runtime style switch or a
+      preset load changed HoloStyle / the active style's appearance, so an
+      open panel or sidebar can mirror the new state. }
+    FOnHoloStyleChanged: TNotifyEvent;
     FSourceType: TChaosSource;
     FStepFilter: Integer;
     FParticleSize: Single;
@@ -1425,6 +1453,16 @@ type
     function GetVoiceSpeakerCount: Integer;
 {$ENDIF}
     procedure UploadTrigUniforms(ALocY, ALocX: Integer);
+    { Snapshots the live appearance / eye settings into one in-memory
+      per-style slot (index = Ord(THoloStyle)). }
+    procedure SaveStylePresetSlot(AIndex: Integer);
+    { Applies one in-memory per-style slot onto the live avatar. }
+    procedure ApplyStylePresetSlot(AIndex: Integer);
+    { Reads one [StylePreset_x] section of a head preset INI into its
+      in-memory slot; a missing section keeps the built-in defaults. }
+    procedure ReadStylePresetSection(Ini: TMemIniFile; AIndex: Integer);
+    { Writes one in-memory per-style slot into a head preset INI section. }
+    procedure WriteStylePresetSection(Ini: TMemIniFile; AIndex: Integer);
     procedure SetHoloStyle(const Value: THoloStyle);
     procedure SetStepFilter(const Value: Integer);
     procedure SetParticleSize(const Value: Single);
@@ -2008,6 +2046,20 @@ type
     property ParticleCount: Cardinal read FParticleCount;
     { Switchable visual style and live tuning knobs. }
     property HoloStyle: THoloStyle read FHoloStyle write SetHoloStyle;
+    { Runtime style switch: snapshots the live look into the outgoing
+      style's in-memory slot, switches the shader style and (with
+      AApplyAppearance) applies the target style's slot, then persists
+      the whole setup to the active head preset INI (never ai.ini).
+      OnHoloStyleChanged fires afterwards. }
+    procedure SwitchHoloStyle(AStyle: THoloStyle; AApplyAppearance: Boolean = True);
+    { Snapshots the live look into the ACTIVE style's in-memory slot and
+      persists it (with all sibling slots) to the active head preset INI -
+      the panel's Save Style button path. }
+    procedure SaveActiveStylePreset;
+    { UI hook: fires on the main thread whenever HoloStyle / the active
+      style's appearance changed through a runtime switch or a preset
+      load. }
+    property OnHoloStyleChanged: TNotifyEvent read FOnHoloStyleChanged write FOnHoloStyleChanged;
     property SourceType: TChaosSource read FSourceType;
     property StepFilter: Integer read FStepFilter write SetStepFilter;
     property ParticleSize: Single read FParticleSize write SetParticleSize;
@@ -2169,6 +2221,165 @@ type
       fires while the window is click-through (WS_EX_TRANSPARENT). }
     property AutoDimOnHover: Boolean read FAutoDimOnHover write FAutoDimOnHover;
   end;
+
+const
+  { Tuned default presets for the eight holo styles - used when a head
+    preset INI carries no [StylePreset_x] section, and as the read
+    fallbacks so a partially stored section still applies sensible
+    values. The colours are $AARRGGBB. }
+  STYLE_PRESET_DEFAULTS: TStylePresets = (
+    { 0 Hologram: classic cyan / teal hologram look. }
+    (
+    PrimaryColor: $FF19C8E6;
+    AccentColor: $FF00E5FF;
+    EyeColor: $FF66F5FF;
+    AlertColor: $FFFF4040;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    EyeBrightness: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 1 Android Circuit: emerald traces on a steel-tinted shell. }
+    (
+    PrimaryColor: $FF7FA6A0;
+    AccentColor: $FF20E070;
+    EyeColor: $FF9CFFC0;
+    AlertColor: $FFFF6A33;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    EyeBrightness: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 2 Cyber Matrix: green-on-black code rain look. }
+    (
+    PrimaryColor: $FF1B5E20;
+    AccentColor: $FF39FF14;
+    EyeColor: $FFB9FFB9;
+    AlertColor: $FFFF4040;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    EyeBrightness: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 3 Blueprint: drafting-blue shell with white contour ink. }
+    (
+    PrimaryColor: $FF2B5D8C;
+    AccentColor: $FFDDEBF7;
+    EyeColor: $FF9FD4F5;
+    AlertColor: $FFFF6A33;
+    EyeStyle: 0;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    EyeBrightness: 1.0;
+    HoloAlpha: 0.85;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.0;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: True
+  ),
+    { 4 Solid: warm terracotta sculpture with soft ivory light. }
+    (
+    PrimaryColor: $FFC9A272;
+    AccentColor: $FFEEE4D0;
+    EyeColor: $FF8C6A4A;
+    AlertColor: $FFB03A2E;
+    EyeStyle: 2;
+    EyeSize: 1.0;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.6;
+    EyeBrightness: 1.0;
+    HoloAlpha: 1.0;
+    GlowIntensity: 1.0;
+    ParticleSize: 1.2;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 5 Darkmode: obsidian shell, violet accent, sapphire eyes. }
+    (
+    PrimaryColor: $FF120A1E;
+    AccentColor: $FF7A5CFF;
+    EyeColor: $FF2F7CFF;
+    AlertColor: $FFFF4040;
+    EyeStyle: 2;
+    EyeSize: 1.1;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.55;
+    EyeBrightness: 1.0;
+    HoloAlpha: 1.0;
+    GlowIntensity: 0.9;
+    ParticleSize: 1.3;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 6 Cartoon: bold comic colours with a bright yellow highlight. }
+    (
+    PrimaryColor: $FFFFE082;
+    AccentColor: $FFEF5350;
+    EyeColor: $FF212121;
+    AlertColor: $FFE53935;
+    EyeStyle: 0;
+    EyeSize: 1.2;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 1.0;
+    EyeBrightness: 1.0;
+    HoloAlpha: 1.0;
+    GlowIntensity: 1.2;
+    ParticleSize: 1.4;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ),
+    { 7 Biomech Scales: bronze / emerald biomech with dark gold contrast. }
+    (
+    PrimaryColor: $FF8A6A3B;
+    AccentColor: $FF2FA36B;
+    EyeColor: $FFD9B45B;
+    AlertColor: $FFFF4040;
+    EyeStyle: 2;
+    EyeSize: 1.1;
+    EyeAlpha: 1.0;
+    EyeFrontRatio: 0.6;
+    EyeBrightness: 1.0;
+    HoloAlpha: 1.0;
+    GlowIntensity: 0.9;
+    ParticleSize: 1.3;
+    Softness: 0.40;
+    RimPower: 2.0;
+    BrainMaxParticles: 40000;
+    AutoDim: False
+  ));
 
 implementation
 { ---- Background voice-init serializer (unit-level, deliberately OUTSIDE
@@ -3044,6 +3255,10 @@ begin
   { Holographic style + live-control defaults. Hologram is the baseline
     look for every source; the controls panel switches styles live. }
   FHoloStyle := hsHologram;
+  { Per-style appearance slots start from the built-in defaults; the head
+    preset load pass (LoadPresetFromFile) overwrites them with the head's
+    own [StylePreset_x] sections. }
+  FStylePresets := STYLE_PRESET_DEFAULTS;
   FSourceType := srcDepthMap;
   FStepFilter := 1;
   FParticleSize := 1.0;
@@ -8761,6 +8976,159 @@ begin
   end;
 end;
 
+procedure TSkChaos.SaveStylePresetSlot(AIndex: Integer);
+begin
+  { Snapshot of the live appearance / eye settings, in the shape the
+    [StylePreset_x] section stores. AlertColor has no live property of
+    its own (the alert mood overrides the accent internally), so the
+    current accent colour round-trips it. }
+  if (AIndex < 0) or (AIndex > 7) then
+    Exit;
+  FStylePresets[AIndex].PrimaryColor := FFaceColor;
+  FStylePresets[AIndex].AccentColor := FAccentColor;
+  FStylePresets[AIndex].EyeColor := FEyeColor;
+  FStylePresets[AIndex].AlertColor := FAccentColor;
+  FStylePresets[AIndex].EyeStyle := FEyeStyle;
+  FStylePresets[AIndex].EyeSize := FEyeSize;
+  FStylePresets[AIndex].EyeAlpha := FEyeAlpha;
+  FStylePresets[AIndex].EyeFrontRatio := FEyeFrontRatio;
+  FStylePresets[AIndex].EyeBrightness := FEyeBrightness;
+  FStylePresets[AIndex].HoloAlpha := FHoloAlpha;
+  FStylePresets[AIndex].GlowIntensity := FGlowIntensity;
+  FStylePresets[AIndex].ParticleSize := FParticleSize;
+  FStylePresets[AIndex].Softness := FSoftness;
+  FStylePresets[AIndex].RimPower := FRimPower;
+  FStylePresets[AIndex].BrainMaxParticles := FInnerCoreBudget;
+  FStylePresets[AIndex].AutoDim := FAutoDimOnHover;
+end;
+
+procedure TSkChaos.ApplyStylePresetSlot(AIndex: Integer);
+var
+  P: TStylePreset;
+begin
+  { Push one per-style slot onto the live avatar: colours first, then the
+    eye / alpha tuning - the property setters clamp everything to range. }
+  if (AIndex < 0) or (AIndex > 7) then
+    Exit;
+  P := FStylePresets[AIndex];
+  FaceColor := P.PrimaryColor;
+  AccentColor := P.AccentColor;
+  EyeColor := P.EyeColor;
+  MouthColor := P.AccentColor;
+  EyeStyle := P.EyeStyle;
+  EyeSize := P.EyeSize;
+  EyeAlpha := P.EyeAlpha;
+  EyeFrontRatio := P.EyeFrontRatio;
+  EyeBrightness := P.EyeBrightness;
+  HoloAlpha := P.HoloAlpha;
+  GlowIntensity := P.GlowIntensity;
+  ParticleSize := P.ParticleSize;
+  Softness := P.Softness;
+  RimPower := P.RimPower;
+  InnerCoreBudget := P.BrainMaxParticles;
+  AutoDimOnHover := P.AutoDim;
+end;
+
+procedure TSkChaos.SwitchHoloStyle(AStyle: THoloStyle; AApplyAppearance: Boolean);
+begin
+  { Slot-aware runtime switch: the live look lands in the outgoing style's
+    in-memory slot, the shader style changes, the target style's slot (or
+    the built-in default it resolved to) applies when requested, and the
+    whole setup persists to the active head preset INI - the per-style
+    look never touches ai.ini. Without a loaded mesh there is no head
+    preset file, so the persist pass simply skips (the in-memory slots
+    stay valid). }
+  if AStyle = FHoloStyle then
+    Exit;
+  SaveStylePresetSlot(Ord(FHoloStyle));
+  HoloStyle := AStyle;
+  if AApplyAppearance then
+    ApplyStylePresetSlot(Ord(FHoloStyle));
+  SaveCurrentMeshPreset;
+  if Assigned(FOnHoloStyleChanged) then
+    FOnHoloStyleChanged(Self);
+end;
+
+procedure TSkChaos.SaveActiveStylePreset;
+begin
+  { The Save Style path: snapshot the live look into the ACTIVE style's
+    slot, then persist every slot through the head preset file. }
+  SaveStylePresetSlot(Ord(FHoloStyle));
+  SaveCurrentMeshPreset;
+end;
+
+procedure TSkChaos.ReadStylePresetSection(Ini: TMemIniFile; AIndex: Integer);
+var
+  Sec: string;
+  I: Integer;
+
+  function ReadColor(const AIdent: string; ADefault: TAlphaColor): TAlphaColor;
+  begin
+    Result := TAlphaColor(StrToIntDef(Ini.ReadString(Sec, AIdent, '$' + IntToHex(ADefault, 8)), Integer(ADefault)));
+  end;
+
+begin
+  if (AIndex < 0) or (AIndex > 7) then
+    Exit;
+  Sec := 'StylePreset_' + IntToStr(AIndex);
+  { Start from the built-in default so a missing or partial section still
+    holds a tuned look; stored values overwrite whatever exists. }
+  FStylePresets[AIndex] := STYLE_PRESET_DEFAULTS[AIndex];
+  if not Ini.SectionExists(Sec) then
+    Exit;
+  FStylePresets[AIndex].PrimaryColor := ReadColor('PrimaryColor', FStylePresets[AIndex].PrimaryColor);
+  FStylePresets[AIndex].AccentColor := ReadColor('AccentColor', FStylePresets[AIndex].AccentColor);
+  FStylePresets[AIndex].EyeColor := ReadColor('EyeColor', FStylePresets[AIndex].EyeColor);
+  FStylePresets[AIndex].AlertColor := ReadColor('AlertColor', FStylePresets[AIndex].AlertColor);
+  I := Ini.ReadInteger(Sec, 'EyeStyle', FStylePresets[AIndex].EyeStyle);
+  if (I >= 0) and (I <= 4) then
+    FStylePresets[AIndex].EyeStyle := I;
+  FStylePresets[AIndex].EyeSize := Ini.ReadFloat(Sec, 'EyeSize', FStylePresets[AIndex].EyeSize);
+  FStylePresets[AIndex].EyeAlpha := Ini.ReadFloat(Sec, 'EyeAlpha', FStylePresets[AIndex].EyeAlpha);
+  FStylePresets[AIndex].EyeFrontRatio := Ini.ReadFloat(Sec, 'EyeFrontRatio', FStylePresets[AIndex].EyeFrontRatio);
+  FStylePresets[AIndex].EyeBrightness := Ini.ReadFloat(Sec, 'EyeBrightness', FStylePresets[AIndex].EyeBrightness);
+  FStylePresets[AIndex].HoloAlpha := Ini.ReadFloat(Sec, 'HoloAlpha', FStylePresets[AIndex].HoloAlpha);
+  FStylePresets[AIndex].GlowIntensity := Ini.ReadFloat(Sec, 'GlowIntensity', FStylePresets[AIndex].GlowIntensity);
+  FStylePresets[AIndex].ParticleSize := Ini.ReadFloat(Sec, 'ParticleSize', FStylePresets[AIndex].ParticleSize);
+  FStylePresets[AIndex].Softness := Ini.ReadFloat(Sec, 'Softness', FStylePresets[AIndex].Softness);
+  FStylePresets[AIndex].RimPower := Ini.ReadFloat(Sec, 'RimPower', FStylePresets[AIndex].RimPower);
+  FStylePresets[AIndex].BrainMaxParticles := Cardinal(Ini.ReadInteger(Sec, 'BrainMaxParticles', Integer(FStylePresets[AIndex].BrainMaxParticles)));
+  FStylePresets[AIndex].AutoDim := Ini.ReadBool(Sec, 'AutoDim', FStylePresets[AIndex].AutoDim);
+end;
+
+procedure TSkChaos.WriteStylePresetSection(Ini: TMemIniFile; AIndex: Integer);
+var
+  Sec: string;
+
+  procedure WriteColor(const AIdent: string; AColor: TAlphaColor);
+  begin
+    { Hex $AARRGGBB: readable in any editor and locale-independent, the
+      same format the head preset's other colours use. }
+    Ini.WriteString(Sec, AIdent, '$' + IntToHex(AColor, 8));
+  end;
+
+begin
+  if (AIndex < 0) or (AIndex > 7) then
+    Exit;
+  Sec := 'StylePreset_' + IntToStr(AIndex);
+  WriteColor('PrimaryColor', FStylePresets[AIndex].PrimaryColor);
+  WriteColor('AccentColor', FStylePresets[AIndex].AccentColor);
+  WriteColor('EyeColor', FStylePresets[AIndex].EyeColor);
+  WriteColor('AlertColor', FStylePresets[AIndex].AlertColor);
+  Ini.WriteInteger(Sec, 'EyeStyle', FStylePresets[AIndex].EyeStyle);
+  Ini.WriteFloat(Sec, 'EyeSize', FStylePresets[AIndex].EyeSize);
+  Ini.WriteFloat(Sec, 'EyeAlpha', FStylePresets[AIndex].EyeAlpha);
+  Ini.WriteFloat(Sec, 'EyeFrontRatio', FStylePresets[AIndex].EyeFrontRatio);
+  Ini.WriteFloat(Sec, 'EyeBrightness', FStylePresets[AIndex].EyeBrightness);
+  Ini.WriteFloat(Sec, 'HoloAlpha', FStylePresets[AIndex].HoloAlpha);
+  Ini.WriteFloat(Sec, 'GlowIntensity', FStylePresets[AIndex].GlowIntensity);
+  Ini.WriteFloat(Sec, 'ParticleSize', FStylePresets[AIndex].ParticleSize);
+  Ini.WriteFloat(Sec, 'Softness', FStylePresets[AIndex].Softness);
+  Ini.WriteFloat(Sec, 'RimPower', FStylePresets[AIndex].RimPower);
+  Ini.WriteInteger(Sec, 'BrainMaxParticles', Integer(FStylePresets[AIndex].BrainMaxParticles));
+  Ini.WriteBool(Sec, 'AutoDim', FStylePresets[AIndex].AutoDim);
+end;
+
 procedure TSkChaos.SetStepFilter(const Value: Integer);
 begin
   if FStepFilter <> Value then
@@ -10356,6 +10724,12 @@ begin
     Ini.WriteFloat('Style', 'InnerParticleSize', FInnerParticleSize);
     Ini.WriteFloat('Style', 'InnerSoftness', FInnerSoftness);
     Ini.WriteFloat('Style', 'InnerRimPower', FInnerRimPower);
+    { Per-style appearance presets: the active style's in-memory slot
+      mirrors the live look just written, then all eight slots round-trip
+      so every style keeps its own tuned look with this head. }
+    SaveStylePresetSlot(Ord(FHoloStyle));
+    for I := 0 to 7 do
+      WriteStylePresetSection(Ini, I);
 
     Ini.WriteFloat('Animation', 'BlinkDuration', FBlinkDuration);
     Ini.WriteFloat('Animation', 'NeckPivotRatio', FNeckPivotRatio);
@@ -10382,27 +10756,14 @@ begin
     Ini.WriteInteger('Performance', 'IdleTargetFPS', IdleTargetFPS);
     Ini.WriteFloat('Performance', 'IdleTimeoutSec', IdleTimeoutSec);
 
-    { AI & voice state (the panel persists its own detailed AI section;
-      this keeps the split toggles + lip-sync mode alive per preset). }
-    Ini.WriteBool('AI', 'TtsEnabled', FVoiceTtsEnabled);
-    Ini.WriteBool('AI', 'SttEnabled', FVoiceSttEnabled);
-    { Speech forcefield mouth height: head-local Y, tuned per model. }
-    Ini.WriteFloat('AI', 'SpeechYOffset', FSpeechYOffset);
     {   - lip-slit forcefield tuning pair in its own [Face] section:
       impulse strength + slit width, per-preset like SpeechYOffset. }
     Ini.WriteFloat('Face', 'MouthForce', FMouthForce);
     Ini.WriteFloat('Face', 'MouthWidth', FMouthWidth);
-    { Legacy key kept for older builds: master on = both sides on. }
-    Ini.WriteBool('AI', 'VoiceEnabled', FVoiceTtsEnabled or FVoiceSttEnabled);
-    {$IFDEF MSWINDOWS}
-    Ini.WriteBool('AI', 'MicLipSyncOnly', (FVoicePipeline <> nil) and FVoicePipeline.MicLipSyncOnly);
-    {$ENDIF}
-    {   - configurable wake word, persisted under [Voice] exactly like the
-      panel's own SaveAiSettings writes it (same section, same keys), so
-      the preset and the panel never disagree: '' = filter disabled,
-      comma list = any-word match, WakeWordAlways demands it while awake. }
-    Ini.WriteString('Voice', 'WakeWord', FWakeWord);
-    Ini.WriteBool('Voice', 'WakeWordAlways', FWakeWordAlways);
+    { Speech forcefield mouth height: head-local Y, tuned per model, under
+      [Face] with the rest of the mouth tuning. Head presets carry no AI /
+      voice / wake-word state - those live exclusively in ai.ini. }
+    Ini.WriteFloat('Face', 'SpeechYOffset', FSpeechYOffset);
 
     { One scan over the live point set: a part is visible iff the loader
       kept at least one of its points, which holds for both the automatic
@@ -10500,6 +10861,12 @@ begin
       CoreRotY := Ini.ReadFloat('Mesh', 'CoreRotY', FCoreRotY);
       CoreRotZ := Ini.ReadFloat('Mesh', 'CoreRotZ', FCoreRotZ);
 
+      { Per-style appearance slots: each style keeps its own tuned look in
+        [StylePreset_0]..[StylePreset_7]; a section missing from an older
+        head file falls back to the built-in defaults. }
+      for I := 0 to 7 do
+        ReadStylePresetSection(Ini, I);
+
       { Style: enum index, hex colours, then the tuning floats. }
       I := Ini.ReadInteger('Style', 'HoloStyle', Ord(FHoloStyle));
       if (I >= Ord(Low(THoloStyle))) and (I <= Ord(High(THoloStyle))) then
@@ -10531,6 +10898,10 @@ begin
       InnerParticleSize := Ini.ReadFloat('Style', 'InnerParticleSize', FInnerParticleSize);
       InnerSoftness := Ini.ReadFloat('Style', 'InnerSoftness', FInnerSoftness);
       InnerRimPower := Ini.ReadFloat('Style', 'InnerRimPower', FInnerRimPower);
+      { The applied [Style] values are the active style's live look: keep
+        the in-memory slot consistent so the next style switch round-trips
+        them. }
+      SaveStylePresetSlot(Ord(FHoloStyle));
 
       { Animation pacing. NeckPivotRatio routes through its property so
         FPivotY is recomputed from the loaded mesh's Y range immediately.
@@ -10584,29 +10955,21 @@ begin
       IdleTargetFPS := Ini.ReadInteger('Performance', 'IdleTargetFPS', IdleTargetFPS);
       IdleTimeoutSec := Ini.ReadFloat('Performance', 'IdleTimeoutSec', IdleTimeoutSec);
 
-      { AI & voice: restore the split toggles (legacy presets carrying only
-        the coupled VoiceEnabled master map to both sides); the panel applies
-        the detailed paths (models / endpoint / prompt) through its own AI
-        section and re-activates the pipeline via ActivatePendingVoice. }
-      FVoiceTtsEnabled := Ini.ReadBool('AI', 'TtsEnabled', Ini.ReadBool('AI', 'VoiceEnabled', False));
-      FVoiceSttEnabled := Ini.ReadBool('AI', 'SttEnabled', Ini.ReadBool('AI', 'VoiceEnabled', False));
-      { Speech forcefield mouth height: a missing key in old presets keeps
-        the live (default 0.09) value, like the toggles above. }
-      SpeechYOffset := Ini.ReadFloat('AI', 'SpeechYOffset', FSpeechYOffset);
       {   - lip-slit forcefield tuning pair ([Face] section): missing
         keys in old presets keep the live defaults (0.45 / 0.24); the
         setters clamp to the property ranges while loading. }
       MouthForce := Ini.ReadFloat('Face', 'MouthForce', FMouthForce);
       MouthWidth := Ini.ReadFloat('Face', 'MouthWidth', FMouthWidth);
-      {   - configurable wake word from [Voice] (same section + keys the
-        panel writes): missing keys in older presets keep the live values
-        ('chaos' / False from the constructor on a cold start); '' is a
-        VALID setting (filter disabled) and must not fall back, so the
-        read uses the legacy-independent default only when the key is
-        absent entirely. }
-      if Ini.ValueExists('Voice', 'WakeWord') then
-        FWakeWord := Ini.ReadString('Voice', 'WakeWord', 'chaos');
-      FWakeWordAlways := Ini.ReadBool('Voice', 'WakeWordAlways', FWakeWordAlways);
+      { Speech forcefield mouth height: read from [Face] with the rest of
+        the mouth tuning; older presets that stored it under [AI] fall
+        back to the legacy key, and a key missing everywhere keeps the
+        live value. Head presets carry no AI / voice / wake-word state -
+        those live exclusively in ai.ini, so switching heads never
+        touches them. }
+      if Ini.ValueExists('Face', 'SpeechYOffset') then
+        SpeechYOffset := Ini.ReadFloat('Face', 'SpeechYOffset', FSpeechYOffset)
+      else if Ini.ValueExists('AI', 'SpeechYOffset') then
+        SpeechYOffset := Ini.ReadFloat('AI', 'SpeechYOffset', FSpeechYOffset);
 
       if Parent is TControl then
         ClampIntoParent(X, Y)
@@ -10629,7 +10992,13 @@ begin
   { A successfully applied preset becomes the session the next start
     restores. }
   if Result then
+  begin
     UpdateLastPresetIndex(AIniFile);
+    { An open panel / sidebar mirrors the (possibly) switched style and
+      the active style's restored look. }
+    if Assigned(FOnHoloStyleChanged) then
+      FOnHoloStyleChanged(Self);
+  end;
   NotifyActivity;
 end;
 

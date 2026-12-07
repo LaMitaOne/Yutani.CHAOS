@@ -30,16 +30,16 @@ type
 
   /// <summary>
   ///   one stored AI provider preset: name, endpoint, API key,
-  ///   model id and the Enabled flag (False = excluded from failover and
-  ///   hidden from quick switching, but kept in ai.ini). Plain record, no
-  ///   methods - the list is owned by TYutaniAIClient and copied by value.
+  ///   model id and the system prompt (the persona that rides with the
+  ///   endpoint when the preset activates). Plain record, no methods - the
+  ///   list is owned by TYutaniAIClient and copied by value.
   /// </summary>
   TYutaniAiPreset = record
     Name: string;
     BaseURL: string;
     ApiKey: string;
     Model: string;
-    Enabled: Boolean;
+    SystemPrompt: string;
   end;
   /// <summary>
   ///   Slim, framework-independent async client for any OpenAI-compatible
@@ -122,7 +122,8 @@ type
     { Preset engine internals - all guarded by FLock. }
     procedure EnsureIniPath;
     { Applies preset AIndex to the live endpoint fields (BaseURL / ApiKey /
-      Model). No-Op for an invalid index. Caller holds the lock. }
+      Model / a stored system prompt). No-Op for an invalid index. Caller
+      holds the lock. }
     procedure ApplyPresetLocked(AIndex: Integer);
     { Builds the default template list (Groq / Gemini / NIM / Mistral /
       OpenRouter / Ollama, all with an EMPTY ApiKey - the user pastes the
@@ -284,10 +285,10 @@ const
     (5 minutes as requested - enough for free-tier windows to roll over,
     short enough not to strand the only working provider). INI names:
     presets live under [Preset_0], [Preset_1], ... with Name / BaseURL /
-    ApiKey / Model / Enabled; [AI] additionally carries ActivePresetIndex
-    and AutoFailover. FAILOVER_MAX_PASSES = 1: a single Ask is retried at
-    most once per preset of the whole ring, so a fully exhausted setup
-    errors out instead of looping forever. }
+    ApiKey / Model / SystemPrompt; [AI] additionally carries
+    ActivePresetIndex and AutoFailover. FAILOVER_MAX_PASSES = 1: a single
+    Ask is retried at most once per preset of the whole ring, so a fully
+    exhausted setup errors out instead of looping forever. }
   FAILOVER_COOLDOWN_SEC = 300;
   FAILOVER_MAX_PASSES = 1;
   PRESET_SECTION_PREFIX = 'Preset_';
@@ -796,6 +797,11 @@ begin
   FBaseURL := Preset.BaseURL;
   FApiKey := Preset.ApiKey;
   FModel := Preset.Model;
+  { The persona rides with the preset: a stored (non-empty) prompt becomes
+    the live system prompt, an empty one keeps the current global prompt -
+    legacy sections and fresh templates have no persona of their own. }
+  if Preset.SystemPrompt <> '' then
+    FSystemPrompt := Preset.SystemPrompt;
   FActivePresetIndex := AIndex;
 end;
 
@@ -804,14 +810,16 @@ var
   P: TYutaniAiPreset;
 begin
   { The six built-in provider templates, all with an EMPTY ApiKey: the user
-    pastes the real key once in the panel and Save Preset persists it. The
-    local Ollama entry doubles as the last-resort failover target - no key
-    needed, always reachable when a server runs on this machine. }
+    pastes the real key once in the panel and Save Preset persists it.
+    The local Ollama entry doubles as the last-resort failover target - no
+    key needed, always reachable when a server runs on this machine. The
+    templates carry no persona: an empty SystemPrompt means the preset
+    activation keeps the current global prompt. }
   P.Name := 'Groq (Llama 3.3 70B)';
   P.BaseURL := 'https://api.groq.com/openai/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'llama-3.3-70b-versatile';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 
@@ -819,7 +827,7 @@ begin
   P.BaseURL := 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
   P.ApiKey := '';
   P.Model := 'gemini-2.5-flash';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 
@@ -827,7 +835,7 @@ begin
   P.BaseURL := 'https://integrate.api.nvidia.com/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'meta/llama-3.3-70b-instruct';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 
@@ -835,7 +843,7 @@ begin
   P.BaseURL := 'https://api.mistral.ai/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'mistral-small-latest';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 
@@ -843,7 +851,7 @@ begin
   P.BaseURL := 'https://openrouter.ai/api/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'meta-llama/llama-3.3-70b-instruct:free';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 
@@ -851,7 +859,7 @@ begin
   P.BaseURL := 'http://localhost:11434/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'llama3.2';
-  P.Enabled := True;
+  P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
 end;
@@ -876,7 +884,9 @@ begin
   Legacy.BaseURL := LegacyUrl;
   Legacy.ApiKey := LegacyKey;
   Legacy.Model := LegacyModel;
-  Legacy.Enabled := True;
+  { The legacy global prompt becomes the migrated preset's persona, so the
+    setup the user tuned keeps answering with it after the switch. }
+  Legacy.SystemPrompt := Ini.ReadString(AI_SECTION, 'SystemPrompt', '');
   FPresets.Add(Legacy);
   FExhaustedUntil.Add(0);
 end;
@@ -885,16 +895,14 @@ function TYutaniAIClient.PresetUsableForFailoverLocked(AIndex: Integer): Boolean
 var
   Preset: TYutaniAiPreset;
 begin
-  { Failover candidate check: enabled, outside its 5-minute cooldown and
-    usable without further setup - either a key is stored or the endpoint
-    is a local server (Ollama / LM Studio never need a key). Disabled or
-    keyless cloud presets are skipped: they would just 401/429 again. }
+  { Failover candidate check: outside its 5-minute cooldown and usable
+    without further setup - either a key is stored or the endpoint is a
+    local server (Ollama / LM Studio never need a key). Keyless cloud
+    presets are skipped: they would just 401/429 again. }
   Result := False;
   if (AIndex < 0) or (AIndex >= FPresets.Count) then
     Exit;
   Preset := FPresets[AIndex];
-  if not Preset.Enabled then
-    Exit;
   if (AIndex < FExhaustedUntil.Count) and (YutaniNowMillis < FExhaustedUntil[AIndex]) then
     Exit;
   Result := (Preset.ApiKey <> '') or (Pos('localhost', LowerCase(Preset.BaseURL)) > 0) or (Pos('127.0.0.1', LowerCase(Preset.BaseURL)) > 0);
@@ -906,7 +914,7 @@ var
 begin
   { ONE pass through the ring, starting right after the active preset (or
     at 0 when nothing is active): the first usable candidate wins. -1 when
-    every enabled preset is cooling down or keyless - the caller surfaces
+    every preset is cooling down or keyless - the caller surfaces
     the original quota error then, no spin. }
   Result := -1;
   Count := FPresets.Count;
@@ -928,6 +936,7 @@ var
   I, PresetIdx, Parsed: Integer;
   P: TYutaniAiPreset;
   SectionName: string;
+  LegacyPrompt: string;
 begin
   { Reads [Preset_0], [Preset_1], ... plus [AI] ActivePresetIndex /
     AutoFailover. On the FIRST run (no preset sections) the legacy [AI]
@@ -942,6 +951,12 @@ begin
     FExhaustedUntil.Clear;
     Ini := TMemIniFile.Create(FIniPath);
     try
+      { Persona fallback for preset sections written before the prompt
+        became a per-preset field: they inherit the legacy global [AI]
+        SystemPrompt, so the migration keeps the user's tuned prompt as
+        the active persona. Sections with their own prompt store it
+        verbatim; templates and fresh presets carry ''. }
+      LegacyPrompt := Ini.ReadString(AI_SECTION, 'SystemPrompt', '');
       Sections := TStringList.Create;
       try
         Ini.ReadSections(Sections);
@@ -958,7 +973,7 @@ begin
           P.BaseURL := Ini.ReadString(SectionName, 'BaseURL', DEFAULT_BASE_URL);
           P.ApiKey := Ini.ReadString(SectionName, 'ApiKey', '');
           P.Model := Ini.ReadString(SectionName, 'Model', DEFAULT_MODEL);
-          P.Enabled := Ini.ReadBool(SectionName, 'Enabled', True);
+          P.SystemPrompt := Ini.ReadString(SectionName, 'SystemPrompt', LegacyPrompt);
           { Append in section-index order so the ring matches the ini. }
           PresetIdx := FPresets.Add(P);
           while FExhaustedUntil.Count <= PresetIdx do
@@ -1023,7 +1038,7 @@ begin
         Ini.WriteString(SectionName, 'BaseURL', FPresets[I].BaseURL);
         Ini.WriteString(SectionName, 'ApiKey', FPresets[I].ApiKey);
         Ini.WriteString(SectionName, 'Model', FPresets[I].Model);
-        Ini.WriteBool(SectionName, 'Enabled', FPresets[I].Enabled);
+        Ini.WriteString(SectionName, 'SystemPrompt', FPresets[I].SystemPrompt);
       end;
       Ini.WriteInteger(AI_SECTION, 'ActivePresetIndex', FActivePresetIndex);
       Ini.WriteBool(AI_SECTION, 'AutoFailover', FAutoFailover);
@@ -1063,8 +1078,8 @@ var
   P: TYutaniAiPreset;
 begin
   { Save Preset button: the LIVE endpoint edits become the stored preset.
-    The preset's NAME survives (only URL / key / model are overwritten) -
-    renaming happens through New + Delete. }
+    The preset's NAME survives (only URL / key / model / prompt are
+    overwritten) - renaming happens through New + Delete. }
   TMonitor.Enter(FLock);
   try
     Result := (AIndex >= 0) and (AIndex < FPresets.Count);
@@ -1074,7 +1089,7 @@ begin
     P.BaseURL := FBaseURL;
     P.ApiKey := FApiKey;
     P.Model := FModel;
-    P.Enabled := True;
+    P.SystemPrompt := FSystemPrompt;
     FPresets[AIndex] := P;
     FActivePresetIndex := AIndex;
   finally
@@ -1094,7 +1109,7 @@ begin
     P.BaseURL := FBaseURL;
     P.ApiKey := FApiKey;
     P.Model := FModel;
-    P.Enabled := True;
+    P.SystemPrompt := FSystemPrompt;
     Result := FPresets.Add(P);
     while FExhaustedUntil.Count <= Result do
       FExhaustedUntil.Add(0);
@@ -1192,7 +1207,7 @@ begin
       Result.BaseURL := '';
       Result.ApiKey := '';
       Result.Model := '';
-      Result.Enabled := False;
+      Result.SystemPrompt := '';
     end
     else
       Result := FPresets[AIndex];

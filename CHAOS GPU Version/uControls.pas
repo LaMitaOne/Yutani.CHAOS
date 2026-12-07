@@ -1,4 +1,4 @@
-﻿unit uControls;
+unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -38,19 +38,6 @@ uses
   Yutani.AI.Client, Yutani.Webcam, uSidebar;
 
 type
-  { One holo style's tuned appearance: the values a [StylePreset_x] INI
-    section stores and the style switch applies onto GChaos. Primary is
-    the head colour (FaceColor), Accent the style's accent colour,
-    EyeColor the eye particles' tint, AlertColor the alert-mode accent. }
-  TStylePreset = record
-    PrimaryColor, AccentColor, EyeColor, AlertColor: TAlphaColor;
-    EyeStyle: Integer;
-    EyeSize, EyeAlpha, EyeFrontRatio: Single;
-    HoloAlpha, GlowIntensity, ParticleSize: Single;
-    BrainMaxParticles: Cardinal;
-    AutoDim: Boolean;
-  end;
-
   TForm2 = class(TForm)
     procedure FormCreate(Sender: TObject);
     procedure FormDestroy(Sender: TObject);
@@ -146,12 +133,13 @@ type
     FStyleCombo: TComboBox;
     { ---- per-style presets -----------------------------------------------
       Every holo style (0..7) keeps its own colour / eye / alpha settings
-      in [StylePreset_0] .. [StylePreset_7] inside ai.ini: when the style
-      combo changes and AutoLoadStyleColors is on, the matching section
-      loads straight onto GChaos; Save Style writes the live appearance
-      back into the current style's section. Defaults come from the
-      STYLE_PRESET_DEFAULTS constant, so the first start already shows a
-      tuned look per style. }
+      in the avatar's per-style slot ring, persisted as [StylePreset_0] ..
+      [StylePreset_7] inside the ACTIVE HEAD preset INI (presets\*.ini):
+      the style combo routes through TSkChaos.SwitchHoloStyle, which
+      snapshots the outgoing look and (with AutoLoadStyleColors on)
+      applies the target style's saved look; Save Style writes the live
+      appearance back into the active head's slot ring. ai.ini never
+      stores any style or appearance values. }
     FAutoLoadStyleCheck: TCheckBox;
     FSaveStyleBtn: TButton;
     FAutoLoadStyleColors: Boolean;
@@ -473,6 +461,12 @@ type
       enable/disable refresh for both selectors. }
     procedure OnTouchEffectColorChange(Sender: TObject);
     procedure UpdateTouchEffectEnable;
+    { Persists the live avatar state to the ACTIVE head's preset INI:
+      the save snapshots the active style's slot before writing, so one
+      call keeps the in-memory slot ring and the head preset file in step
+      with whatever a change handler just touched. Shared tail of every
+      visual / mesh / behaviour change handler. }
+    procedure SaveHeadPresetLive;
     procedure RebuildPartsList;
     { Refreshes the eye-part combo from GChaos.MeshNames: '(Auto)' first,
       then every part name, selection mirroring CustomEyePartName. Also
@@ -511,21 +505,12 @@ type
     { Refreshes every panel control a preset can change (style combo,
       parts mode, appearance tracks, overlay controls). }
     procedure SyncControlsFromChaos;
+    { Avatar hook: mirrors externally switched styles (sidebar combo, head
+      preset loads) into the panel's combos / tracks. }
+    procedure OnChaosStyleChanged(Sender: TObject);
     { Preset files default to <ExeDir>\presets so the dialogs open where
       the per-mesh automatic slots live. }
     function GetPresetFolder: string;
-    { ---- per-style preset handlers --------------------------------------
-       Applies the [StylePreset_x] section for the active style onto
-       GChaos; Exists is set when the INI holds the section. }
-    procedure ApplyStylePreset(AStyleIndex: Integer; out Exists: Boolean);
-    { Writes the live appearance / eye settings into the active style's
-       [StylePreset_x] section. }
-    procedure SaveStylePreset(AStyleIndex: Integer);
-    { Snapshot of the avatar's live appearance / eye settings as one
-      preset record (the shape the INI section stores). }
-    function LiveStylePreset: TStylePreset;
-    { Writes every preset field into one [StylePreset_x] section. }
-    procedure WritePresetSection(Ini: TMemIniFile; const ASec: string; const APreset: TStylePreset);
     { Style-combo auto-load + Save Style button handlers. }
     procedure OnAutoLoadStyleToggle(Sender: TObject);
     procedure OnSaveStyleClick(Sender: TObject);
@@ -758,141 +743,6 @@ const
   );
 
   }
-
-const
-  { Tuned default presets for the eight holo styles - used when an INI
-    section is missing on first start, and as the read fallbacks so a
-    partially stored section still applies sensible values. The colours
-    are $AARRGGBB. }
-  STYLE_PRESET_DEFAULTS: array[0..7] of TStylePreset = (
-    { 0 Hologram: classic cyan / teal hologram look. }
-    (
-    PrimaryColor: $FF19C8E6;
-    AccentColor: $FF00E5FF;
-    EyeColor: $FF66F5FF;
-    AlertColor: $FFFF4040;
-    EyeStyle: 0;
-    EyeSize: 1.0;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 1.0;
-    HoloAlpha: 0.85;
-    GlowIntensity: 1.0;
-    ParticleSize: 1.0;
-    BrainMaxParticles: 40000;
-    AutoDim: True
-  ),
-    { 1 Android Circuit: emerald traces on a steel-tinted shell. }
-    (
-    PrimaryColor: $FF7FA6A0;
-    AccentColor: $FF20E070;
-    EyeColor: $FF9CFFC0;
-    AlertColor: $FFFF6A33;
-    EyeStyle: 0;
-    EyeSize: 1.0;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 1.0;
-    HoloAlpha: 0.85;
-    GlowIntensity: 1.0;
-    ParticleSize: 1.0;
-    BrainMaxParticles: 40000;
-    AutoDim: True
-  ),
-    { 2 Cyber Matrix: green-on-black code rain look. }
-    (
-    PrimaryColor: $FF1B5E20;
-    AccentColor: $FF39FF14;
-    EyeColor: $FFB9FFB9;
-    AlertColor: $FFFF4040;
-    EyeStyle: 0;
-    EyeSize: 1.0;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 1.0;
-    HoloAlpha: 0.85;
-    GlowIntensity: 1.0;
-    ParticleSize: 1.0;
-    BrainMaxParticles: 40000;
-    AutoDim: True
-  ),
-    { 3 Blueprint: drafting-blue shell with white contour ink. }
-    (
-    PrimaryColor: $FF2B5D8C;
-    AccentColor: $FFDDEBF7;
-    EyeColor: $FF9FD4F5;
-    AlertColor: $FFFF6A33;
-    EyeStyle: 0;
-    EyeSize: 1.0;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 1.0;
-    HoloAlpha: 0.85;
-    GlowIntensity: 1.0;
-    ParticleSize: 1.0;
-    BrainMaxParticles: 40000;
-    AutoDim: True
-  ),
-    { 4 Solid: warm terracotta sculpture with soft ivory light. }
-    (
-    PrimaryColor: $FFC9A272;
-    AccentColor: $FFEEE4D0;
-    EyeColor: $FF8C6A4A;
-    AlertColor: $FFB03A2E;
-    EyeStyle: 2;
-    EyeSize: 1.0;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 0.6;
-    HoloAlpha: 1.0;
-    GlowIntensity: 1.0;
-    ParticleSize: 1.2;
-    BrainMaxParticles: 40000;
-    AutoDim: False
-  ),
-    { 5 Darkmode: obsidian shell, violet accent, sapphire eyes. }
-    (
-    PrimaryColor: $FF120A1E;
-    AccentColor: $FF7A5CFF;
-    EyeColor: $FF2F7CFF;
-    AlertColor: $FFFF4040;
-    EyeStyle: 2;
-    EyeSize: 1.1;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 0.55;
-    HoloAlpha: 1.0;
-    GlowIntensity: 0.9;
-    ParticleSize: 1.3;
-    BrainMaxParticles: 40000;
-    AutoDim: False
-  ),
-    { 6 Cartoon: bold comic colours with a bright yellow highlight. }
-    (
-    PrimaryColor: $FFFFE082;
-    AccentColor: $FFEF5350;
-    EyeColor: $FF212121;
-    AlertColor: $FFE53935;
-    EyeStyle: 0;
-    EyeSize: 1.2;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 1.0;
-    HoloAlpha: 1.0;
-    GlowIntensity: 1.2;
-    ParticleSize: 1.4;
-    BrainMaxParticles: 40000;
-    AutoDim: False
-  ),
-    { 7 Biomech Scales: bronze / emerald biomech with dark gold contrast. }
-    (
-    PrimaryColor: $FF8A6A3B;
-    AccentColor: $FF2FA36B;
-    EyeColor: $FFD9B45B;
-    AlertColor: $FFFF4040;
-    EyeStyle: 2;
-    EyeSize: 1.1;
-    EyeAlpha: 1.0;
-    EyeFrontRatio: 0.6;
-    HoloAlpha: 1.0;
-    GlowIntensity: 0.9;
-    ParticleSize: 1.3;
-    BrainMaxParticles: 40000;
-    AutoDim: False
-  ));
 
 procedure TForm2.FormCreate(Sender: TObject);
 var
@@ -1497,8 +1347,8 @@ begin
     {   - LLM master switch: False drops chat requests before the
       HTTP client fires (offline demos never surface HTTP-429 quota
       errors); voice / direct speak stay fully functional. Persisted in
-      ai.ini [AI] Enabled; applied to the avatar in ApplyAiSettingsToChaos
-      and on every toggle here. Default ON. }
+      ai.ini [AI] Enabled; applied to the avatar right in
+      LoadAiSettings and on every toggle here. Default ON. }
     FAiEnableCheck := AddCheck(63, 'Enable AI (LLM Chat)', True);
     FAiEnableCheck.OnChange := OnAiEnableToggle;
     {   - provider preset ring (ai.ini [Preset_x]): the combo lists
@@ -1539,8 +1389,8 @@ begin
     FDeletePresetBtn.OnClick := OnDeletePresetClick;
     FNextY := FNextY + 34;
     { Auto failover: on HTTP 429 / quota exhaustion the client parks the
-      active preset for 5 minutes, switches to the next enabled preset
-      with a valid key (or a local Ollama endpoint) and retries the SAME
+      active preset for 5 minutes, switches to the next preset with a
+      valid key (or a local Ollama endpoint) and retries the SAME
       request once - the combo follows through OnPresetChanged. }
     FAutoFailoverCheck := AddCheck(65, 'Auto-Switch Preset on Quota Limit (429)', True);
     FAutoFailoverCheck.OnChange := OnAutoFailoverToggle;
@@ -1686,6 +1536,10 @@ begin
       them (SelectModelEntry inserts unknown-but-existing paths). The
       load+apply here is the startup pass; OnFormShow repeats the load on
       EVERY panel open so the edits always show the persisted values. }
+    { Externally switched styles (sidebar combo, head preset loads) mirror
+      into the panel: the avatar fires this hook after every HoloStyle
+      change. }
+    GChaos.OnHoloStyleChanged := OnChaosStyleChanged;
     FLoadingAiSettings := True;
     try
       FillModelCombos;
@@ -2291,6 +2145,9 @@ begin
   ccb := Sender as TColorComboBox;
   { Tag carries the part index in InnerMeshNames order. }
   GChaos.SetInnerPartColor(Integer(ccb.Tag), ccb.Color);
+  { The core mesh's per-part tint is part of the head's look, so the
+    preset file follows the pick. }
+  SaveHeadPresetLive;
 end;
 
 procedure TForm2.ApplyPartsFilter;
@@ -2323,6 +2180,10 @@ begin
 
   if (GChaos.SourceType = srcMesh) and (Length(GChaos.MeshNames) > 0) then
     GChaos.ReloadCurrentSource;
+  { The parts visibility set is the [OuterParts] block of the head
+    preset, so the file follows every curated change (this runs for the
+    per-part toggles and the Automatic mode switch alike). }
+  SaveHeadPresetLive;
 end;
 
 procedure TForm2.OnPartToggle(Sender: TObject);
@@ -2345,6 +2206,9 @@ begin
   { Tag carries the part index in MeshNames order, the same index the
     checkbox next to the picker uses. }
   GChaos.SetPartColor(Integer(ccb.Tag), ccb.Color);
+  { Per-part colours are [OuterParts] entries in the head preset, so the
+    file follows the pick. }
+  SaveHeadPresetLive;
 end;
 
 procedure TForm2.OnTouchEffectColorChange(Sender: TObject);
@@ -2354,6 +2218,20 @@ begin
   { Touch accent colour: the ColorFade blend target and Glow tint the
     holo shader receives as uTouchEffectColor. }
   GChaos.TouchEffectColor := (Sender as TColorComboBox).Color;
+  { The accent colour is a [Face] TouchEffectColor entry in the head
+    preset, so the file follows the pick. }
+  SaveHeadPresetLive;
+end;
+
+procedure TForm2.SaveHeadPresetLive;
+begin
+  { SavePresetToFile snapshots the live look into the active style's slot
+    before writing the INI, so visual / mesh / behaviour changes made in
+    the panel reach the head preset immediately; without a loaded mesh
+    there is no preset file and the call stays a no-op. Head presets are
+    the ONLY store for this state - ai.ini never carries any of it. }
+  if Assigned(GChaos) then
+    GChaos.SaveCurrentMeshPreset;
 end;
 
 procedure TForm2.UpdateTouchEffectEnable;
@@ -2431,6 +2309,9 @@ begin
     GChaos.ReloadCurrentSource
   else
     GChaos.RebuildTargetCloud;
+  { The custom eye part is a [Mesh] CustomEyePartName entry in the head
+    preset, so the file follows the pick. }
+  SaveHeadPresetLive;
 end;
 {==============================================================================
   Track / Combo / Check change handlers
@@ -2644,12 +2525,19 @@ begin
           FValLabels[tgNeckPivot].Text := 'Neck pivot: ' + FormatFloat('0.00', v);
       end;
   end;
+  { Every track except the two live-animation sliders writes a value the
+    active head's preset stores (Mouth open / Eye openess drive the
+    runtime morph and blink only), so the head preset INI - with the
+    active style's slot snapshot - follows each change right away. The
+    change came from a user drag, not a programmatic sync (those run
+    with OnChange disconnected). }
+  if (tb.Tag <> tgMouthOpen) and (tb.Tag <> tgEyeOpeness) then
+    SaveHeadPresetLive;
 end;
 
 procedure TForm2.OnComboChange(Sender: TObject);
 var
   cb: TComboBox;
-  PresetExists: Boolean;
 begin
   if not Assigned(GChaos) then
     Exit;
@@ -2657,24 +2545,34 @@ begin
   case cb.Tag of
     tgHoloStyle:
       begin
-        GChaos.HoloStyle := THoloStyle(cb.ItemIndex);
-        { Style switch: with Auto-Load Style Colors on, the new style's
-          [StylePreset_x] section (or its built-in default) applies its
-          colours, eye settings and alpha values straight onto GChaos.
-          SyncControlsFromChaos then mirrors the tracks the preset just
-          changed behind the panel's back. }
-        if FAutoLoadStyleColors and (cb.ItemIndex >= 0) and (cb.ItemIndex <= 7) then
+        { Style switch: the avatar's slot-aware switch snapshots the live
+          look into the outgoing style's slot, flips the shader style and
+          (with Auto-Load Style Colors on) applies the new style's saved
+          look from the active head preset; the head preset INI follows.
+          SyncControlsFromChaos mirrors the tracks the switch changed
+          behind the panel's back. }
+        if (cb.ItemIndex >= 0) and (cb.ItemIndex <= 7) then
         begin
-          ApplyStylePreset(cb.ItemIndex, PresetExists);
+          GChaos.SwitchHoloStyle(THoloStyle(cb.ItemIndex), FAutoLoadStyleColors);
           SyncControlsFromChaos;
         end;
       end;
     tgEmotion:
       GChaos.EmotionMode := TEmotionMode(cb.ItemIndex);
     tgTouchEffectStyle:
-      GChaos.TouchEffectStyle := TChaosTouchEffectStyle(cb.ItemIndex);
+      begin
+        GChaos.TouchEffectStyle := TChaosTouchEffectStyle(cb.ItemIndex);
+        { The touch effect style is part of the head's look - [Face]
+          TouchEffectStyle in the preset file. }
+        SaveHeadPresetLive;
+      end;
     tgEyeStyle:
-      GChaos.EyeStyle := cb.ItemIndex;
+      begin
+        GChaos.EyeStyle := cb.ItemIndex;
+        { The eye treatment is part of the active style's slot AND the
+          head's [Style] section, so both follow the pick. }
+        SaveHeadPresetLive;
+      end;
   end;
 end;
 
@@ -2685,13 +2583,26 @@ begin
   if not Assigned(GChaos) then
     Exit;
   cb := Sender as TCheckBox;
+  { Behaviour toggles the head preset round-trips ([Performance]
+    AdaptiveFPS, [Mesh] InnerCore, [Overlay] AutoDimOnHover / DragMode,
+    [Face] TouchEffectsEnabled / IdleLifeMotion / NaturalBlinking, the
+    parts mode behind [OuterParts]) persist their head INI entry right
+    away; the pure window / runtime switches (Active, gaze follow,
+    stay-on-top, click-through) are session state and never touch the
+    preset file. }
   case cb.Tag of
     tgActive:
       GChaos.Active := cb.IsChecked;
     tgAdaptiveFPS:
-      GChaos.AdaptiveFPS := cb.IsChecked;
+      begin
+        GChaos.AdaptiveFPS := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgInnerCore:
-      GChaos.InnerCore := cb.IsChecked;
+      begin
+        GChaos.InnerCore := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgMouseFollow:
       GChaos.MouseFollow := cb.IsChecked;
     tgStayOnTop:
@@ -2699,20 +2610,33 @@ begin
     tgClickThrough:
       GChaos.ClickThrough := cb.IsChecked;
     tgAutoDim:
-      GChaos.AutoDimOnHover := cb.IsChecked;
+      begin
+        GChaos.AutoDimOnHover := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgTouchEffects:
       begin
         GChaos.TouchEffectsEnabled := cb.IsChecked;
         { The style / colour selectors only matter while the touch
           effects are on, so their enabled state follows the toggle. }
         UpdateTouchEffectEnable;
+        SaveHeadPresetLive;
       end;
     tgIdleLife:
-      GChaos.IdleLifeMotion := cb.IsChecked;
+      begin
+        GChaos.IdleLifeMotion := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgNaturalBlink:
-      GChaos.NaturalBlinking := cb.IsChecked;
+      begin
+        GChaos.NaturalBlinking := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgDragMode:
-      GChaos.DragMode := cb.IsChecked;
+      begin
+        GChaos.DragMode := cb.IsChecked;
+        SaveHeadPresetLive;
+      end;
     tgAutoParts:
       begin
         { Toggling Automatic switches between auto-exclude mode (tick) and
@@ -2782,6 +2706,42 @@ begin
       finally
         FLoadingAiSettings := False;
       end;
+    end;
+  end;
+  {   - AI / voice master switch sync: the sidebar's AI / STT / TTS buttons
+  flip the avatar's flags (and write ai.ini) directly; these checkboxes
+  mirror that state within one 400 ms tick while the panel is built, so a
+  later panel-side save can never write a stale checkbox value over the
+  sidebar's choice. The FLoadingAiSettings guard suppresses the
+  OnChange echo - the programmatic IsChecked write must NOT re-run the
+  toggle handlers (they would re-save ai.ini and re-run the pipeline
+  setup with unchanged values). A panel-side USER click still takes the
+  normal handler path and owns its ai.ini write. }
+  if (FAiEnableCheck <> nil) and (FAiEnableCheck.IsChecked <> GChaos.AiEnabled) then
+  begin
+    FLoadingAiSettings := True;
+    try
+      FAiEnableCheck.IsChecked := GChaos.AiEnabled;
+    finally
+      FLoadingAiSettings := False;
+    end;
+  end;
+  if (FSttEnableCheck <> nil) and (FSttEnableCheck.IsChecked <> GChaos.VoiceSttEnabled) then
+  begin
+    FLoadingAiSettings := True;
+    try
+      FSttEnableCheck.IsChecked := GChaos.VoiceSttEnabled;
+    finally
+      FLoadingAiSettings := False;
+    end;
+  end;
+  if (FTtsEnableCheck <> nil) and (FTtsEnableCheck.IsChecked <> GChaos.VoiceTtsEnabled) then
+  begin
+    FLoadingAiSettings := True;
+    try
+      FTtsEnableCheck.IsChecked := GChaos.VoiceTtsEnabled;
+    finally
+      FLoadingAiSettings := False;
     end;
   end;
   { Info / Debug tab: GPU info once the lazy GL detection landed, and the
@@ -3052,8 +3012,11 @@ begin
     LoadAiSettings fills the edits from the persisted endpoint. }
   if Assigned(GChaos) and (GChaos.AIClient <> nil) then
     RefreshAiPresetCombo;
-  if Assigned(GChaos) and (FAiEnableCheck <> nil) then
-    FAiEnableCheck.IsChecked := GChaos.AiEnabled;
+  { ai.ini load BEFORE any checkbox mirror: the persisted [AI] Enabled /
+    [Voice] master switches are the truth, and LoadAiSettings pushes them
+    onto the avatar right away. Mirroring GChaos.AiEnabled into the
+    checkbox first would copy a possibly stale avatar value, and the next
+    save would write that stale state back over ai.ini. }
   LoadAiSettings;
   ApplyAiSettingsToChaos;
 end;
@@ -3071,6 +3034,11 @@ begin
     tab not being built (no combos = no settings worth saving). }
   if FVoskCombo <> nil then
     SaveAiSettings;
+  { Head preset safety net on the same close paths: the per-change saves
+    in the visual handlers cover single tweaks, this closing write
+    catches everything else (mesh switches, placements) while the
+    avatar still exists. Without a loaded mesh the save stays a no-op. }
+  SaveHeadPresetLive;
 end;
 
 procedure TForm2.SyncOverlayControls;
@@ -3144,137 +3112,6 @@ begin
   Result := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'presets';
 end;
 
-procedure TForm2.ApplyStylePreset(AStyleIndex: Integer; out Exists: Boolean);
-var
-  Ini: TMemIniFile;
-  Sec: string;
-  P: TStylePreset;
-  I: Integer;
-
-  function ReadColor(const AIdent: string; ADefault: TAlphaColor): TAlphaColor;
-  begin
-    Result := TAlphaColor(StrToIntDef(Ini.ReadString(Sec, AIdent, '$' + IntToHex(ADefault, 8)), Integer(ADefault)));
-  end;
-
-begin
-  Exists := False;
-  if not Assigned(GChaos) or (AStyleIndex < 0) or (AStyleIndex > 7) then
-    Exit;
-  Sec := 'StylePreset_' + IntToStr(AStyleIndex);
-  { Start from the built-in default so a missing or partial section still
-    applies a tuned look; the INI values overwrite whatever is stored. }
-  P := STYLE_PRESET_DEFAULTS[AStyleIndex];
-  Ini := TMemIniFile.Create(GetAiIniPath);
-  try
-    if Ini.SectionExists(Sec) then
-    begin
-      Exists := True;
-      P.PrimaryColor := ReadColor('PrimaryColor', P.PrimaryColor);
-      P.AccentColor := ReadColor('AccentColor', P.AccentColor);
-      P.EyeColor := ReadColor('EyeColor', P.EyeColor);
-      P.AlertColor := ReadColor('AlertColor', P.AlertColor);
-      I := Ini.ReadInteger(Sec, 'EyeStyle', P.EyeStyle);
-      if (I >= 0) and (I <= 4) then
-        P.EyeStyle := I;
-      P.EyeSize := Ini.ReadFloat(Sec, 'EyeSize', P.EyeSize);
-      P.EyeAlpha := Ini.ReadFloat(Sec, 'EyeAlpha', P.EyeAlpha);
-      P.EyeFrontRatio := Ini.ReadFloat(Sec, 'EyeFrontRatio', P.EyeFrontRatio);
-      P.HoloAlpha := Ini.ReadFloat(Sec, 'HoloAlpha', P.HoloAlpha);
-      P.GlowIntensity := Ini.ReadFloat(Sec, 'GlowIntensity', P.GlowIntensity);
-      P.ParticleSize := Ini.ReadFloat(Sec, 'ParticleSize', P.ParticleSize);
-      P.BrainMaxParticles := Cardinal(Ini.ReadInteger(Sec, 'BrainMaxParticles', Integer(P.BrainMaxParticles)));
-      P.AutoDim := Ini.ReadBool(Sec, 'AutoDim', P.AutoDim);
-    end
-    else
-    begin
-      { First start for this style: persist the built-in defaults so the
-        section exists (and shows up in any INI editor) from now on. }
-      WritePresetSection(Ini, Sec, P);
-      Ini.UpdateFile;
-    end;
-  finally
-    Ini.Free;
-  end;
-  { Push the preset onto the live avatar: colours first, then the eye /
-    alpha tuning - the property setters clamp everything to range. }
-  GChaos.FaceColor := P.PrimaryColor;
-  GChaos.AccentColor := P.AccentColor;
-  GChaos.EyeColor := P.EyeColor;
-  GChaos.MouthColor := P.AccentColor;
-  GChaos.EyeStyle := P.EyeStyle;
-  GChaos.EyeSize := P.EyeSize;
-  GChaos.EyeAlpha := P.EyeAlpha;
-  GChaos.EyeFrontRatio := P.EyeFrontRatio;
-  GChaos.HoloAlpha := P.HoloAlpha;
-  GChaos.GlowIntensity := P.GlowIntensity;
-  GChaos.ParticleSize := P.ParticleSize;
-  GChaos.InnerCoreBudget := P.BrainMaxParticles;
-  GChaos.AutoDimOnHover := P.AutoDim;
-end;
-
-procedure TForm2.SaveStylePreset(AStyleIndex: Integer);
-var
-  Ini: TMemIniFile;
-  Sec: string;
-begin
-  if not Assigned(GChaos) or (AStyleIndex < 0) or (AStyleIndex > 7) then
-    Exit;
-  Sec := 'StylePreset_' + IntToStr(AStyleIndex);
-  Ini := TMemIniFile.Create(GetAiIniPath);
-  try
-    WritePresetSection(Ini, Sec, LiveStylePreset);
-    Ini.UpdateFile;
-  finally
-    Ini.Free;
-  end;
-end;
-
-function TForm2.LiveStylePreset: TStylePreset;
-begin
-  { Snapshot of the avatar's current appearance / eye settings, in the
-    shape the INI section stores. AlertColor has no live property of its
-    own (the alert mood overrides the accent internally), so the current
-    accent colour round-trips it. }
-  Result.PrimaryColor := GChaos.FaceColor;
-  Result.AccentColor := GChaos.AccentColor;
-  Result.EyeColor := GChaos.EyeColor;
-  Result.AlertColor := GChaos.AccentColor;
-  Result.EyeStyle := GChaos.EyeStyle;
-  Result.EyeSize := GChaos.EyeSize;
-  Result.EyeAlpha := GChaos.EyeAlpha;
-  Result.EyeFrontRatio := GChaos.EyeFrontRatio;
-  Result.HoloAlpha := GChaos.HoloAlpha;
-  Result.GlowIntensity := GChaos.GlowIntensity;
-  Result.ParticleSize := GChaos.ParticleSize;
-  Result.BrainMaxParticles := GChaos.InnerCoreBudget;
-  Result.AutoDim := GChaos.AutoDimOnHover;
-end;
-
-procedure TForm2.WritePresetSection(Ini: TMemIniFile; const ASec: string; const APreset: TStylePreset);
-
-  procedure WriteColor(const AIdent: string; AColor: TAlphaColor);
-  begin
-    { Hex $AARRGGBB: readable in any editor and locale-independent, the
-      same format the chaos presets use. }
-    Ini.WriteString(ASec, AIdent, '$' + IntToHex(AColor, 8));
-  end;
-
-begin
-  WriteColor('PrimaryColor', APreset.PrimaryColor);
-  WriteColor('AccentColor', APreset.AccentColor);
-  WriteColor('EyeColor', APreset.EyeColor);
-  WriteColor('AlertColor', APreset.AlertColor);
-  Ini.WriteInteger(ASec, 'EyeStyle', APreset.EyeStyle);
-  Ini.WriteFloat(ASec, 'EyeSize', APreset.EyeSize);
-  Ini.WriteFloat(ASec, 'EyeAlpha', APreset.EyeAlpha);
-  Ini.WriteFloat(ASec, 'EyeFrontRatio', APreset.EyeFrontRatio);
-  Ini.WriteFloat(ASec, 'HoloAlpha', APreset.HoloAlpha);
-  Ini.WriteFloat(ASec, 'GlowIntensity', APreset.GlowIntensity);
-  Ini.WriteFloat(ASec, 'ParticleSize', APreset.ParticleSize);
-  Ini.WriteInteger(ASec, 'BrainMaxParticles', Integer(APreset.BrainMaxParticles));
-  Ini.WriteBool(ASec, 'AutoDim', APreset.AutoDim);
-end;
-
 procedure TForm2.OnAutoLoadStyleToggle(Sender: TObject);
 begin
   { Plain mirror of the checkbox - OnComboChange reads the field on the
@@ -3289,8 +3126,11 @@ begin
   if not Assigned(GChaos) or not Assigned(FStyleCombo) then
     Exit;
   StyleIdx := FStyleCombo.ItemIndex;
+  { Save Style: the avatar snapshots the live look into the active
+    style's slot and persists the whole slot ring to the active head
+    preset INI (never ai.ini). }
   if (StyleIdx >= 0) and (StyleIdx <= 7) then
-    SaveStylePreset(StyleIdx);
+    GChaos.SaveActiveStylePreset;
 end;
 
 procedure TForm2.OnSaveHeadPreset(Sender: TObject);
@@ -3454,6 +3294,14 @@ begin
   SyncTrack(FTbIdleFPS, GChaos.IdleTargetFPS, 'Idle target FPS: ' + IntToStr(GChaos.IdleTargetFPS));
   SyncTrack(FTbIdleTimeout, GChaos.IdleTimeoutSec, 'Idle timeout (s): ' + FormatFloat('0.0', GChaos.IdleTimeoutSec));
 end;
+
+procedure TForm2.OnChaosStyleChanged(Sender: TObject);
+begin
+  { The avatar's HoloStyle / active look changed elsewhere (sidebar combo,
+    head preset load): refresh the whole panel state from the live avatar
+    - every write inside is guarded so the sync cannot push values back. }
+  SyncControlsFromChaos;
+end;
 {==============================================================================
   AI & Voice tab
 ==============================================================================}
@@ -3594,6 +3442,7 @@ var
   Ini: TMemIniFile;
   S: string;
   I: Integer;
+  B: Boolean;
 begin
   if not FileExists(GetAiIniPath) then
     Exit;
@@ -3615,6 +3464,18 @@ begin
       FTtsEnableCheck.IsChecked := Ini.ReadBool('Voice', 'TtsEnabled', Ini.ReadBool('Voice', 'Enabled', False));
       FSttEnableCheck.IsChecked := Ini.ReadBool('Voice', 'SttEnabled', Ini.ReadBool('Voice', 'Enabled', False) and Ini.ReadBool('Voice', 'MicEnabled', True));
       FMicLipSyncCheck.IsChecked := Ini.ReadBool('Voice', 'MicLipSyncOnly', False);
+      { Voice master switches go onto the avatar right here, before any
+        control is shown: the setters only store the flags and arm the
+        pending pipeline activation (the heavy model load still waits for
+        ApplyAiSettingsToChaos / ActivatePendingVoiceAsync), so the AskAI
+        guard, the speech-final gate and every later save reflect the
+        persisted state from the first moment instead of after the
+        delayed startup pass. }
+      if Assigned(GChaos) then
+      begin
+        GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
+        GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
+      end;
       { Model folders: exact stored path wins when it still exists, otherwise
         the first scanned entry / empty. SelectModelEntry inserts the full
         path (short display name) at the top when the scan did not know it. }
@@ -3632,6 +3493,10 @@ begin
         FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
         FModelEdit.Text := GChaos.AIClient.Model;
         FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+        { The persona is a per-preset field: the active preset's prompt
+          fills the edit (presets without one keep the global prompt in
+          the client, which this then mirrors). }
+        FSystemPromptEdit.Text := GChaos.AIClient.SystemPrompt;
       end
       else
       begin
@@ -3644,14 +3509,24 @@ begin
       {   - Paket B: stored Piper speaker id (multi-speaker voices) - set
         into the spin (Max still 99 at this point, the range sync follows
         after the pipeline went live; the guard keeps this fill from
-        firing OnSpeakerSpinChange / a premature INI write). }
+        firing OnSpeakerSpinChange / a premature INI write) and onto the
+        avatar: the property forwards to a live pipeline when one exists
+        and just stores the pick otherwise. }
+      I := Ini.ReadInteger('AI', 'PiperSpeakerId', 0);
       if FSpeakerSpin <> nil then
-        FSpeakerSpin.Value := Ini.ReadInteger('AI', 'PiperSpeakerId', 0);
+        FSpeakerSpin.Value := I;
+      if Assigned(GChaos) then
+        GChaos.VoiceSpeakerId := I;
       {   - LLM master switch: default True (older ai.ini files without
-        the key keep chat on); pushed onto the avatar right here so the
-        AskAI guard is in effect before the first chat send. }
+        the key keep chat on); pushed onto the avatar right here - before
+        the delayed startup thread runs - so the AskAI guard and every
+        later save reflect the persisted state immediately. }
       if FAiEnableCheck <> nil then
+      begin
         FAiEnableCheck.IsChecked := Ini.ReadBool('AI', 'Enabled', True);
+        if Assigned(GChaos) then
+          GChaos.AiEnabled := FAiEnableCheck.IsChecked;
+      end;
       {   - webcam section (face follow / auto glance): the checkboxes + the
         interval spin mirror ai.ini [Webcam]; the GUARD keeps this fill from
         firing the toggle handlers (they would stop/start the camera while
@@ -3665,11 +3540,16 @@ begin
       if FCamIntervalSpin <> nil then
         FCamIntervalSpin.Value := Ini.ReadInteger('Webcam', 'AutoWatchSec', 60);
       { Tool permissions (Voice tab's right column); the GUARD keeps this
-        fill from firing the toggle handlers / a premature INI write.
-        ApplyAiSettingsToChaos pushes them onto the avatar right after the
-        load pass. }
+        fill from firing the toggle handlers / a premature INI write. The
+        values also land on the avatar right here (plain booleans, no
+        pipeline side effects), so the [synth:sf2] gate and the system
+        prompt's tool hints match ai.ini even before ApplyAiSettingsToChaos
+        repeats the push after the load pass. }
+      B := Ini.ReadBool('Tools', 'AllowTinySoundFont', True);
       if FAllowTsfCheck <> nil then
-        FAllowTsfCheck.IsChecked := Ini.ReadBool('Tools', 'AllowTinySoundFont', True);
+        FAllowTsfCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.AllowTinySoundFont := B;
       {   - SF2 SoundFont: [Tools] SoundFontPath; an empty entry or a file
         that vanished resolves to 8bitsf.SF2 beside the EXE (ResolveSf2Path
         mirrors the pipeline's own fallback). The label shows the effective
@@ -3679,16 +3559,32 @@ begin
       FSf2Path := ResolveSf2Path(Ini.ReadString('Tools', 'SoundFontPath', ''));
       if FSf2Lbl <> nil then
         FSf2Lbl.Text := 'SF2: ' + ExtractFileName(FSf2Path);
+      B := Ini.ReadBool('Tools', 'AllowSedaiAudio', True);
       if FAllowSedaiCheck <> nil then
-        FAllowSedaiCheck.IsChecked := Ini.ReadBool('Tools', 'AllowSedaiAudio', True);
+        FAllowSedaiCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.AllowSedaiAudio := B;
+      B := Ini.ReadBool('Tools', 'AllowMrxControl', True);
       if FAllowMrxCheck <> nil then
-        FAllowMrxCheck.IsChecked := Ini.ReadBool('Tools', 'AllowMrxControl', True);
+        FAllowMrxCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.AllowMrxControl := B;
       { '\n' -> real line break: the INI stores the prompt with escaped
-        breaks (see SaveAiSettings) so a multi-line prompt round-trips. }
-      S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
-      if Trim(S) = '' then
-        S := 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right). ' + 'You can play sounds with [synth:...] tags: [synth:sf2] plays a SoundFont note (default: note 60, 300 ms, preset 0), and [synth:sf2:<midi-note>:<duration-ms>:<preset>] ' + 'sets the MIDI note (use 36-84), the duration in ms (e.g. 120-1000) and the SoundFont preset, e.g. [synth:sf2:64:250:5]; ' + '[synth:bell:67:400], [synth:epiano:60:450], [synth:supersaw:48:600], [synth:beep] and [synth:pluck] use the built-in synth with an optional MIDI note and duration in ms, [synth:midi:60] plays a single note; ' + 'several [synth:...] tags in a row play one after another, each for its duration, so you can play short melodies or jingles.';
-      FSystemPromptEdit.Text := S;
+        breaks (see SaveAiSettings) so a multi-line prompt round-trips.
+        An ACTIVE preset with a persona of its own wins over the global
+        [AI] SystemPrompt - the preset branch above already put it into
+        the edit, and the persona travels with the preset. The global
+        prompt (or the built-in default when even that is empty) fills
+        the edit only when the active setup carries no persona. }
+      if (GChaos = nil) or (GChaos.AIClient = nil)
+        or (GChaos.AIClient.ActivePresetIndex < 0)
+        or (Trim(GChaos.AIClient.SystemPrompt) = '') then
+      begin
+        S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
+        if Trim(S) = '' then
+          S := 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right). ' + 'You can play sounds with [synth:...] tags: [synth:sf2] plays a SoundFont note (default: note 60, 300 ms, preset 0), and [synth:sf2:<midi-note>:<duration-ms>:<preset>] ' + 'sets the MIDI note (use 36-84), the duration in ms (e.g. 120-1000) and the SoundFont preset, e.g. [synth:sf2:64:250:5]; ' + '[synth:bell:67:400], [synth:epiano:60:450], [synth:supersaw:48:600], [synth:beep] and [synth:pluck] use the built-in synth with an optional MIDI note and duration in ms, [synth:midi:60] plays a single note; ' + 'several [synth:...] tags in a row play one after another, each for its duration, so you can play short melodies or jingles.';
+        FSystemPromptEdit.Text := S;
+      end;
       I := Ini.ReadInteger('AI', 'MaxHistory', 10);
       if Assigned(GChaos) and (GChaos.AIClient <> nil) then
         GChaos.AIClient.MaxHistoryMessages := I;
@@ -3743,12 +3639,15 @@ begin
       Ini.WriteString('AI', 'Model', FModelEdit.Text);
     if FApiKeyEdit <> nil then
       Ini.WriteString('AI', 'ApiKey', FApiKeyEdit.Text);
-    {   - LLM master switch (AskAI guard); default True keeps older
-      ai.ini files without the key on the chat path. }
-    if Assigned(GChaos) then
-      Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled)
-    else if FAiEnableCheck <> nil then
-      Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked);
+    {   - LLM master switch (AskAI guard): the checkbox is the persisted
+      truth (loaded straight from ai.ini, toggled by the user); the
+      avatar's live value only fills in when the AI tab was never built.
+      Default True keeps older ai.ini files without the key on the chat
+      path. }
+    if FAiEnableCheck <> nil then
+      Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled);
 
     {   - webcam section: face follow flag, auto glance flag + its
       interval (seconds, 15..300, default 60). A missing control (panel
@@ -4244,8 +4143,6 @@ begin
       for I := 0 to GChaos.AIClient.PresetCount - 1 do
       begin
         P := GChaos.AIClient.GetPreset(I);
-        if not P.Enabled then
-          Continue;
         if P.Model <> '' then
           FAiPresetCombo.Items.AddObject(P.Name + ' - ' + P.Model, TObject(I))
         else
@@ -4254,9 +4151,9 @@ begin
     finally
       FAiPresetCombo.Items.EndUpdate;
     end;
-    { Select the active preset: the combo holds only ENABLED entries, so a
-      disabled active preset simply has no row - ItemIndex stays -1 and the
-      next manual pick takes over. }
+    { Select the active preset: the combo lists every ring entry, so the
+      active one always has its row (-1 = no active preset, the endpoint
+      edits run as a custom setup until the next manual pick). }
     for I := 0 to FAiPresetCombo.Items.Count - 1 do
       if Integer(FAiPresetCombo.Items.Objects[I]) = GChaos.AIClient.ActivePresetIndex then
       begin
@@ -4296,10 +4193,11 @@ begin
     Exit;
   if (FAiPresetCombo.ItemIndex < 0) or (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
     Exit;
-  { Ring index from the row's Objects slot (the combo shows enabled
-    presets only, its ItemIndex is NOT the ring index). Activating pushes
-    BaseURL / key / model into the live client AND the endpoint edits
-    below - the edits are the active preset's view. }
+  { Ring index from the row's Objects slot (the combo's ItemIndex is NOT
+    the ring index - the row set and the ring are just usually in step).
+    Activating pushes BaseURL / key / model / system prompt into the live
+    client AND the endpoint edits below - the edits are the active
+    preset's view, persona included. }
   RingIndex := Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex]);
   if GChaos.AIClient.ActivatePreset(RingIndex) then
   begin
@@ -4308,6 +4206,7 @@ begin
       FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
       FModelEdit.Text := GChaos.AIClient.Model;
       FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
+      FSystemPromptEdit.Text := GChaos.AIClient.SystemPrompt;
     finally
       FLoadingAiSettings := False;
     end;
@@ -4746,7 +4645,18 @@ begin
     mid-typing cannot lose the config. The INI write is cheap enough. }
   SaveAiSettings;
   if Assigned(GChaos) then
+  begin
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+    { Keep the ACTIVE LLM preset synchronized with the edits: the client
+      stores its own [Preset_x] ring, and a stale ring entry would push
+      its old endpoint / API key / model back over these edits on the
+      next startup activation. }
+    if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+    begin
+      GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
+      GChaos.AIClient.SavePresets(GetAiIniPath);
+    end;
+  end;
 end;
 
 procedure TForm2.OnAiKeyUp(Sender: TObject; var Key: Word; var KeyChar: Char; Shift: TShiftState);
@@ -4760,7 +4670,17 @@ begin
     Exit;
   SaveAiSettings;
   if Assigned(GChaos) then
+  begin
     GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+    { Same active-preset sync as OnAiSettingChange: a pasted endpoint /
+      key / model must also reach the [Preset_x] ring or the next startup
+      activation overwrites it with the stale entry. }
+    if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+    begin
+      GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
+      GChaos.AIClient.SavePresets(GetAiIniPath);
+    end;
+  end;
 end;
 
 procedure TForm2.OnCopyDebugLog(Sender: TObject);

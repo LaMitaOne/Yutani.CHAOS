@@ -23,7 +23,9 @@ unit uSidebar;
   ($FF262721 surfaces, $FF3F4137 hover, #00C8B4 teal accent, #ECEEE8 text);
   TEdit / TMemo get their style 'background' resource recolored to $FF262721
   at runtime, and the Mode / Emotion / AI Preset / Screen / Dock selectors
-  are own dark popup panels - no grey stock FMX control anywhere.
+  are own dark popup panels; the render style selector is a stock
+  TComboBox framed by the same dark backdrop - no other grey stock FMX
+  control anywhere.
 
   Sidebar state persists in ai.ini ([Sidebar] SidebarMonitor / SidebarMode /
   SidebarLeft / SidebarTop / SidebarWidth / SidebarHeight / SidebarPinned /
@@ -40,7 +42,7 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.IniFiles,
   System.Math, System.Generics.Collections, Winapi.Windows, Winapi.Messages,
   FMX.Platform, FMX.Platform.Win, FMX.Types, FMX.Controls, FMX.Forms,
-  FMX.Graphics, FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.Memo,
+  FMX.Graphics, FMX.Objects, FMX.StdCtrls, FMX.Edit, FMX.ListBox, FMX.Memo,
   Yutani.Chaos.Skia.GPU, Yutani.AI.Client, Yutani.Webcam;
 
 type
@@ -92,14 +94,24 @@ type
     { compact toggle BAR (row 3, next to Mode): AI / STT / TTS as
       small dark BUTTONS whose SetBtnActive state carries the on/off look
       (teal outline + brighter surface when on). AI = LLM master switch
-      (Ch.AiEnabled), STT = Ch.VoiceSttEnabled, TTS = Ch.VoiceTtsEnabled.
-      The row is EXTENSIBLE - one more MakeBtn + one ButtonClick case arm
-      + one Relayout position adds Auto-Dim / Phantom / Tracking later. }
+      (Ch.AiEnabled), STT = Ch.VoiceSttEnabled, TTS = Ch.VoiceTtsEnabled;
+      every toggle persists to the SAME ai.ini keys ([AI] Enabled, [Voice]
+      SttEnabled / TtsEnabled) the settings panel round-trips, so both UIs
+      store one truth. The row is EXTENSIBLE - one more MakeBtn + one
+      ButtonClick case arm + one Relayout position adds Auto-Dim / Phantom /
+      Tracking later. }
     FAiBtn: TRectangle;
     FSttBtn: TRectangle;
     FTtsBtn: TRectangle;
     { Mimic / direction area. }
     FEmotionBtn: TRectangle;
+    { Render style selector (TComboBox) sharing the Emotion button's row:
+      the eight holo styles in Ord(THoloStyle) order; a pick routes through
+      the avatar's slot-aware style switch (per-style appearance from the
+      active head preset, persisted to the head preset INI). FStyleComboBg
+      is the dark backdrop framing the stock styled control. }
+    FStyleCombo: TComboBox;
+    FStyleComboBg: TRectangle;
     FNodBtn: TRectangle;
     FShakeBtn: TRectangle;
     FTiltBtn: TRectangle;
@@ -310,6 +322,10 @@ type
     { Syncs the AI / STT / TTS toggle buttons from the live avatar
       (poll / show): on = teal outline + bright surface. }
     procedure UpdateToggleBoxes;
+    { Writes the avatar's AI / STT / TTS master switch state to ai.ini
+      ([AI] Enabled, [Voice] SttEnabled / TtsEnabled) - the same keys the
+      settings panel round-trips, so both UIs store one truth. }
+    procedure PersistAiToggles;
     {   v0.7 - avatar relocation (Despawn -> move -> Respawn): the
       OnDespawnComplete handler the avatar calls on the main thread, and
       the shared executor that sets the parked position and re-Spawns
@@ -326,6 +342,10 @@ type
     procedure RefreshPresetCaption;
     procedure RefreshSpawnCaption;
     procedure RefreshEmotionCaption;
+    { ItemIndex sync for the render style combo (poll / show driven). }
+    procedure RefreshStyleCombo;
+    { Style combo change: slot-aware style switch through the avatar. }
+    procedure StyleComboChange(Sender: TObject);
     {   syncs the Speaker button caption with the avatar's live
       VoiceSpeakerId / VoiceSpeakerCount ('Speaker 0/1' for single-speaker
       voices, 'Speaker 2/5' for multi-speaker ones). }
@@ -533,6 +553,18 @@ const
     exactly like SaveState below). }
   WB_SECTION = 'Webcam';
   WB_FACEFOLLOW = 'FaceFollow';
+
+  {   - AI / voice master switch persistence: the SAME [AI] Enabled /
+    [Voice] SttEnabled / [Voice] TtsEnabled keys the settings panel's
+    LoadAiSettings / SaveAiSettings round-trip, so the sidebar's toggle
+    buttons and the panel's checkboxes are two views of one stored
+    truth. PersistAiToggles writes them directly (TMemIniFile +
+    UpdateFile, exactly like SaveState / DoToggleFollow). }
+  AIC_SECTION = 'AI';
+  AIC_ENABLED = 'Enabled';
+  VOICE_SECTION = 'Voice';
+  VOICE_STT_ENABLED = 'SttEnabled';
+  VOICE_TTS_ENABLED = 'TtsEnabled';
 
 { ---------------------------------------------------------------------------- }
 { Helpers                                                                       }
@@ -1298,6 +1330,39 @@ begin
   SetBtnActive(FFollowBtn, (Ch <> nil) and (Ch.Webcam <> nil) and Ch.Webcam.FaceFollowEnabled);
 end;
 
+procedure TDirectorSideBarForm.PersistAiToggles;
+var
+  Ch: TSkChaos;
+  Ini: TMemIniFile;
+begin
+  { ai.ini FIRST: a crash right after a toggle click must still restore the
+    chosen state on the next start. TMemIniFile + UpdateFile, exactly like
+    SaveState / DoToggleFollow - the SAME [AI] Enabled / [Voice]
+    SttEnabled / [Voice] TtsEnabled keys the settings panel's
+    LoadAiSettings / SaveAiSettings round-trip, so both UIs read one
+    truth (the panel's open checkboxes follow through their 400 ms status
+    poll). All writes run on the main thread (click here, panel handlers
+    there), so the read-modify-write cycles never interleave. }
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  Ini := TMemIniFile.Create(SideBarIniPath);
+  try
+    Ini.WriteBool(AIC_SECTION, AIC_ENABLED, Ch.AiEnabled);
+    Ini.WriteBool(VOICE_SECTION, VOICE_STT_ENABLED, Ch.VoiceSttEnabled);
+    { While a silent ask holds the TTS side muted, the persisted value is
+      the reserved pre-mute state - that mute is a transient per-request
+      reservation, not a settings change. }
+    if FSilentAsk then
+      Ini.WriteBool(VOICE_SECTION, VOICE_TTS_ENABLED, FSilentPrevTts)
+    else
+      Ini.WriteBool(VOICE_SECTION, VOICE_TTS_ENABLED, Ch.VoiceTtsEnabled);
+    Ini.UpdateFile;
+  finally
+    Ini.Free;
+  end;
+end;
+
 procedure TDirectorSideBarForm.BtnMouseEnter(Sender: TObject);
 begin
   if (Sender is TRectangle) and (TRectangle(Sender).Fill.Color = CL_BTN) then
@@ -1692,6 +1757,24 @@ begin
 
   { ---- mimic / direction ----------------------------------------------- }
   FEmotionBtn := MakeBtn('Emotion: Neutral', TAG_EMOTION, ButtonClick);
+  { Render style selector (TComboBox) beside the Emotion button: the eight
+    holo styles in Ord(THoloStyle) order. The dark backdrop frames the
+    stock styled control from behind, so the selector reads as part of the
+    dark shell while keeping the stock combo's own readable text and
+    dropdown arrow. }
+  FStyleCombo := TComboBox.Create(Self);
+  FStyleCombo.Parent := FBackRect;
+  FStyleCombo.Items.Add('Hologram');
+  FStyleCombo.Items.Add('Android Circuit');
+  FStyleCombo.Items.Add('Cyber Matrix');
+  FStyleCombo.Items.Add('Blueprint');
+  FStyleCombo.Items.Add('Solid');
+  FStyleCombo.Items.Add('Darkmode');
+  FStyleCombo.Items.Add('Cartoon');
+  FStyleCombo.Items.Add('Biomech Scales');
+  FStyleCombo.ItemIndex := 0;
+  FStyleCombo.OnChange := StyleComboChange;
+  FStyleComboBg := DarkenStyledControl(FStyleCombo);
   FNodBtn := MakeBtn('Nod', TAG_NOD, ButtonClick);
   FShakeBtn := MakeBtn('Shake', TAG_SHAKE, ButtonClick);
   FTiltBtn := MakeBtn('Tilt', TAG_TILT, ButtonClick);
@@ -1757,6 +1840,7 @@ begin
   SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
   SetBtnCaption(FEmotionBtn, EmotionCaption(0));
   UpdateToggleBoxes;
+  RefreshStyleCombo;
 end;
 
 procedure TDirectorSideBarForm.ShowPopup(AKind: Integer; const AItems: TArray<TSideBarPopupItem>; AActiveTag: Integer; AAnchor: TControl);
@@ -2015,8 +2099,8 @@ begin
       end;
     TAG_PRESET:
       begin
-        { Compact list of the ENABLED presets only (Tag carries the ring
-          index, exactly like the settings panel's combo rows). }
+        { Compact list of the stored presets (Tag carries the ring index,
+          exactly like the settings panel's combo rows). }
         if (Ch <> nil) and (Ch.AIClient <> nil) then
         begin
           SetLength(Items, Ch.AIClient.PresetCount);
@@ -2024,8 +2108,6 @@ begin
           for I := 0 to Ch.AIClient.PresetCount - 1 do
           begin
             P := Ch.AIClient.GetPreset(I);
-            if not P.Enabled then
-              Continue;
             if P.Model <> '' then
               Items[Cnt] := Item(P.Name + ' - ' + P.Model, I)
             else
@@ -2096,6 +2178,7 @@ begin
       begin
         if Ch <> nil then
           Ch.AiEnabled := not Ch.AiEnabled;
+        PersistAiToggles;
         UpdateToggleBoxes;
       end;
     TAG_STT:
@@ -2354,6 +2437,7 @@ begin
   Ch.VoiceSttEnabled := not Ch.VoiceSttEnabled;
   if Ch.VoiceSttEnabled and (Ch.VoicePipeline = nil) then
     Ch.ActivatePendingVoiceAsync;
+  PersistAiToggles;
   UpdateToggleBoxes;
 end;
 
@@ -2371,6 +2455,7 @@ begin
     Ch.ActivatePendingVoiceAsync;
   { The silent-ask reservation is void once the user flips TTS by hand. }
   FSilentAsk := False;
+  PersistAiToggles;
   UpdateToggleBoxes;
 end;
 
@@ -2683,8 +2768,12 @@ begin
       FClipBtn.SetBounds(X + (W - 26) * 0.63 + 3, Y, (W - 26) * 0.13 - 4, 26);
       FStopBtn.SetBounds(X + (W - 26) * 0.76 + 3, Y, (W - 26) * 0.24 - 3, 26);
       Y := Y + 32;
-      { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10. }
-      FEmotionBtn.SetBounds(X, Y, W - 20, 26);
+      { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10.
+        The Emotion selector shares its row with the render style combo:
+        the available width splits in half with a small gap, exactly like
+        the two-button mimic rows below. }
+      FEmotionBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
+      FStyleCombo.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
       Y := Y + 32;
       FNodBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
       FShakeBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
@@ -2741,7 +2830,8 @@ begin
       FSttBtn.SetBounds(X + (W - X - 16) * 0.2 + 2, Y, (W - X - 16) * 0.2, 26);
       FTtsBtn.SetBounds(X + (W - X - 16) * 0.4 + 4, Y, (W - X - 16) * 0.2, 26);
       FModeBtn.SetBounds(X + (W - X - 16) * 0.6 + 6, Y, (W - X - 16) * 0.4 - 6, 26);
-      FEmotionBtn.SetBounds(X, Y + 32, W - X - 10, 26);
+      FEmotionBtn.SetBounds(X, Y + 32, (W - X - 16) * 0.5, 26);
+      FStyleCombo.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 32, (W - X - 16) * 0.5, 26);
       FNodBtn.SetBounds(X, Y + 64, (W - X - 16) * 0.5, 26);
       FShakeBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 64, (W - X - 16) * 0.5, 26);
       FTiltBtn.SetBounds(X, Y + 96, (W - X - 16) * 0.5, 26);
@@ -2759,6 +2849,7 @@ begin
       FitBackdrop). }
     FitBackdrop(FMemoBg, FChatMemo);
     FitBackdrop(FEditBg, FInputEdit);
+    FitBackdrop(FStyleComboBg, FStyleCombo);
     { Popup closes on relayout - its anchor may have moved. }
     ClosePopup;
   finally
@@ -2805,6 +2896,45 @@ begin
     SetBtnCaption(FEmotionBtn, EmotionCaption(Ord(Ch.EmotionMode)))
   else
     SetBtnCaption(FEmotionBtn, EmotionCaption(0));
+end;
+
+procedure TDirectorSideBarForm.RefreshStyleCombo;
+var
+  Ch: TSkChaos;
+begin
+  { ItemIndex mirrors the live HoloStyle: startup, head preset loads and
+    style changes made through the controls panel land here within one
+    poll tick. OnChange stays disconnected while assigning so the sync
+    cannot push the value back into the avatar. }
+  if FStyleCombo = nil then
+    Exit;
+  Ch := Chaos;
+  if Ch = nil then
+    Exit;
+  if (Ord(Ch.HoloStyle) < 0) or (Ord(Ch.HoloStyle) >= FStyleCombo.Items.Count) then
+    Exit;
+  FStyleCombo.OnChange := nil;
+  try
+    FStyleCombo.ItemIndex := Ord(Ch.HoloStyle);
+  finally
+    FStyleCombo.OnChange := StyleComboChange;
+  end;
+end;
+
+procedure TDirectorSideBarForm.StyleComboChange(Sender: TObject);
+var
+  Ch: TSkChaos;
+begin
+  { Render style pick: the avatar's slot-aware switch snapshots the live
+    look into the outgoing style's in-memory slot, switches the shader
+    style, applies the target style's per-style appearance from the active
+    head preset and persists everything to the head preset INI (never
+    ai.ini). An open controls panel mirrors the switch through the
+    avatar's style-change hook. }
+  Ch := Chaos;
+  if (Ch = nil) or (FStyleCombo.ItemIndex < 0) or (FStyleCombo.ItemIndex > 7) then
+    Exit;
+  Ch.SwitchHoloStyle(THoloStyle(FStyleCombo.ItemIndex), True);
 end;
 
 procedure TDirectorSideBarForm.RefreshSpawnCaption;
@@ -2974,6 +3104,9 @@ begin
      providers while the sidebar is open). }
   DarkenStyledControls;
   RefreshPresetCaption;
+  { Render style combo follows external style switches (controls panel,
+    head preset loads, startup restore) within one poll tick. }
+  RefreshStyleCombo;
 end;
 
 procedure TDirectorSideBarForm.LoadState;
@@ -3066,6 +3199,7 @@ begin
   RefreshSpawnCaption;
   RefreshPresetCaption;
   RefreshEmotionCaption;
+  RefreshStyleCombo;
   UpdateToggleBoxes;
 end;
 
