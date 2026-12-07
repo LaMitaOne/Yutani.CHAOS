@@ -22,10 +22,8 @@ unit uSidebar;
   Darkmode: EVERY control is an own dark TRectangle / TCircle + TLabel pair
   ($FF262721 surfaces, $FF3F4137 hover, #00C8B4 teal accent, #ECEEE8 text);
   TEdit / TMemo get their style 'background' resource recolored to $FF262721
-  at runtime, and the Mode / Emotion / AI Preset / Screen / Dock selectors
-  are own dark popup panels; the render style selector is a stock
-  TComboBox framed by the same dark backdrop - no other grey stock FMX
-  control anywhere.
+  at runtime, and the Mode / Emotion / AI Preset / Screen / Dock / render
+  style selectors are own dark popup panels - no stock FMX control anywhere.
 
   Sidebar state persists in ai.ini ([Sidebar] SidebarMonitor / SidebarMode /
   SidebarLeft / SidebarTop / SidebarWidth / SidebarHeight / SidebarPinned /
@@ -105,13 +103,14 @@ type
     FTtsBtn: TRectangle;
     { Mimic / direction area. }
     FEmotionBtn: TRectangle;
-    { Render style selector (TComboBox) sharing the Emotion button's row:
-      the eight holo styles in Ord(THoloStyle) order; a pick routes through
-      the avatar's slot-aware style switch (per-style appearance from the
-      active head preset, persisted to the head preset INI). FStyleComboBg
-      is the dark backdrop framing the stock styled control. }
-    FStyleCombo: TComboBox;
-    FStyleComboBg: TRectangle;
+    { Render style selector sharing the Emotion button's row: one more
+      dark button (FStyleBtn) whose popup lists the eight holo styles in
+      Ord(THoloStyle) order; a pick routes through the avatar's
+      slot-aware style switch (per-style appearance from the active head
+      preset, persisted to the head preset INI). The caption mirrors the
+      live style through RefreshStyleCaption - the same dark-button
+      pattern as FEmotionBtn, no styled combo left. }
+    FStyleBtn: TRectangle;
     FNodBtn: TRectangle;
     FShakeBtn: TRectangle;
     FTiltBtn: TRectangle;
@@ -342,10 +341,8 @@ type
     procedure RefreshPresetCaption;
     procedure RefreshSpawnCaption;
     procedure RefreshEmotionCaption;
-    { ItemIndex sync for the render style combo (poll / show driven). }
-    procedure RefreshStyleCombo;
-    { Style combo change: slot-aware style switch through the avatar. }
-    procedure StyleComboChange(Sender: TObject);
+    { Caption sync for the render style button (poll / show driven). }
+    procedure RefreshStyleCaption;
     {   syncs the Speaker button caption with the avatar's live
       VoiceSpeakerId / VoiceSpeakerCount ('Speaker 0/1' for single-speaker
       voices, 'Speaker 2/5' for multi-speaker ones). }
@@ -523,6 +520,11 @@ const
     sends the combined turn to the AI - one click turns a copied log /
     error / article into an avatar question. }
   TAG_CLIPBOARD = 28;
+  {  render style selector button (beside Emotion in the mimic block):
+    opens the PK_STYLE popup with the eight holo styles, the pick routes
+    through the avatar's slot-aware SwitchHoloStyle - one more dark button
+    instead of the stock light-painting TComboBox it replaces. }
+  TAG_STYLE = 29;
 
   { Popup kinds. }
   PK_DOCK = 0;
@@ -534,6 +536,8 @@ const
   PK_POS = 5;
   {  Piper speaker rows (Tag = speaker id). }
   PK_SPEAKER = 6;
+  {  render style rows (Tag = Ord(THoloStyle), 0..7). }
+  PK_STYLE = 7;
 
   { ai.ini section + key names (persistent sidebar configuration). }
   SB_SECTION = 'Sidebar';
@@ -615,6 +619,23 @@ begin
   Result[1] := Item('Thinking', 1);
   Result[2] := Item('Happy', 2);
   Result[3] := Item('Alert', 3);
+end;
+
+{  render style rows: the eight holo styles in Ord(THoloStyle)
+  order - the pick routes through the avatar's slot-aware style switch
+  (per-style appearance from the active head preset, persisted to the
+  head preset INI), exactly the list the old TComboBox offered. }
+function StyleItems: TArray<TSideBarPopupItem>;
+begin
+  SetLength(Result, 8);
+  Result[0] := Item('Hologram', 0);
+  Result[1] := Item('Android Circuit', 1);
+  Result[2] := Item('Cyber Matrix', 2);
+  Result[3] := Item('Blueprint', 3);
+  Result[4] := Item('Solid', 4);
+  Result[5] := Item('Darkmode', 5);
+  Result[6] := Item('Cartoon', 6);
+  Result[7] := Item('Biomech Scales', 7);
 end;
 
 {   quick avatar positioning: the six standard spots. Tags match
@@ -704,6 +725,31 @@ begin
       Result := 'Alert';
   else
     Result := 'Neutral';
+  end;
+end;
+
+{  render style caption: the button text mirrors the active holo style
+  (Ord(THoloStyle) 0..7; anything out of range falls back to 'Hologram',
+  the style the old combo's ItemIndex 0 stood for). }
+function StyleCaption(AStyle: Integer): string;
+begin
+  case AStyle of
+    1:
+      Result := 'Android Circuit';
+    2:
+      Result := 'Cyber Matrix';
+    3:
+      Result := 'Blueprint';
+    4:
+      Result := 'Solid';
+    5:
+      Result := 'Darkmode';
+    6:
+      Result := 'Cartoon';
+    7:
+      Result := 'Biomech Scales';
+  else
+    Result := 'Hologram';
   end;
 end;
 
@@ -1757,24 +1803,14 @@ begin
 
   { ---- mimic / direction ----------------------------------------------- }
   FEmotionBtn := MakeBtn('Emotion: Neutral', TAG_EMOTION, ButtonClick);
-  { Render style selector (TComboBox) beside the Emotion button: the eight
-    holo styles in Ord(THoloStyle) order. The dark backdrop frames the
-    stock styled control from behind, so the selector reads as part of the
-    dark shell while keeping the stock combo's own readable text and
-    dropdown arrow. }
-  FStyleCombo := TComboBox.Create(Self);
-  FStyleCombo.Parent := FBackRect;
-  FStyleCombo.Items.Add('Hologram');
-  FStyleCombo.Items.Add('Android Circuit');
-  FStyleCombo.Items.Add('Cyber Matrix');
-  FStyleCombo.Items.Add('Blueprint');
-  FStyleCombo.Items.Add('Solid');
-  FStyleCombo.Items.Add('Darkmode');
-  FStyleCombo.Items.Add('Cartoon');
-  FStyleCombo.Items.Add('Biomech Scales');
-  FStyleCombo.ItemIndex := 0;
-  FStyleCombo.OnChange := StyleComboChange;
-  FStyleComboBg := DarkenStyledControl(FStyleCombo);
+  {  render style selector (beside the Emotion button): one more dark
+    button whose popup lists the eight holo styles in Ord(THoloStyle)
+    order - the SAME MakeBtn / ShowPopup / PopupRowClick pattern as the
+    Emotion button, so the selector reads as part of the dark shell with
+    NO stock styled control and no extra backdrop to keep flush. The
+    caption starts at 'Hologram' (ItemIndex 0 of the old combo) and syncs
+    live through RefreshStyleCaption. }
+  FStyleBtn := MakeBtn('Hologram', TAG_STYLE, ButtonClick);
   FNodBtn := MakeBtn('Nod', TAG_NOD, ButtonClick);
   FShakeBtn := MakeBtn('Shake', TAG_SHAKE, ButtonClick);
   FTiltBtn := MakeBtn('Tilt', TAG_TILT, ButtonClick);
@@ -1840,7 +1876,7 @@ begin
   SetBtnCaption(FModeBtn, AskModeCaption(FAskMode));
   SetBtnCaption(FEmotionBtn, EmotionCaption(0));
   UpdateToggleBoxes;
-  RefreshStyleCombo;
+  RefreshStyleCaption;
 end;
 
 procedure TDirectorSideBarForm.ShowPopup(AKind: Integer; const AItems: TArray<TSideBarPopupItem>; AActiveTag: Integer; AAnchor: TControl);
@@ -1919,16 +1955,33 @@ end;
 procedure TDirectorSideBarForm.ClosePopup;
 var
   I: Integer;
+  OldRows: TArray<TRectangle>;
 begin
   { Drops every row (rows are owned by the form, freeing them removes them
     from the popup) and hides the panel. }
   if FPopup <> nil then
   begin
-    for I := FPopupRows.Count - 1 downto 0 do
-      FPopupRows[I].Free;
+    SetLength(OldRows, FPopupRows.Count);
+    for I := 0 to FPopupRows.Count - 1 do
+    begin
+      OldRows[I] := FPopupRows[I];
+      OldRows[I].Visible := False;
+      OldRows[I].HitTest := False;
+      OldRows[I].Parent := nil;
+    end;
     FPopupRows.Clear;
     FPopupItems.Clear;
     FPopup.Visible := False;
+
+    if Length(OldRows) > 0 then
+      TThread.ForceQueue(nil,
+        procedure
+        var
+          J: Integer;
+        begin
+          for J := 0 to High(OldRows) do
+            OldRows[J].Free;
+        end);
   end;
 end;
 
@@ -1987,6 +2040,20 @@ begin
           AppendChat(Format('Piper speaker -> %d', [Item.Tag]), False);
           RefreshSpeakerCaption;
         end;
+      end;
+    {  render style pick: the avatar's slot-aware switch snapshots the
+      live look into the outgoing style's in-memory slot, switches the
+      shader style, applies the target style's per-style appearance from
+      the active head preset and persists everything to the head preset INI
+      (never ai.ini) - the SAME SwitchHoloStyle(., True) path the old
+      combo's OnChange drove. The button caption follows immediately; the
+      poll's RefreshStyleCaption keeps it honest anyway. }
+    PK_STYLE:
+      begin
+        Ch := Chaos;
+        if (Ch <> nil) and (Item.Tag >= 0) and (Item.Tag <= 7) then
+          Ch.SwitchHoloStyle(THoloStyle(Item.Tag), True);
+        SetBtnCaption(FStyleBtn, StyleCaption(Item.Tag));
       end;
     PK_PRESET:
       begin
@@ -2194,6 +2261,12 @@ begin
     TAG_EMOTION:
       if Ch <> nil then
         ShowPopup(PK_EMOTION, EmotionItems, Ord(Ch.EmotionMode), FEmotionBtn);
+    {  render style selector: the SAME dark popup pattern as Emotion -
+      rows carry Ord(THoloStyle) as Tag, the active style gets the teal
+      accent, the pick runs the avatar's slot-aware SwitchHoloStyle. }
+    TAG_STYLE:
+      if Ch <> nil then
+        ShowPopup(PK_STYLE, StyleItems, Ord(Ch.HoloStyle), FStyleBtn);
     TAG_NOD:
       if Ch <> nil then
         Ch.HandleAICommandTag('nod');
@@ -2769,11 +2842,11 @@ begin
       FStopBtn.SetBounds(X + (W - 26) * 0.76 + 3, Y, (W - 26) * 0.24 - 3, 26);
       Y := Y + 32;
       { Mimic block: six rows, the last one (Avatar Pos) flush at H - 10.
-        The Emotion selector shares its row with the render style combo:
+        The Emotion selector shares its row with the render style button:
         the available width splits in half with a small gap, exactly like
         the two-button mimic rows below. }
       FEmotionBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
-      FStyleCombo.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
+      FStyleBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
       Y := Y + 32;
       FNodBtn.SetBounds(X, Y, (W - 26) * 0.5, 26);
       FShakeBtn.SetBounds(X + (W - 20) * 0.5 + 3, Y, (W - 26) * 0.5 - 3, 26);
@@ -2831,7 +2904,7 @@ begin
       FTtsBtn.SetBounds(X + (W - X - 16) * 0.4 + 4, Y, (W - X - 16) * 0.2, 26);
       FModeBtn.SetBounds(X + (W - X - 16) * 0.6 + 6, Y, (W - X - 16) * 0.4 - 6, 26);
       FEmotionBtn.SetBounds(X, Y + 32, (W - X - 16) * 0.5, 26);
-      FStyleCombo.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 32, (W - X - 16) * 0.5, 26);
+      FStyleBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 32, (W - X - 16) * 0.5, 26);
       FNodBtn.SetBounds(X, Y + 64, (W - X - 16) * 0.5, 26);
       FShakeBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 64, (W - X - 16) * 0.5, 26);
       FTiltBtn.SetBounds(X, Y + 96, (W - X - 16) * 0.5, 26);
@@ -2846,10 +2919,10 @@ begin
       FFollowBtn.SetBounds(X + (W - X - 10) * 0.5 + 3, Y + 192, (W - X - 16) * 0.5, 26);
     end;
     { Dark backdrops follow their controls (NO z-order work - see
-      FitBackdrop). }
+      FitBackdrop). The render style button needs none: it is a plain
+      MakeBtn rectangle, already part of the dark shell. }
     FitBackdrop(FMemoBg, FChatMemo);
     FitBackdrop(FEditBg, FInputEdit);
-    FitBackdrop(FStyleComboBg, FStyleCombo);
     { Popup closes on relayout - its anchor may have moved. }
     ClosePopup;
   finally
@@ -2898,43 +2971,21 @@ begin
     SetBtnCaption(FEmotionBtn, EmotionCaption(0));
 end;
 
-procedure TDirectorSideBarForm.RefreshStyleCombo;
+procedure TDirectorSideBarForm.RefreshStyleCaption;
 var
   Ch: TSkChaos;
 begin
-  { ItemIndex mirrors the live HoloStyle: startup, head preset loads and
+  { Caption mirrors the live HoloStyle: startup, head preset loads and
     style changes made through the controls panel land here within one
-    poll tick. OnChange stays disconnected while assigning so the sync
-    cannot push the value back into the avatar. }
-  if FStyleCombo = nil then
+    poll tick. A plain caption write cannot push the value back into the
+    avatar (the switch only runs on an actual popup pick), so no
+    OnChange disconnect dance is needed anymore. }
+  if FStyleBtn = nil then
     Exit;
   Ch := Chaos;
   if Ch = nil then
     Exit;
-  if (Ord(Ch.HoloStyle) < 0) or (Ord(Ch.HoloStyle) >= FStyleCombo.Items.Count) then
-    Exit;
-  FStyleCombo.OnChange := nil;
-  try
-    FStyleCombo.ItemIndex := Ord(Ch.HoloStyle);
-  finally
-    FStyleCombo.OnChange := StyleComboChange;
-  end;
-end;
-
-procedure TDirectorSideBarForm.StyleComboChange(Sender: TObject);
-var
-  Ch: TSkChaos;
-begin
-  { Render style pick: the avatar's slot-aware switch snapshots the live
-    look into the outgoing style's in-memory slot, switches the shader
-    style, applies the target style's per-style appearance from the active
-    head preset and persists everything to the head preset INI (never
-    ai.ini). An open controls panel mirrors the switch through the
-    avatar's style-change hook. }
-  Ch := Chaos;
-  if (Ch = nil) or (FStyleCombo.ItemIndex < 0) or (FStyleCombo.ItemIndex > 7) then
-    Exit;
-  Ch.SwitchHoloStyle(THoloStyle(FStyleCombo.ItemIndex), True);
+  SetBtnCaption(FStyleBtn, StyleCaption(Ord(Ch.HoloStyle)));
 end;
 
 procedure TDirectorSideBarForm.RefreshSpawnCaption;
@@ -3104,9 +3155,9 @@ begin
      providers while the sidebar is open). }
   DarkenStyledControls;
   RefreshPresetCaption;
-  { Render style combo follows external style switches (controls panel,
+  { Render style button follows external style switches (controls panel,
     head preset loads, startup restore) within one poll tick. }
-  RefreshStyleCombo;
+  RefreshStyleCaption;
 end;
 
 procedure TDirectorSideBarForm.LoadState;
@@ -3199,7 +3250,7 @@ begin
   RefreshSpawnCaption;
   RefreshPresetCaption;
   RefreshEmotionCaption;
-  RefreshStyleCombo;
+  RefreshStyleCaption;
   UpdateToggleBoxes;
 end;
 
