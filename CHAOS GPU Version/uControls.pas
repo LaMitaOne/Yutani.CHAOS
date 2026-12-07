@@ -3624,8 +3624,11 @@ begin
       S := Ini.ReadString('Models', 'PiperVoice', '');
       if (S <> '') and ((DirectoryExists(S)) or FileExists(S)) and (FPiperCombo <> nil) then
         SelectModelEntry(FPiperCombo, FPiperPaths, S);
-      if Assigned(GChaos) and (GChaos.AIClient <> nil) and (GChaos.AIClient.BaseURL <> '') then
+
+
+      if Assigned(GChaos) and (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
       begin
+        GChaos.AIClient.ActivatePreset(GChaos.AIClient.ActivePresetIndex);
         FBaseUrlEdit.Text := GChaos.AIClient.BaseURL;
         FModelEdit.Text := GChaos.AIClient.Model;
         FApiKeyEdit.Text := GChaos.AIClient.ApiKey;
@@ -3636,6 +3639,8 @@ begin
         FModelEdit.Text := Ini.ReadString('AI', 'Model', 'llama3.2');
         FApiKeyEdit.Text := Ini.ReadString('AI', 'ApiKey', '');
       end;
+
+
       {   - Paket B: stored Piper speaker id (multi-speaker voices) - set
         into the spin (Max still 99 at this point, the range sync follows
         after the pipeline went live; the guard keeps this fill from
@@ -4265,17 +4270,11 @@ end;
 
 procedure TForm2.LoadAiPresets;
 begin
-  { Startup pass: the client loads its preset ring from ai.ini (migration
-    of the legacy [AI] endpoint + the six default templates included) and
-    the combo mirrors it. The endpoint edits follow in LoadAiSettings - it
-    runs with FLoadingAiSettings already set, and its EnsureAIClient call
-    below re-applies whatever preset the client activated. }
   if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
     Exit;
   GChaos.AIClient.LoadPresets(GetAiIniPath);
-  { Failover flag mirrors the loaded ini value into the checkbox (guard
-    set: the assignment fires OnAutoFailoverToggle, which would otherwise
-    re-save mid-load). }
+  if GChaos.AIClient.ActivePresetIndex >= 0 then
+    GChaos.AIClient.ActivatePreset(GChaos.AIClient.ActivePresetIndex);
   FLoadingPresets := True;
   try
     if FAutoFailoverCheck <> nil then
@@ -4285,6 +4284,7 @@ begin
   end;
   RefreshAiPresetCombo;
 end;
+
 
 procedure TForm2.OnAiPresetComboChange(Sender: TObject);
 var
