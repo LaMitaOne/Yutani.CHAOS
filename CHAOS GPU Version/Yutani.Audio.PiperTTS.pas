@@ -4,27 +4,44 @@ unit Yutani.Audio.PiperTTS;
  *  Yutani.Audio.PiperTTS - Offline TTS (Piper/VITS via sherpa-onnx)
  *                           with automatic Windows SAPI fallback
  *------------------------------------------------------------------------------
- *  Version: 1.1
+ *  Version: 1.2
  *  Author : Lara Miriam Tamy Reschke / LamitaOne
  *
  *  Self-contained text-to-speech component for the Yutani avatar project.
  *
- *  Primary engine: local Piper VITS ONNX voices rendered through the
- *  ultralight FreePascal bridge DLL 'sherpa_tts_bridge.dll' (compiled
- *  from the original FPC unit sherpa_onnx.pas), which lives in the
- *  'sherpa\' subfolder next to sherpa-onnx-c-api.dll and onnxruntime.dll.
- *  This unit talks to the bridge through five flat C functions - no
- *  sherpa_onnx.pas needed on the Delphi side. All bridge imports are
- *  declared 'delayed', so the EXE starts even when the DLL is missing;
- *  EnsureModuleLoaded registers the 'sherpa\' subfolder (SetDllDirectoryW)
- *  and probes availability BEFORE the first call. If the bridge, the
- *  sherpa runtime DLLs or the .onnx model files are missing, the unit
+ *  Primary engine: local ONNX voices rendered through the ultralight
+ *  FreePascal bridge DLLs (compiled from the original FPC unit
+ *  sherpa_onnx.pas). TWO bridge generations can be active in the SAME
+ *  process at the same time - they live in SEPARATE folders with
+ *  SEPARATE sherpa-onnx runtimes:
+ *
+ *    v1: sherpa\sherpa_tts_bridge.dll
+ *        (+ sherpa-onnx-c-api.dll / onnxruntime.dll v1.13.8 in sherpa\)
+ *        -> Piper/VITS voices (ModelPath + TokensPath + espeak-ng-data)
+ *
+ *    v2: sherpa_v2\sherpa_tts_bridge_v2.dll
+ *        (+ sherpa-onnx-c-api.dll / onnxruntime.dll v2.0.3 in sherpa_v2\)
+ *        -> Supertonic / Matcha / Kokoro / KittenTTS voices. The v2
+ *           bridge auto-detects the model architecture internally from
+ *           ModelPath.
+ *
+ *  Both DLLs export the IDENTICAL flat C API - there is no InitV2:
+ *    SherpaBridge_Init(Model, Tokens, DataDir, Lexicon, Dict, scales...)
+ *    SherpaBridge_Generate / _FreeSamples / _Shutdown / _Version
+ *  Both are loaded independently at startup with
+ *    LoadLibraryExW(full path, 0,
+ *      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR or LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+ *  into two separate bridge records (FBridgeV1 / FBridgeV2), so their
+ *  different onnxruntime versions never collide. Each voice is routed to
+ *  its bridge by folder ('sherpa_v2\' -> v2) and by model markers
+ *  (voices.bin / tts.json / duration_predictor*.onnx / vocos*.onnx /
+ *  'kokoro' / 'kitten' / 'supertonic' / 'matcha' in the path). If no
+ *  bridge, no runtime DLLs or the model files are missing, the unit
  *  automatically falls back to the Windows SAPI voice (ISpVoice via raw
  *  COM calls against ole32.dll - no ComObj/VCL needed), so the avatar
  *  always makes sound.
  *
- *  Playback path (sherpa/Piper mode):
- *    - Speak() enqueues text; a worker thread calls
+ *  Playback path (sherpa mode): the worker thread calls
  *      SherpaBridge_Generate() and appends the float32 samples to a
  *      locked playback buffer.
  *    - A custom ma_data_source (see TYutaniTtsDataSource) feeds one permanent
@@ -68,13 +85,28 @@ uses
   System.SysUtils, System.Classes, Winapi.Windows, MiniAudio4Delphi;
 
 const
-  { Ultralight FreePascal bridge DLL (compiled from the original FPC
-    sherpa_onnx.pas); lives in the 'sherpa\' subfolder next to
-    sherpa-onnx-c-api.dll and onnxruntime.dll. }
-  SHERPA_BRIDGE_DLL = 'sherpa_tts_bridge.dll';
+  { Bridge generations. BOTH DLLs export the identical 5-function flat C
+    API (same 5-parameter SherpaBridge_Init - there is no InitV2); they
+    differ only in the bundled sherpa-onnx / onnxruntime versions and
+    the model architectures they accept:
+      v1 (sherpa\):          Piper/VITS voices, sherpa-onnx v1.13.8
+      v2 (sherpa_v2\):       Supertonic / Matcha / Kokoro / KittenTTS,
+                             sherpa-onnx v2.0.3; auto-detects the model
+                             architecture internally from ModelPath }
+  SHERPA_BRIDGE_DLL_V1 = 'sherpa_tts_bridge.dll';
+  SHERPA_BRIDGE_DLL_V2 = 'sherpa_tts_bridge_v2.dll';
+  SHERPA_DIR_V1 = 'sherpa';
+  SHERPA_DIR_V2 = 'sherpa_v2';
 
-  { Dependencies of the bridge - only used for the setup diagnosis. }
-  SHERPA_LIB = 'sherpa-onnx-c-api.dll';
+  { Dependencies of each bridge - only used for the setup diagnosis.
+    NOTE: the v2 bridge links against sherpa-onnx-c-api-v2.dll - the v2.0.3
+    C API DLL was RENAMED from 'sherpa-onnx-c-api.dll' to
+    'sherpa-onnx-c-api-v2.dll' so the v1.13.8 runtime in sherpa\ and the
+    v2.0.3 runtime in sherpa_v2\ can be loaded in the SAME Win32 process
+    without a module-name collision. Both folders also carry their own
+    onnxruntime.dll. }
+  SHERPA_LIB_V1 = 'sherpa-onnx-c-api.dll';    // v1.13.8, sits in sherpa\
+  SHERPA_LIB_V2 = 'sherpa-onnx-c-api-v2.dll'; // v2.0.3, sits in sherpa_v2\
 
   // ---- miniaudio constants (see miniaudio.h) ----
   MA_FORMAT_F32 = 5;    // ma_format_f32
@@ -104,28 +136,162 @@ const
   PIPER_DEFAULT_SILENCE_SCALE = 0.2;
 
 {##############################################################################}
-{# FPC bridge DLL imports (flat C API, cdecl, Win64)                          #}
+{# FPC bridge DLL - DYNAMIC dual loading (LoadLibraryExW + GetProcAddress)    #}
 {#                                                                            #}
-{# Ultralight FreePascal bridge 'sherpa_tts_bridge.dll', compiled from the    #}
-{# original FPC unit sherpa_onnx.pas. The bridge owns all sherpa-onnx C       #}
-{# records and the TTS object internally - this unit needs NO sherpa_onnx.pas #}
-{# on the Delphi side. All imports are 'delayed': the EXE starts even when    #}
-{# the bridge is not installed; the error surfaces at the first call and is   #}
-{# caught by the SAPI fallback.                                               #}
+{# TWO bridge DLLs can be active in the SAME process at the same time:        #}
+{#   v1: <EXE>\sherpa\sherpa_tts_bridge.dll      (sherpa-onnx v1.13.8)       #}
+{#   v2: <EXE>\sherpa_v2\sherpa_tts_bridge_v2.dll (sherpa-onnx v2.0.3,       #}
+{#       linked against sherpa-onnx-c-api-v2.dll + onnxruntime.dll in the    #}
+{#       same folder)                                                         #}
+{# Each folder carries its own sherpa-onnx C API DLL + onnxruntime.dll. The   #}
+{# DLLs are loaded BY FULL PATH with LoadLibraryExW(0,                        #}
+{# LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR or LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) so   #}
+{# each bridge resolves ITS OWN runtime DLLs from ITS OWN folder - the two    #}
+{# different onnxruntime versions never collide.                              #}
 {#                                                                            #}
-{# Contract: Init returns the model sample rate (> 0) on success; Generate    #}
-{# returns <> 0 on success and hands out DLL-owned sample memory which the    #}
-{# caller MUST release with SherpaBridge_FreeSamples.                         #}
+{# CORE ABI (both generations, always present):                               #}
+{#   SherpaBridge_Init(Model, Tokens, DataDir, Lexicon, Dict, scales, ...)    #}
+{#   SherpaBridge_Generate / _FreeSamples / _Shutdown / _Version              #}
+{# The v2 bridge auto-detects the model architecture (Supertonic / PocketTTS /#}
+{# ZipVoice / Kokoro / KittenTTS / Matcha / VITS) internally from ModelPath.  #}
+{#                                                                            #}
+{# EXTENDED v2 ABI (OPTIONAL - resolved via GetProcAddress, may be nil):      #}
+{#   GetNumSpeakers / GetSampleRate / GetDetectedArch / GetModelLang /        #}
+{#   GetLastError          - inspection & diagnostics                         #}
+{#   SetProvider / SetArchHint / SetRuleFiles                                #}
+{#                           - options consumed by the NEXT Init              #}
+{#   SetLang / SetExtraJson / SetNumSteps                                    #}
+{#                           - per-Generate options                           #}
+{#   SetReferenceAudio / SetCloneParams                                       #}
+{#                           - zero-shot voice cloning (ZipVoice / PocketTTS) #}
+{#   GenerateEx             - all-in-one generate with per-call overrides     #}
+{# A v1 bridge or an older/minimal v2 bridge simply leaves these nil - every  #}
+{# call site checks Assigned() first, so 100% backwards compatibility is      #}
+{#  guaranteed.                                                               #}
+{#                                                                            #}
+{# Contract (both generations): Init returns the model sample rate (> 0) on   #}
+{# success; Generate returns <> 0 on success and hands out DLL-owned sample   #}
+{# memory which the caller MUST release with SherpaBridge_FreeSamples.        #}
 {##############################################################################}
 
-function SherpaBridge_Version: PAnsiChar; cdecl; external SHERPA_BRIDGE_DLL delayed;
-function SherpaBridge_Init(ModelPath, TokensPath, DataDir, LexiconPath, DictDir: PAnsiChar;
-  NoiseScale, NoiseScaleW, LengthScale, SilenceScale: Single;
-  NumThreads, MaxNumSentences, Debug: Integer): Integer; cdecl; external SHERPA_BRIDGE_DLL delayed;
-function SherpaBridge_Generate(Text: PAnsiChar; SpeakerId: Integer; Speed: Single;
-  out OutSamples: PSingle; out OutNumSamples: Integer; out OutSampleRate: Integer): Integer; cdecl; external SHERPA_BRIDGE_DLL delayed;
-procedure SherpaBridge_FreeSamples(Samples: PSingle); cdecl; external SHERPA_BRIDGE_DLL delayed;
-procedure SherpaBridge_Shutdown; cdecl; external SHERPA_BRIDGE_DLL delayed;
+type
+  { ---- Core bridge ABI (cdecl). Identical for v1 and v2, ALWAYS present ---- }
+  TSherpaBridgeVersionProc = function: PAnsiChar; cdecl;
+
+  TSherpaBridgeInitProc = function(ModelPath, TokensPath, DataDir, LexiconPath, DictDir: PAnsiChar;
+    NoiseScale, NoiseScaleW, LengthScale, SilenceScale: Single;
+    NumThreads, MaxNumSentences, Debug: Integer): Integer; cdecl;
+
+  TSherpaBridgeGenerateProc = function(Text: PAnsiChar; SpeakerId: Integer; Speed: Single;
+    out OutSamples: PSingle; out OutNumSamples: Integer; out OutSampleRate: Integer): Integer; cdecl;
+
+  TSherpaBridgeFreeSamplesProc = procedure(Samples: PSingle); cdecl;
+
+  TSherpaBridgeShutdownProc = procedure; cdecl;
+
+  { ---- OPTIONAL extended v2 ABI (cdecl). All resolved via GetProcAddress    }
+  { ---- and may be nil (v1 bridge / older v2 bridge) - always check! ------- }
+
+  { SherpaBridge_GetNumSpeakers: number of voices of the loaded model (>= 1),
+    0 when no model is loaded. }
+  TSherpaBridgeGetNumSpeakersProc = function: Integer; cdecl;
+
+  { SherpaBridge_GetSampleRate: sample rate in Hz of the loaded model, 0 when
+    no model is loaded (same value Init returned). }
+  TSherpaBridgeGetSampleRateProc = function: Integer; cdecl;
+
+  { SherpaBridge_GetDetectedArch: 'supertonic' / 'pocket' / 'zipvoice' /
+    'kitten' / 'kokoro' / 'matcha' / 'vits' / 'unknown'. The pointer stays
+    valid until the next call of the same getter - copy it immediately. }
+  TSherpaBridgeGetDetectedArchProc = function: PAnsiChar; cdecl;
+
+  { SherpaBridge_GetModelLang: language of the loaded model as reported by the
+    runtime (e.g. 'en-us'), '' when not available. }
+  TSherpaBridgeGetModelLangProc = function: PAnsiChar; cdecl;
+
+  { SherpaBridge_GetLastError: last human-readable error message of the
+    bridge, '' when the last operation succeeded. }
+  TSherpaBridgeGetLastErrorProc = function: PAnsiChar; cdecl;
+
+  { SherpaBridge_SetProvider: ONNX Runtime execution provider for the NEXT
+    Init call - 'cpu' (default), 'cuda', 'directml', ... nil resets to 'cpu'. }
+  TSherpaBridgeSetProviderProc = procedure(Provider: PAnsiChar); cdecl;
+
+  { SherpaBridge_SetArchHint: overrides the model architecture detection for
+    the NEXT Init call. nil / '' / 'auto' = auto-detect; one of 'supertonic',
+    'pocket', 'zipvoice', 'kitten', 'kokoro', 'matcha', 'vits' forces it. }
+  TSherpaBridgeSetArchHintProc = procedure(ArchName: PAnsiChar); cdecl;
+
+  { SherpaBridge_SetRuleFiles: inverse-text-normalization rule FSTs for the
+    NEXT Init call - RuleFsts (comma-separated .fst) and RuleFars
+    (comma-separated .far). nil / '' clears each. }
+  TSherpaBridgeSetRuleFilesProc = procedure(RuleFsts, RuleFars: PAnsiChar); cdecl;
+
+  { SherpaBridge_SetLang: default language code ('en', 'de', 'zh', ...).
+    Used by Kokoro (Model.Kokoro.Lang at Init) and Supertonic (a
+  "lang":"<Lang>" member is injected into the generation Extra JSON).
+    Can be changed BETWEEN Speak() calls. nil / '' clears it. }
+  TSherpaBridgeSetLangProc = procedure(Lang: PAnsiChar); cdecl;
+
+  { SherpaBridge_SetExtraJson: custom JSON passed as the generation config's
+    Extra field, e.g. '{"lang":"de","num_steps":5'. nil / '' disables it. }
+  TSherpaBridgeSetExtraJsonProc = procedure(ExtraJson: PAnsiChar); cdecl;
+
+  { SherpaBridge_SetNumSteps: flow-matching steps for Supertonic / ZipVoice /
+    PocketTTS (default 5). <= 0 restores the default. }
+  TSherpaBridgeSetNumStepsProc = procedure(NumSteps: Integer); cdecl;
+
+  { SherpaBridge_SetReferenceAudio: zero-shot voice cloning (ZipVoice /
+    PocketTTS) - loads a reference .wav + transcript; every subsequent
+    Generate attaches it. Returns 1 on success, 0 on failure. nil / '' for
+    the path CLEARS the reference (returns 1). }
+  TSherpaBridgeSetReferenceAudioProc = function(RefWavPath, RefText: PAnsiChar): Integer; cdecl;
+
+  { SherpaBridge_SetCloneParams: overrides the ZipVoice tuning parameters for
+    the NEXT Init call - FeatScale (0.1), TShift (0.5), TargetRms (0.1),
+    GuidanceScale (1.0). <= 0 restores each default. }
+  TSherpaBridgeSetCloneParamsProc = procedure(FeatScale, TShift, TargetRms, GuidanceScale: Single); cdecl;
+
+  { SherpaBridge_GenerateEx: all-in-one generate with per-call SilenceScale,
+    NumSteps, Lang and ExtraJson (plus the active reference audio). Passing
+    0 / nil / '' falls back to the global Set* settings; the buffer contract
+    and result codes match SherpaBridge_Generate. }
+  TSherpaBridgeGenerateExProc = function(Text: PAnsiChar; SpeakerId: Integer;
+    Speed, SilenceScale: Single; NumSteps: Integer; Lang, ExtraJson: PAnsiChar;
+    out OutSamples: PSingle; out OutNumSamples: Integer;
+    out OutSampleRate: Integer): Integer; cdecl;
+
+  { State of ONE loaded bridge generation.
+    Core fields are guaranteed non-nil when Available = True; the extended
+    v2 fields are OPTIONAL and may be nil (v1 bridge or an older v2 DLL) -
+    every call site checks Assigned() before calling them. }
+  TBridgeState = record
+    Module: THandle;                 // LoadLibraryExW handle (0 = not loaded)
+    Available: Boolean;              // module + all 5 CORE entry points resolved
+    Version: string;                 // SherpaBridge_Version output
+    Status: string;                  // '' or the load error for diagnostics
+    // ---- core ABI (always present in v1 and v2) ----
+    Init: TSherpaBridgeInitProc;
+    Generate: TSherpaBridgeGenerateProc;
+    FreeSamples: TSherpaBridgeFreeSamplesProc;
+    Shutdown: TSherpaBridgeShutdownProc;
+    VersionProc: TSherpaBridgeVersionProc;
+    // ---- OPTIONAL extended v2 ABI (nil on v1 / minimal v2 DLLs) ----
+    GetNumSpeakers: TSherpaBridgeGetNumSpeakersProc;
+    GetSampleRate: TSherpaBridgeGetSampleRateProc;
+    GetDetectedArch: TSherpaBridgeGetDetectedArchProc;
+    GetModelLang: TSherpaBridgeGetModelLangProc;
+    GetLastError: TSherpaBridgeGetLastErrorProc;
+    SetProvider: TSherpaBridgeSetProviderProc;
+    SetArchHint: TSherpaBridgeSetArchHintProc;
+    SetRuleFiles: TSherpaBridgeSetRuleFilesProc;
+    SetLang: TSherpaBridgeSetLangProc;
+    SetExtraJson: TSherpaBridgeSetExtraJsonProc;
+    SetNumSteps: TSherpaBridgeSetNumStepsProc;
+    SetReferenceAudio: TSherpaBridgeSetReferenceAudioProc;
+    SetCloneParams: TSherpaBridgeSetCloneParamsProc;
+    GenerateEx: TSherpaBridgeGenerateExProc;
+  end;
 
 type
   // ============================================================================
@@ -194,26 +360,34 @@ type
     AttachEngine (from the engine-owning thread) -> Speak(...) from anywhere. }
   TYutaniPiperTTS = class(TObject)
   private
-    // ---- class-level sherpa DLL management (shared by all instances) ----
+    // ---- class-level bridge DLL management (shared by all instances) ----
+    { TWO independently loaded bridge generations. Both can be active in
+      the same process at the same time (separate folders + separate
+      sherpa-onnx runtimes). FBridgeV1 = sherpa\sherpa_tts_bridge.dll
+      (Piper/VITS, sherpa-onnx v1.13.8), FBridgeV2 =
+      sherpa_v2\sherpa_tts_bridge_v2.dll (Supertonic/Matcha/Kokoro/
+      KittenTTS, sherpa-onnx v2.0.3). }
     class var
-      FModule: THandle;
+      FBridgeV1: TBridgeState;
     class var
-      FModuleLoaded: Boolean;
+      FBridgeV2: TBridgeState;
     class var
-      FModuleStatus: string;
-    { Version reported by the loaded bridge DLL (SherpaBridge_Version) or
-      'unknown (...)' when the call fails - diagnostics only. }
+      FBridgesLoaded: Boolean;
     class var
-      FLibraryVersion: string;
-    class var
-      FModuleLock: TRTLCriticalSection;
+      FBridgesLock: TRTLCriticalSection;
 
     class constructor ClassCreate;
     class destructor ClassDestroy;
-    class procedure EnsureModuleLoaded; static;
+    class procedure EnsureBridgesLoaded; static;
+    class procedure LoadBridge(var ABridge: TBridgeState; const ADllName: string); static;
   private
     { No FTts object here: the TTS handle lives INSIDE the FPC bridge DLL
       (created by SherpaBridge_Init, released by SherpaBridge_Shutdown). }
+    { Which bridge generation serves THIS voice. nil while uninitialized
+      or in SAPI mode; assigned by SetupPiperVoice / SetupSupertonicVoice /
+      SetupKokoroVoice. The worker and the destructor call through this
+      pointer so v1 and v2 voices work identically. }
+    FActiveBridge: ^TBridgeState;
     FEngineKind: TTtsEngineKind;
     FEngine: ma_engine;               // MiniAudio engine (not owned)
     FSound: ma_sound;                 // permanent voice sound (allocated)
@@ -247,6 +421,7 @@ type
     FEspeakDataDir: string;
     FDictDir: string;
     FRuleFsts: string;
+    FRuleFars: string;                // v2: RuleFars half of SetRuleFiles
     FNoiseScale: Single;
     FNoiseScaleW: Single;
     FLengthScale: Single;
@@ -260,6 +435,15 @@ type
     FSapiRate: Integer;               // SAPI rate adjustment (-10..10)
     FSapiVolume: Word;                // SAPI volume (0..100)
 
+    // ---- extended v2 options (applied to the ACTIVE bridge when set) ----
+    FLanguage: string;                // 'en' default; SetLang when active
+    FExtraJson: string;               // '' default; SetExtraJson when active
+    FNumSteps: Integer;               // 5 default; SetNumSteps (flow models)
+    FArchHint: string;                // '' default; SetArchHint BEFORE Init
+    FDetectedArch: string;            // cached GetDetectedArch after Init
+    FNumSpeakers: Integer;            // cached GetNumSpeakers after Init
+    FModelLang: string;               // cached GetModelLang after Init
+
     FOnSpeakStart: TPiperTextEvent;
     FOnSpeakEnd: TPiperTextEvent;
     FOnFallback: TPiperMessageEvent;
@@ -268,6 +452,20 @@ type
     function GetIsSpeaking: Boolean;
     function GetSampleRate: Integer;
     procedure SetModelPath(const Value: string);
+    procedure SetLanguage(const Value: string);
+    procedure SetExtraJson(const Value: string);
+    procedure SetNumSteps(Value: Integer);
+    function GetLastBridgeError: string;
+    function GetDetectedArch: string;
+    function GetNumSpeakers: Integer;
+
+    { Shared tail of all Setup* methods: calls Init on the chosen bridge,
+      pushes the extended v2 options (provider / arch hint / rule files /
+      lang / extra JSON / num steps / clone params) when the exports exist,
+      caches the inspection results (detected arch, num speakers, model
+      lang) and handles fallback + sample rate bookkeeping. Returns True
+      when the sherpa path is active. }
+    function InitOnBridge(var ABridge: TBridgeState; const AModelPath, ATokensPath, AEspeakDataDir, ALexiconPath, ADictDir: string): Boolean;
   protected
     // called by the worker thread (implementation section)
     procedure WorkerFireStart(const AText: string);
@@ -312,6 +510,31 @@ type
       immediately either way. }
     function SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string; const ALexiconPath: string = ''; const ADictDir: string = ''): Boolean;
 
+    { Sets up a Supertonic (Matcha) voice through the v2 bridge.
+      ASupertonicPath: full path to duration_predictor*.onnx / tts.json
+      OR the bundle folder itself. The v2 bridge auto-detects the
+      architecture internally from ModelPath; it derives the folder and
+      discovers all companion files (text_encoder*, vector_estimator*,
+      vocoder*, tts.json, unicode_indexer.bin, voice.bin) itself.
+      Returns True when the v2 engine is active; on any failure the
+      instance switches to the SAPI fallback, fires OnFallback and
+      returns False - Speak() works immediately either way. }
+    function SetupSupertonicVoice(const ASupertonicPath: string): Boolean;
+
+    { Sets up a Kokoro / KittenTTS voice through the v2 bridge.
+      AModelPath: the model .onnx; ATokensPath: tokens.txt (both
+      required; voices.bin is detected by the bridge). No espeak-ng-data
+      needed - pass '' for AEspeakDataDir. SAPI fallback on failure. }
+    function SetupKokoroVoice(const AModelPath, ATokensPath: string): Boolean;
+
+    { True when the v1 bridge (sherpa\sherpa_tts_bridge.dll) is loaded
+      and usable. Probes on first call; never raises. }
+    class function BridgeV1Available: Boolean; static;
+
+    { True when the v2 bridge (sherpa_v2\sherpa_tts_bridge_v2.dll) is
+      loaded and usable. Probes on first call; never raises. }
+    class function BridgeV2Available: Boolean; static;
+
     { Connects the MiniAudio engine and starts the permanent voice sound.
       Call from the thread that owns the engine, AFTER SetupPiperVoice.
       If no piper voice is available the call is still safe (SAPI mode does
@@ -344,6 +567,10 @@ type
     property EspeakDataDir: string read FEspeakDataDir write FEspeakDataDir;
     property DictDir: string read FDictDir write FDictDir;
     property RuleFsts: string read FRuleFsts write FRuleFsts;
+    { v2: RuleFars half of SherpaBridge_SetRuleFiles. Setting either
+      property pushes BOTH values to the bridge together (they form one
+      export call), so keep them in sync before Setup*. }
+    property RuleFars: string read FRuleFars write FRuleFars;
     property NoiseScale: Single read FNoiseScale write FNoiseScale;
     property NoiseScaleW: Single read FNoiseScaleW write FNoiseScaleW;
     property LengthScale: Single read FLengthScale write FLengthScale;
@@ -357,6 +584,67 @@ type
     property SapiRate: Integer read FSapiRate write FSapiRate;
     property SapiVolume: Word read FSapiVolume write FSapiVolume;
 
+    // ---- extended v2 options (optional exports, silently skipped when
+    // ---- the loaded bridge does not provide them) ------------------------
+    { Default language code, e.g. 'en', 'de', 'zh'. Supertonic injects it as
+      "lang":"<Language>" into the generation config; Kokoro uses it at
+      Init for phonemizer selection. Default 'en'. When a bridge voice is
+      active the setter pushes the value immediately (SherpaBridge_SetLang),
+      so it can also be changed BETWEEN Speak() calls. }
+    property Language: string read FLanguage write SetLanguage;
+
+    { Custom JSON object passed to the v2 bridge as the generation config's
+      Extra field, e.g. '{"lang":"de","num_steps":5'. Default ''. Pushed
+      immediately when a bridge voice is active. }
+    property ExtraJson: string read FExtraJson write SetExtraJson;
+
+    { Flow-matching steps for Supertonic / ZipVoice / PocketTTS models.
+      Default 5; more steps = higher quality, slower synthesis. Pushed
+      immediately when a bridge voice is active. }
+    property NumSteps: Integer read FNumSteps write SetNumSteps;
+
+    { Architecture override for the v2 bridge's model auto-detection: ''
+      (default) = auto-detect, or one of 'supertonic', 'pocket', 'zipvoice',
+      'kitten', 'kokoro', 'matcha', 'vits'. Only read at Init time - set it
+      BEFORE SetupPiperVoice / SetupSupertonicVoice / SetupKokoroVoice. }
+    property ArchHint: string read FArchHint write FArchHint;
+
+    { ---- read-only inspection of the loaded v2 voice (after Setup*) ----
+      Values are cached right after a successful Init; empty / 0 when the
+      bridge does not export the getters (v1 bridge, minimal v2 DLL). }
+
+    { Architecture the v2 bridge detected for the loaded model:
+      'supertonic' / 'pocket' / 'zipvoice' / 'kitten' / 'kokoro' / 'matcha'
+      / 'vits', or '' when unknown / not available. }
+    property DetectedArch: string read GetDetectedArch;
+
+    { Number of speakers of the loaded model (>= 1), 0 when not available.
+      Typical values: VITS/MMS = 1, MeloTTS = 2, Kokoro = 10..100. }
+    property NumSpeakers: Integer read GetNumSpeakers;
+
+    { Language the runtime reports for the loaded model (e.g. 'en-us'),
+      '' when not available. }
+    property ModelLang: string read FModelLang;
+
+    { Last human-readable error message recorded inside the ACTIVE bridge
+      ('' when the last bridge operation succeeded or no bridge is active).
+      Ask this right after a failed Init / Speak to see the exact reason. }
+    property LastBridgeError: string read GetLastBridgeError;
+
+    { Zero-shot voice cloning (ZipVoice / PocketTTS): loads a reference .wav
+      and its transcript into the v2 bridge; every subsequent Speak() clones
+      that voice until cleared. Pass '' for both arguments to CLEAR the
+      reference. Returns True when the reference was accepted (or cleared).
+      False when the bridge lacks the export, no v2 voice is active, or the
+      wave could not be loaded - check LastBridgeError for the reason. }
+    function SetReferenceAudio(const ARefWavPath, ARefText: string): Boolean;
+
+    { Overrides the ZipVoice tuning parameters for the NEXT Init:
+      AFeatScale (default 0.1), ATShift (0.5), ATargetRms (0.1),
+      AGuidanceScale (1.0). Pass <= 0 to restore each default. Silently
+      skipped when the bridge lacks the export. }
+    procedure SetCloneParams(AFeatScale, ATShift, ATargetRms, AGuidanceScale: Single);
+
     { Events - fired from the WORKER thread (marshal to UI yourself).
       OnSpeakStart/OnSpeakEnd bracket one utteration INCLUDING playback. }
     property OnSpeakStart: TPiperTextEvent read FOnSpeakStart write FOnSpeakStart;
@@ -365,16 +653,29 @@ type
     property OnError: TPiperMessageEvent read FOnError write FOnError;
   end;
 
-{ True if the FPC bridge DLL 'sherpa_tts_bridge.dll' is loadable (from the
-  EXE folder or the 'sherpa\' subfolder). }
-function SherpaTtsLibraryAvailable: Boolean;
+{ True if the v1 FPC bridge DLL 'sherpa\sherpa_tts_bridge.dll' (with its
+  v1.13.8 sherpa-onnx-c-api.dll and onnxruntime.dll) is loadable. Probes
+  on first call; never raises. }
+function SherpaTtsBridgeV1Available: Boolean;
 
-{ Human readable reason when SherpaTtsLibraryAvailable is False ('' if fine). }
-function SherpaTtsLibraryStatus: string;
+{ True if the v2 FPC bridge DLL 'sherpa_v2\sherpa_tts_bridge_v2.dll'
+  (with its v2.0.3 sherpa-onnx-c-api.dll and onnxruntime.dll) is
+  loadable. Probes on first call; never raises. }
+function SherpaTtsBridgeV2Available: Boolean;
 
-{ Version string the loaded bridge DLL reports via SherpaBridge_Version
-  (or 'unknown ...' when no bridge DLL is loaded / the call fails). }
-function SherpaTtsLibraryVersion: string;
+{ Human readable load error for the v1 bridge ('' when it loaded fine). }
+function SherpaTtsBridgeV1Status: string;
+
+{ Human readable load error for the v2 bridge ('' when it loaded fine). }
+function SherpaTtsBridgeV2Status: string;
+
+{ Version string the v1 bridge reports via SherpaBridge_Version (or
+  'unknown ...' when it is not loaded / the call failed). }
+function SherpaTtsBridgeV1Version: string;
+
+{ Version string the v2 bridge reports via SherpaBridge_Version (or
+  'unknown ...' when it is not loaded / the call failed). }
+function SherpaTtsBridgeV2Version: string;
 
 implementation
 
@@ -642,7 +943,7 @@ begin
       already fixed at Init time. Any exception (DLL trouble, ORT loader
       hiccup) is caught and routed to SAPI - the avatar must stay audible. }
     try
-      GenResult := SherpaBridge_Generate(PAnsiChar(Utf8), FOwner.FSpeakerId,
+      GenResult := FOwner.FActiveBridge^.Generate(PAnsiChar(Utf8), FOwner.FSpeakerId,
         FOwner.FSpeed, SamplesPtr, NumSamples, OutRate);
     except
       on E: Exception do
@@ -668,7 +969,7 @@ begin
     if SamplesPtr <> nil then
     begin
       try
-        SherpaBridge_FreeSamples(SamplesPtr);
+        FOwner.FActiveBridge^.FreeSamples(SamplesPtr);
       except
         // bridge DLL vanished - nothing we can free then
       end;
@@ -765,145 +1066,219 @@ end;
 
 class constructor TYutaniPiperTTS.ClassCreate;
 begin
-  FModule := 0;
-  FModuleLoaded := False;
-  FModuleStatus := '';
-  InitializeCriticalSection(FModuleLock);
+  FillChar(FBridgeV1, SizeOf(FBridgeV1), 0);
+  FillChar(FBridgeV2, SizeOf(FBridgeV2), 0);
+  FBridgeV1.Version := '';
+  FBridgeV2.Version := '';
+  FBridgesLoaded := False;
+  InitializeCriticalSection(FBridgesLock);
 end;
 
 class destructor TYutaniPiperTTS.ClassDestroy;
 begin
-  // The probe handle from EnsureModuleLoaded is intentionally NOT freed:
-  // our delayed bridge imports resolve against this loaded module;
-  // unloading it here would pull the DLL out from under the bridge.
-  // Instances release their bridge TTS via SherpaBridge_Shutdown in
-  // their own destructor. Windows frees the module at process exit.
-  FModule := 0;
-  FModuleLoaded := False;
-  DeleteCriticalSection(FModuleLock);
+  // The LoadLibraryExW handles are intentionally NOT freed: instances may
+  // still be alive, and the resolved GetProcAddress pointers point into
+  // these modules. Instances release their TTS via their bridge's
+  // Shutdown in their own destructor. Windows frees the modules at
+  // process exit. (Both bridges stay loaded side by side; their separate
+  // onnxruntime DLLs are refcounted per module.)
+  FBridgeV1.Module := 0;
+  FBridgeV2.Module := 0;
+  FBridgesLoaded := False;
+  DeleteCriticalSection(FBridgesLock);
 end;
 
-class procedure TYutaniPiperTTS.EnsureModuleLoaded;
+{ Loads ONE bridge generation from a full DLL path. Uses
+  LoadLibraryExW with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (the DLL's own
+  folder) or LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (system dirs + application
+  dir) - WITHOUT the standard search path. That way the v1 bridge in
+  sherpa\ resolves ITS sherpa-onnx-c-api.dll / onnxruntime.dll v1.13.8
+  from sherpa\, and the v2 bridge in sherpa_v2\ resolves ITS v2.0.3
+  runtime (sherpa-onnx-c-api-v2.dll + onnxruntime.dll) from sherpa_v2\ -
+  both can be loaded in the same process without version collisions,
+  independent of SetDllDirectory or the current working directory. }
+
+class procedure TYutaniPiperTTS.LoadBridge(var ABridge: TBridgeState;
+  const ADllName: string);
+const
+  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = $00000100;
+  LOAD_LIBRARY_SEARCH_DEFAULT_DIRS = $00001000;
 var
+  FullPath: string;
   OldMode: Cardinal;
-  Probe: THandle;
-  BridgeInExe, BridgeInSub: Boolean;
-  SherpaInExe, SherpaInSub, OnnxRtInExe, OnnxRtInSub: Boolean;
+begin
+  ABridge.Available := False;
+  ABridge.Module := 0;
+  ABridge.Init := nil;
+  ABridge.Generate := nil;
+  ABridge.FreeSamples := nil;
+  ABridge.Shutdown := nil;
+  ABridge.VersionProc := nil;
+  // ---- optional extended v2 exports: cleared first, resolved below ----
+  ABridge.GetNumSpeakers := nil;
+  ABridge.GetSampleRate := nil;
+  ABridge.GetDetectedArch := nil;
+  ABridge.GetModelLang := nil;
+  ABridge.GetLastError := nil;
+  ABridge.SetProvider := nil;
+  ABridge.SetArchHint := nil;
+  ABridge.SetRuleFiles := nil;
+  ABridge.SetLang := nil;
+  ABridge.SetExtraJson := nil;
+  ABridge.SetNumSteps := nil;
+  ABridge.SetReferenceAudio := nil;
+  ABridge.SetCloneParams := nil;
+  ABridge.GenerateEx := nil;
+  ABridge.Version := '';
+  ABridge.Status := '';
 
-  { "EXE folder", "sherpa\ subfolder", "both" or "missing" for the
-    diagnosis text above. }
+  FullPath := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + ADllName;
 
-  function DllLocationText(AInExe, AInSub: Boolean): string;
+  if not FileExists(FullPath) then
   begin
-    if AInExe and AInSub then
-      Result := 'in both the EXE folder and sherpa\'
-    else if AInExe then
-      Result := 'in the EXE folder'
-    else if AInSub then
-      Result := 'in sherpa\'
-    else
-      Result := 'MISSING';
-  end;
-
-begin
-  if FModuleLoaded then
+    ABridge.Status := Format('"%s" not found next to the EXE.', [ADllName]);
     Exit;
-  EnterCriticalSection(FModuleLock);
+  end;
+
+  OldMode := SetErrorMode(SEM_FAILCRITICALERRORS);
   try
-    if FModuleLoaded then
-      Exit;
-
-    // Our five bridge functions are 'delayed' imports: the OS loader
-    // resolves 'sherpa_tts_bridge.dll' on the FIRST call. So before
-    // anything sherpa-ish happens we put the 'sherpa\' subfolder into
-    // the DLL search path. SetDllDirectoryW also lets Windows resolve
-    // the DLLs the bridge itself depends on (sherpa-onnx-c-api.dll,
-    // onnxruntime.dll - they must sit NEXT TO the bridge in sherpa\).
-    //
-    // IMPORTANT: the directory stays registered for the process lifetime.
-    // SetDllDirectoryW REPLACES the previous entry, so we register the
-    // sherpa subfolder once and NEVER reset it to nil afterwards - the
-    // delayed import resolver may run at any later time (first Speak).
-    //
-    // Availability probe: a plain LoadLibraryA of the BRIDGE. It only
-    // ANSWERS "is the DLL there (with its dependency chain)"; the real
-    // binding happens through the delayed loader when SherpaBridge_Init
-    // first calls into the DLL, re-using the same search path we set
-    // here. Loading the bridge also pulls in sherpa-onnx-c-api.dll +
-    // onnxruntime.dll through the bridge's static imports - so a
-    // successful probe proves the WHOLE chain resolves.
-    //
-    // Pre-flight diagnosis: report WHERE the bridge, the sherpa DLL and
-    // onnxruntime.dll actually sit (EXE folder / sherpa subfolder /
-    // nowhere), because "DLL not found" alone hides the common case of
-    // onnxruntime.dll sitting in sherpa\ while sherpa-onnx-c-api.dll
-    // sits in the EXE folder (or vice versa) - Windows only resolves
-    // dependencies through ONE of those search paths per LoadLibrary call.
-    BridgeInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + SHERPA_BRIDGE_DLL);
-    BridgeInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\' + SHERPA_BRIDGE_DLL);
-    SherpaInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + SHERPA_LIB);
-    SherpaInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\' + SHERPA_LIB);
-    OnnxRtInExe := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'onnxruntime.dll');
-    OnnxRtInSub := FileExists(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0))) + 'sherpa\onnxruntime.dll');
-    OldMode := SetErrorMode(SEM_FAILCRITICALERRORS);
-    try
-      SetDllDirectoryW(PChar(IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)) + 'sherpa')));
-      Probe := LoadLibraryA(SHERPA_BRIDGE_DLL);
-    finally
-      SetErrorMode(OldMode);
-    end;
-
-    if Probe = 0 then
-    begin
-      FModuleStatus := Format('"%s" not found or not loadable (Win32 error %d). ' + 'Searched the EXE folder and the sherpa\ subfolder - place the ' + 'bridge DLL (plus sherpa-onnx-c-api.dll and onnxruntime.dll) there. ' + 'Diagnosis: %s %s, %s %s, %s %s.', [SHERPA_BRIDGE_DLL, GetLastError, SHERPA_BRIDGE_DLL, DllLocationText(BridgeInExe, BridgeInSub), SHERPA_LIB, DllLocationText(SherpaInExe, SherpaInSub), 'onnxruntime.dll', DllLocationText(OnnxRtInExe, OnnxRtInSub)]);
-      FModule := 0;
-      FModuleLoaded := True;
-      Exit;
-    end;
-
-    // Bridge found: keep it in the process so our DELAYED imports resolve
-    // against the very same module (LoadLibrary refcounting: the delayed
-    // loader's own LoadLibrary hits the already-loaded module). Do NOT
-    // FreeLibrary the probe - that would unload the DLL (and with it the
-    // sherpa-onnx chain) again and the delayed loader would re-search.
-    FModule := Probe;
-    FModuleStatus := '';
-
-    { Version probe through our own delayed import - the bridge module is
-      loaded now, so SherpaBridge_Version resolves fine. The returned
-      string stays DLL-owned; copy it to a Delphi string immediately.
-      Any exception (never-initialized DLL entry etc.) -> 'unknown'. }
-    try
-      FLibraryVersion := string(AnsiString(SherpaBridge_Version()));
-    except
-      FLibraryVersion := 'unknown (version call failed)';
-    end;
-    FModuleLoaded := True;
+    ABridge.Module := LoadLibraryExW(PChar(FullPath), 0,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR or LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
   finally
-    LeaveCriticalSection(FModuleLock);
+    SetErrorMode(OldMode);
+  end;
+
+  if ABridge.Module = 0 then
+  begin
+    { Loading also pulls in the runtime DLLs through the bridge's static
+      imports - a failure here usually means one of THEM is missing in the
+      bridge folder or has the wrong version. The v1 bridge needs
+      sherpa-onnx-c-api.dll (v1.13.8) in sherpa\, the v2 bridge needs
+      sherpa-onnx-c-api-v2.dll (v2.0.3, renamed from
+      sherpa-onnx-c-api.dll to avoid the Win32 module-name collision with
+      the v1.13.8 DLL) and onnxruntime.dll in sherpa_v2\. }
+    ABridge.Status := Format('"%s" not loadable (Win32 error %d) - check that ' +
+      'sherpa-onnx-c-api.dll (v1) / sherpa-onnx-c-api-v2.dll (v2) and ' +
+      'onnxruntime.dll sit NEXT TO IT in the same folder and match its version.',
+      [ADllName, GetLastError]);
+    Exit;
+  end;
+
+  { Both generations export the IDENTICAL 5 core symbols. These are the
+    only MANDATORY exports - a bridge without them is rejected. }
+  ABridge.VersionProc := TSherpaBridgeVersionProc(GetProcAddress(ABridge.Module, 'SherpaBridge_Version'));
+  ABridge.Init := TSherpaBridgeInitProc(GetProcAddress(ABridge.Module, 'SherpaBridge_Init'));
+  ABridge.Generate := TSherpaBridgeGenerateProc(GetProcAddress(ABridge.Module, 'SherpaBridge_Generate'));
+  ABridge.FreeSamples := TSherpaBridgeFreeSamplesProc(GetProcAddress(ABridge.Module, 'SherpaBridge_FreeSamples'));
+  ABridge.Shutdown := TSherpaBridgeShutdownProc(GetProcAddress(ABridge.Module, 'SherpaBridge_Shutdown'));
+
+  if (not Assigned(ABridge.VersionProc)) or (not Assigned(ABridge.Init)) or
+     (not Assigned(ABridge.Generate)) or (not Assigned(ABridge.FreeSamples)) or
+     (not Assigned(ABridge.Shutdown)) then
+  begin
+    ABridge.Status := Format('"%s" does not export the full bridge API ' +
+      '(SherpaBridge_Init/_Generate/_FreeSamples/_Shutdown/_Version).', [ADllName]);
+    ABridge.Module := 0; // treat as unavailable; the module stays loaded (harmless)
+    Exit;
+  end;
+
+  { ---- OPTIONAL extended v2 exports -------------------------------------
+    Resolved one by one via GetProcAddress; a v1 bridge or an older /
+    minimal v2 DLL simply leaves them nil. LoadBridge NEVER fails because
+    of a missing extended export - every call site checks Assigned() first,
+    which keeps the host 100% backwards compatible. }
+  ABridge.GetNumSpeakers := TSherpaBridgeGetNumSpeakersProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GetNumSpeakers'));
+  ABridge.GetSampleRate := TSherpaBridgeGetSampleRateProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GetSampleRate'));
+  ABridge.GetDetectedArch := TSherpaBridgeGetDetectedArchProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GetDetectedArch'));
+  ABridge.GetModelLang := TSherpaBridgeGetModelLangProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GetModelLang'));
+  ABridge.GetLastError := TSherpaBridgeGetLastErrorProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GetLastError'));
+  ABridge.SetProvider := TSherpaBridgeSetProviderProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetProvider'));
+  ABridge.SetArchHint := TSherpaBridgeSetArchHintProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetArchHint'));
+  ABridge.SetRuleFiles := TSherpaBridgeSetRuleFilesProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetRuleFiles'));
+  ABridge.SetLang := TSherpaBridgeSetLangProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetLang'));
+  ABridge.SetExtraJson := TSherpaBridgeSetExtraJsonProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetExtraJson'));
+  ABridge.SetNumSteps := TSherpaBridgeSetNumStepsProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetNumSteps'));
+  ABridge.SetReferenceAudio := TSherpaBridgeSetReferenceAudioProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetReferenceAudio'));
+  ABridge.SetCloneParams := TSherpaBridgeSetCloneParamsProc(GetProcAddress(ABridge.Module, 'SherpaBridge_SetCloneParams'));
+  ABridge.GenerateEx := TSherpaBridgeGenerateExProc(GetProcAddress(ABridge.Module, 'SherpaBridge_GenerateEx'));
+
+  { The version string stays DLL-owned; copy it immediately. Any
+    exception (never-initialized DLL entry etc.) -> 'unknown'. }
+  try
+    ABridge.Version := string(AnsiString(ABridge.VersionProc()));
+  except
+    ABridge.Version := 'unknown (version call failed)';
+  end;
+  ABridge.Available := True;
+end;
+
+class procedure TYutaniPiperTTS.EnsureBridgesLoaded;
+begin
+  if FBridgesLoaded then
+    Exit;
+  EnterCriticalSection(FBridgesLock);
+  try
+    if FBridgesLoaded then
+      Exit;
+
+    // Both bridges are loaded independently by FULL PATH; each resolves
+    // its own runtime DLLs from its own folder (see LoadBridge). A missing
+    // or broken v2 bridge does NOT stop the v1 bridge (and vice versa).
+    LoadBridge(FBridgeV1, SHERPA_DIR_V1 + '\' + SHERPA_BRIDGE_DLL_V1);
+    LoadBridge(FBridgeV2, SHERPA_DIR_V2 + '\' + SHERPA_BRIDGE_DLL_V2);
+
+    FBridgesLoaded := True;
+  finally
+    LeaveCriticalSection(FBridgesLock);
   end;
 end;
 
-function SherpaTtsLibraryAvailable: Boolean;
+class function TYutaniPiperTTS.BridgeV1Available: Boolean;
 begin
-  TYutaniPiperTTS.EnsureModuleLoaded;
-  Result := TYutaniPiperTTS.FModule <> 0;
+  EnsureBridgesLoaded;
+  Result := FBridgeV1.Available;
 end;
 
-function SherpaTtsLibraryStatus: string;
+class function TYutaniPiperTTS.BridgeV2Available: Boolean;
 begin
-  TYutaniPiperTTS.EnsureModuleLoaded;
-  Result := TYutaniPiperTTS.FModuleStatus;
+  EnsureBridgesLoaded;
+  Result := FBridgeV2.Available;
 end;
 
-function SherpaTtsLibraryVersion: string;
+function SherpaTtsBridgeV1Available: Boolean;
 begin
-  // EnsureModuleLoaded already probed the bridge and cached the version
-  // string (via SherpaBridge_Version, try..except-guarded there). The
-  // direct call would raise through the delayed import when no bridge is
-  // installed - so we only read the cached value here.
-  TYutaniPiperTTS.EnsureModuleLoaded;
-  Result := TYutaniPiperTTS.FLibraryVersion;
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV1.Available;
+end;
+
+function SherpaTtsBridgeV2Available: Boolean;
+begin
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV2.Available;
+end;
+
+function SherpaTtsBridgeV1Status: string;
+begin
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV1.Status;
+end;
+
+function SherpaTtsBridgeV2Status: string;
+begin
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV2.Status;
+end;
+
+function SherpaTtsBridgeV1Version: string;
+begin
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV1.Version;
+end;
+
+function SherpaTtsBridgeV2Version: string;
+begin
+  TYutaniPiperTTS.EnsureBridgesLoaded;
+  Result := TYutaniPiperTTS.FBridgeV2.Version;
 end;
 
 {##############################################################################}
@@ -1024,6 +1399,7 @@ begin
   inherited Create;
 
   FEngineKind := tekUninitialized;
+  FActiveBridge := nil; // assigned by SetupPiperVoice / SetupSupertonicVoice / SetupKokoroVoice
   FEngine := nil;
   FSound := nil;
   FDataSourceSampleRate := 22050; // piper default, corrected in SetupPiperVoice
@@ -1049,6 +1425,7 @@ begin
   FEspeakDataDir := '';
   FDictDir := '';
   FRuleFsts := '';
+  FRuleFars := '';
   FNoiseScale := PIPER_DEFAULT_NOISE_SCALE;
   FNoiseScaleW := PIPER_DEFAULT_NOISE_SCALE_W;
   FLengthScale := PIPER_DEFAULT_LENGTH_SCALE;
@@ -1061,6 +1438,15 @@ begin
   FSpeed := 1.0;
   FSapiRate := 0;
   FSapiVolume := 100;
+
+  // extended v2 option defaults
+  FLanguage := 'en';      // Supertonic's documented default language
+  FExtraJson := '';
+  FNumSteps := 5;         // flow-matching default (Supertonic / ZipVoice / PocketTTS)
+  FArchHint := '';        // '' = let the v2 bridge auto-detect
+  FDetectedArch := '';
+  FNumSpeakers := 0;
+  FModelLang := '';
 
   FWakeup := CreateEvent(nil, False, False, nil);
 
@@ -1108,15 +1494,19 @@ begin
   end;
 
   { Release the bridge TTS (frees the sherpa-onnx objects inside the FPC
-    DLL). try..except: with 'delayed' imports the call raises when the
-    bridge DLL was never loaded - setup fell back to SAPI in that case,
-    so there is simply nothing to shut down. }
+    DLL of the ACTIVE bridge generation). FActiveBridge is nil when no
+    bridge was ever initialized - setup fell back to SAPI in that case,
+    so there is simply nothing to shut down. try..except still guards
+    against a bridge-internal error. }
   if FEngineKind = tekSherpaPiper then
   begin
-    try
-      SherpaBridge_Shutdown;
-    except
-      // bridge DLL never loaded (delayed import) - nothing to shut down
+    if (FActiveBridge <> nil) and Assigned(FActiveBridge^.Shutdown) then
+    begin
+      try
+        FActiveBridge^.Shutdown();
+      except
+        // bridge-internal error - the module is freed at process exit
+      end;
     end;
   end;
 
@@ -1141,6 +1531,175 @@ end;
 procedure TYutaniPiperTTS.SetModelPath(const Value: string);
 begin
   FModelPath := Value;
+end;
+
+procedure TYutaniPiperTTS.SetLanguage(const Value: string);
+begin
+  FLanguage := Value;
+  // Push to the ACTIVE bridge immediately when a bridge voice is active.
+  // SherpaBridge_SetLang is read by Generate (Supertonic injects
+  // {"lang":"..."}), so the language can be changed BETWEEN Speak() calls.
+  // Skipped silently when no bridge voice is active or the export is
+  // missing (v1 bridge / minimal v2 DLL) - Setup* re-pushes it at Init.
+  if (FActiveBridge <> nil) and (FActiveBridge^.Available) and
+     Assigned(FActiveBridge^.SetLang) then
+  begin
+    try
+      if FLanguage = '' then
+        FActiveBridge^.SetLang(nil)
+      else
+        FActiveBridge^.SetLang(PAnsiChar(AnsiString(UTF8Encode(FLanguage))));
+    except
+      // optional export failed - keep the local value, Init re-pushes it
+    end;
+  end;
+end;
+
+procedure TYutaniPiperTTS.SetExtraJson(const Value: string);
+begin
+  FExtraJson := Value;
+  // Same pattern as SetLanguage: push immediately so the value applies to
+  // the very next Generate call. Skipped when the export is unavailable.
+  if (FActiveBridge <> nil) and (FActiveBridge^.Available) and
+     Assigned(FActiveBridge^.SetExtraJson) then
+  begin
+    try
+      if FExtraJson = '' then
+        FActiveBridge^.SetExtraJson(nil)
+      else
+        FActiveBridge^.SetExtraJson(PAnsiChar(AnsiString(UTF8Encode(FExtraJson))));
+    except
+      // optional export failed - keep the local value, Init re-pushes it
+    end;
+  end;
+end;
+
+procedure TYutaniPiperTTS.SetNumSteps(Value: Integer);
+begin
+  if Value > 0 then
+    FNumSteps := Value
+  else
+    FNumSteps := 5; // documented flow-model default
+  // Push immediately: NumSteps applies per Generate call, not per Init.
+  if (FActiveBridge <> nil) and (FActiveBridge^.Available) and
+     Assigned(FActiveBridge^.SetNumSteps) then
+  begin
+    try
+      FActiveBridge^.SetNumSteps(FNumSteps);
+    except
+      // optional export failed - keep the local value
+    end;
+  end;
+end;
+
+function TYutaniPiperTTS.GetLastBridgeError: string;
+begin
+  // Ask the ACTIVE bridge for its last human-readable error. The DLL owns
+  // the returned pointer only until its next state change, so the text is
+  // copied into a Delphi string immediately.
+  Result := '';
+  if (FActiveBridge <> nil) and (FActiveBridge^.Available) and
+     Assigned(FActiveBridge^.GetLastError) then
+  begin
+    try
+      Result := string(AnsiString(FActiveBridge^.GetLastError()));
+    except
+      Result := '';
+    end;
+  end;
+end;
+
+function TYutaniPiperTTS.GetDetectedArch: string;
+begin
+  // Cached right after the successful Init in InitOnBridge - calling the
+  // getter live would return the same value anyway (the arch cannot
+  // change while the model stays loaded), and the cache also works when
+  // only the field could be filled.
+  Result := FDetectedArch;
+end;
+
+function TYutaniPiperTTS.GetNumSpeakers: Integer;
+begin
+  // Cached right after the successful Init in InitOnBridge.
+  Result := FNumSpeakers;
+end;
+
+function TYutaniPiperTTS.SetReferenceAudio(const ARefWavPath, ARefText: string): Boolean;
+var
+  PathBuf, TextBuf: AnsiString;
+begin
+  // Zero-shot voice cloning (ZipVoice / PocketTTS). Needs the ACTIVE v2
+  // bridge and its optional SetReferenceAudio export; passing '' for both
+  // arguments clears the reference (the bridge then uses the model's own
+  // voice again).
+  Result := False;
+  if (FActiveBridge = nil) or (not FActiveBridge^.Available) or
+     (not Assigned(FActiveBridge^.SetReferenceAudio)) then
+  begin
+    DoError('SetReferenceAudio: no active v2 bridge with the SetReferenceAudio export ' +
+      '(loaded bridge is v1 or an older v2 DLL, or no voice is initialized).');
+    Exit;
+  end;
+
+  // Convert once into buffers that stay alive for the duration of the call.
+  if ARefWavPath = '' then
+  begin
+    PathBuf := '';
+    TextBuf := '';
+  end
+  else
+  begin
+    PathBuf := AnsiString(UTF8Encode(StringReplace(ARefWavPath, '\', '/', [rfReplaceAll])));
+    TextBuf := AnsiString(UTF8Encode(ARefText));
+  end;
+
+  try
+    if PathBuf = '' then
+      // clear the reference (nil path, nil text)
+      Result := FActiveBridge^.SetReferenceAudio(nil, nil) <> 0
+    else
+      Result := FActiveBridge^.SetReferenceAudio(PAnsiChar(PathBuf), PAnsiChar(TextBuf)) <> 0;
+  except
+    on E: Exception do
+    begin
+      DoError('SetReferenceAudio raised (' + E.Message + ').');
+      Exit;
+    end;
+  end;
+
+  if not Result then
+  begin
+    // attach the bridge's own explanation when available
+    if Assigned(FActiveBridge^.GetLastError) then
+    begin
+      try
+        DoError('SetReferenceAudio failed. Bridge: ' +
+          string(AnsiString(FActiveBridge^.GetLastError())));
+        Exit;
+      except
+        // getter failed - fall through to the generic message
+      end;
+    end;
+    DoError('SetReferenceAudio failed (reference wave not found, unreadable or empty).');
+  end;
+end;
+
+procedure TYutaniPiperTTS.SetCloneParams(AFeatScale, ATShift, ATargetRms, AGuidanceScale: Single);
+begin
+  // ZipVoice tuning parameters for the NEXT Init - call before Setup*.
+  // Silently skipped when the active bridge does not export it.
+  if (FActiveBridge <> nil) and (FActiveBridge^.Available) and
+     Assigned(FActiveBridge^.SetCloneParams) then
+  begin
+    try
+      FActiveBridge^.SetCloneParams(AFeatScale, ATShift, ATargetRms, AGuidanceScale);
+    except
+      // optional export failed - the documented defaults stay in effect
+    end;
+  end;
+  // No local fields: the values only matter inside the bridge's next Init
+  // call, and the component would have to replay them after every bridge
+  // reload otherwise. A host that re-inits simply calls this again.
 end;
 
 procedure TYutaniPiperTTS.UpdateAmplitude(const ABuffer: PSingle; AFrames: Integer);
@@ -1295,11 +1854,111 @@ begin
   end;
 end;
 
-function TYutaniPiperTTS.SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string; const ALexiconPath, ADictDir: string): Boolean;
+{ Routes a model path to the bridge generation that can run it.
+  v2 (sherpa_v2 bridge, sherpa-onnx v2.0.3) when ANY of:
+    - the path contains the 'sherpa_v2\' folder
+    - 'supertonic' / 'matcha' / 'kokoro' / 'kitten' / 'zipvoice' / 'pocket'
+      occurs in the path
+    - the model FOLDER contains one of the v2 markers: voices.bin,
+      tts.json, duration_predictor*.onnx, vocos*.onnx, lm_flow*.onnx
+      (PocketTTS), or the ZipVoice trio encoder*.onnx + decoder*.onnx +
+      vocoder*.onnx
+  v1 (sherpa bridge, sherpa-onnx v1.13.8) otherwise (classic Piper/VITS
+  with tokens.txt + espeak-ng-data or lexicon). }
+
+function ModelNeedsV2Bridge(const AModelPath: string): Boolean;
+var
+  Lower: string;
+  Dir: string;
+  SR: TSearchRec;
+  HasEnc, HasDec, HasVoc: Boolean;
+begin
+  Result := True; // marker loops below only CLEAR the result
+  Lower := LowerCase(AModelPath);
+
+  if Pos('\sherpa_v2\', Lower) > 0 then
+    Exit;
+  if (Pos('supertonic', Lower) > 0) or (Pos('matcha', Lower) > 0) or
+     (Pos('kokoro', Lower) > 0) or (Pos('kitten', Lower) > 0) or
+     (Pos('zipvoice', Lower) > 0) or (Pos('pocket', Lower) > 0) then
+    Exit;
+
+  Dir := IncludeTrailingPathDelimiter(ExtractFileDir(AModelPath));
+  if DirectoryExists(Dir) then
+  begin
+    if FileExists(Dir + 'voices.bin') or FileExists(Dir + 'tts.json') then
+      Exit;
+
+    // PocketTTS marker: lm_flow*.onnx
+    if FindFirst(Dir + 'lm_flow*.onnx', faAnyFile, SR) = 0 then
+    begin
+      System.SysUtils.FindClose(SR);
+      Exit;
+    end;
+
+    // Supertonic marker: duration_predictor*.onnx
+    if FindFirst(Dir + 'duration_predictor*.onnx', faAnyFile, SR) = 0 then
+    begin
+      System.SysUtils.FindClose(SR);
+      Exit;
+    end;
+
+    // Matcha marker: vocos*.onnx
+    if FindFirst(Dir + 'vocos*.onnx', faAnyFile, SR) = 0 then
+    begin
+      System.SysUtils.FindClose(SR);
+      Exit;
+    end;
+
+    // ZipVoice marker: the encoder + decoder + vocoder trio (all three
+    // present; PocketTTS was already handled by lm_flow above)
+    HasEnc := False;
+    HasDec := False;
+    HasVoc := False;
+    if FindFirst(Dir + 'encoder*.onnx', faAnyFile, SR) = 0 then
+    begin
+      HasEnc := True;
+      System.SysUtils.FindClose(SR);
+    end;
+    if FindFirst(Dir + 'decoder*.onnx', faAnyFile, SR) = 0 then
+    begin
+      HasDec := True;
+      System.SysUtils.FindClose(SR);
+    end;
+    if FindFirst(Dir + 'vocoder*.onnx', faAnyFile, SR) = 0 then
+    begin
+      HasVoc := True;
+      System.SysUtils.FindClose(SR);
+    end;
+    if HasEnc and HasDec and HasVoc then
+      Exit;
+  end;
+
+  Result := False;
+end;
+
+{ Shared tail of all three Setup* methods. Sequence:
+
+  1. Push the extended v2 options into the bridge (each one only when the
+     DLL exports it - SetProvider, SetArchHint, SetRuleFiles(RuleFsts +
+     RuleFars), SetLang, SetExtraJson, SetNumSteps). They configure the
+     NEXT SherpaBridge_Init, so they must go in BEFORE the Init call.
+     A v1 bridge or a minimal v2 DLL simply skips them.
+  2. Call Init (returns the model sample rate > 0 on success).
+  3. Cache the inspection results (DetectedArch / NumSpeakers / ModelLang)
+     when the getters exist, for the read-only properties.
+  4. On failure, include SherpaBridge_GetLastError() text in the SAPI
+     fallback message so the user immediately sees the exact reason.
+
+  Returns True when the sherpa path is active. }
+
+function TYutaniPiperTTS.InitOnBridge(var ABridge: TBridgeState;
+  const AModelPath, ATokensPath, AEspeakDataDir, ALexiconPath, ADictDir: string): Boolean;
 var
   SampleRate: Integer;
   Reason: string;
   ModelBuf, TokensBuf, DataDirBuf, LexiconBuf, DictDirBuf: AnsiString;
+  OptBuf: AnsiString; // scratch buffer for the Set* option strings
   OldDir: string;
 
   { sherpa-onnx (onnxruntime file IO) prefers forward slashes: a plain
@@ -1325,14 +1984,156 @@ var
 begin
   Result := False;
 
-  if (Pos('kitten', LowerCase(ExtractFileName(AModelPath))) > 0) or
-     (Pos('kitten', LowerCase(ExtractFileName(ExtractFileDir(AModelPath)))) > 0) then
+  if not ABridge.Available then
   begin
     FEngineKind := tekSapi;
-    DoFallback(Format('Unsupported model architecture (%s): KittenTTS is not compatible with the Piper VITS bridge - falling back to Windows SAPI.', [ExtractFileName(AModelPath)]));
+    DoFallback(ABridge.Status);
+    Exit; // False -> caller knows SAPI is active
+  end;
+
+  // --- 1. push the extended v2 options (all optional, all pre-Init) -------
+  // Every export is guarded by Assigned(): a v1 bridge or an older v2 DLL
+  // without the extended exports keeps working exactly as before - the
+  // option is simply skipped. The buffers must stay alive until each call
+  // returns, hence the shared OptBuf scratch (used strictly sequentially).
+  try
+    if (FProvider <> '') and Assigned(ABridge.SetProvider) then
+      ABridge.SetProvider(PAnsiChar(AnsiString(UTF8Encode(FProvider))));
+
+    if Assigned(ABridge.SetArchHint) then
+    begin
+      OptBuf := AnsiString(UTF8Encode(FArchHint));
+      if OptBuf = '' then
+        ABridge.SetArchHint(nil)   // '' = auto-detect
+      else
+        ABridge.SetArchHint(PAnsiChar(OptBuf));
+    end;
+
+    if Assigned(ABridge.SetRuleFiles) then
+    begin
+      // one export carries BOTH the RuleFsts and the RuleFars list
+      ABridge.SetRuleFiles(PAnsiChar(AnsiString(UTF8Encode(FRuleFsts))),
+        PAnsiChar(AnsiString(UTF8Encode(FRuleFars))));
+    end;
+
+    if Assigned(ABridge.SetLang) then
+    begin
+      OptBuf := AnsiString(UTF8Encode(FLanguage));
+      if OptBuf = '' then
+        ABridge.SetLang(nil)
+      else
+        ABridge.SetLang(PAnsiChar(OptBuf));
+    end;
+
+    if Assigned(ABridge.SetExtraJson) then
+    begin
+      OptBuf := AnsiString(UTF8Encode(FExtraJson));
+      if OptBuf = '' then
+        ABridge.SetExtraJson(nil)
+      else
+        ABridge.SetExtraJson(PAnsiChar(OptBuf));
+    end;
+
+    if Assigned(ABridge.SetNumSteps) then
+      ABridge.SetNumSteps(FNumSteps);
+  except
+    // A broken optional setter must never abort the setup - Init below is
+    // the authoritative step; the worst case is the option being ignored.
+  end;
+
+  // --- 2. init the TTS inside the bridge ---
+  // Init builds the sherpa-onnx config internally and returns the model
+  // sample rate (> 0) on success. The v2 bridge auto-detects the model
+  // architecture (Supertonic / PocketTTS / ZipVoice / Kokoro / KittenTTS /
+  // Matcha) from ModelPath. Any exception here (model error, onnxruntime
+  // mismatch) lands in the SAPI fallback - never crash the avatar. The
+  // bridge does its own file IO relative to the current directory, so we
+  // switch to the model folder around the call.
+  Reason := '';
+  FDetectedArch := '';
+  FNumSpeakers := 0;
+  FModelLang := '';
+  OldDir := GetCurrentDir;
+  if DirectoryExists(ExtractFileDir(AModelPath)) then
+    SetCurrentDir(ExtractFileDir(AModelPath));
+  try
+    try
+      SampleRate := ABridge.Init(
+        FwdUtf8(AModelPath, ModelBuf),
+        FwdUtf8(ATokensPath, TokensBuf),
+        FwdUtf8(AEspeakDataDir, DataDirBuf),
+        FwdUtf8(ALexiconPath, LexiconBuf),
+        FwdUtf8(ADictDir, DictDirBuf),
+        FNoiseScale, FNoiseScaleW, FLengthScale, FSilenceScale,
+        FNumThreads, FMaxNumSentences, Ord(FDebug <> 0));
+    except
+      on E: Exception do
+      begin
+        SampleRate := 0;
+        Reason := 'SherpaBridge_Init raised (' + E.Message + ') - check the bridge DLL and its runtime DLLs in the bridge folder.';
+      end;
+    end;
+  finally
+    SetCurrentDir(OldDir);
+  end;
+
+  if SampleRate <= 0 then
+  begin
+    if Reason = '' then
+      Reason := 'SherpaBridge_Init failed (returned <= 0) - check the model files / onnxruntime DLL versions.';
+    { Ask the bridge WHY it failed (v2 diagnostic export). The DLL-owned
+      pointer is copied into a Delphi string immediately; empty when the
+      export is missing (v1 / minimal v2 DLL) or the last bridge operation
+      succeeded. }
+    if Assigned(ABridge.GetLastError) then
+    begin
+      try
+        Reason := Reason + ' Bridge: ' + string(AnsiString(ABridge.GetLastError()));
+      except
+        // getter crashed - keep the generic reason
+      end;
+    end;
+    FActiveBridge := nil;
+    FEngineKind := tekSapi;
+    DoFallback(Reason);
     Exit;
   end;
 
+  // --- 3. cache the inspection results for the read-only properties ------
+  if Assigned(ABridge.GetDetectedArch) then
+  begin
+    try
+      FDetectedArch := string(AnsiString(ABridge.GetDetectedArch()));
+    except
+      FDetectedArch := '';
+    end;
+  end;
+  if Assigned(ABridge.GetNumSpeakers) then
+  begin
+    try
+      FNumSpeakers := ABridge.GetNumSpeakers();
+    except
+      FNumSpeakers := 0;
+    end;
+  end;
+  if Assigned(ABridge.GetModelLang) then
+  begin
+    try
+      FModelLang := string(AnsiString(ABridge.GetModelLang()));
+    except
+      FModelLang := '';
+    end;
+  end;
+
+  FActiveBridge := @ABridge;
+  FDataSourceSampleRate := SampleRate;
+  FEngineKind := tekSherpaPiper;
+  Result := True;
+end;
+
+function TYutaniPiperTTS.SetupPiperVoice(const AModelPath, ATokensPath, AEspeakDataDir: string; const ALexiconPath, ADictDir: string): Boolean;
+begin
+  Result := False;
 
   if FEngineKind <> tekUninitialized then
   begin
@@ -1347,96 +2148,155 @@ begin
   FLexiconPath := ALexiconPath;
   FDictDir := ADictDir;
 
-  // --- can we use the bridge at all? ---
-  // Registers the 'sherpa\' subfolder in the DLL search path and probes
-  // whether sherpa_tts_bridge.dll (plus its sherpa-onnx dependency chain)
-  // is loadable. Our bridge imports are DELAYED, so the EXE started fine
-  // either way - this check decides piper vs. SAPI BEFORE the first
-  // delayed call raises.
-  EnsureModuleLoaded;
-  if FModule = 0 then
+  // --- load both bridges (independent of each other) ---
+  EnsureBridgesLoaded;
+
+  // --- route to the right generation -----------------------------------
+  // v2 handles everything under sherpa_v2\ and every architecture that
+  // is not classic Piper/VITS (Supertonic / Matcha / Kokoro / KittenTTS,
+  // detected by folder markers). v1 keeps the classic Piper voices.
+  if ModelNeedsV2Bridge(AModelPath) then
   begin
-    FEngineKind := tekSapi;
-    Reason := SherpaTtsLibraryStatus;
-    DoFallback(Reason);
-    Exit; // False -> caller knows SAPI is active
+    // --- model files present? (v2: tokens.txt required for Kokoro /
+    //     Kitten; the Supertonic bundle files are checked by the bridge) ---
+    if (not FileExists(AModelPath)) and (not DirectoryExists(AModelPath)) then
+    begin
+      FEngineKind := tekSapi;
+      DoFallback(Format('v2 model not found: %s', [AModelPath]));
+      Exit;
+    end;
+    Result := InitOnBridge(FBridgeV2, AModelPath, ATokensPath, AEspeakDataDir, ALexiconPath, ADictDir);
+    Exit;
   end;
 
-  // --- model files present? ---
-  if (not FileExists(AModelPath)) or (not FileExists(ATokensPath)) then
+  // --- v1: classic Piper/VITS ---
+  if (not FileExists(AModelPath)) or ((ATokensPath <> '') and (not FileExists(ATokensPath))) then
   begin
     FEngineKind := tekSapi;
-    Reason := Format('Piper model file not found: %s / %s', [AModelPath, ATokensPath]);
-    DoFallback(Reason);
+    DoFallback(Format('Piper model file not found: %s / %s', [AModelPath, ATokensPath]));
     Exit;
   end;
   if (AEspeakDataDir = '') and (ALexiconPath = '') then
   begin
     FEngineKind := tekSapi;
-    Reason := 'Either the espeak-ng-data directory or a lexicon file is required.';
-    DoFallback(Reason);
+    DoFallback('Either the espeak-ng-data directory or a lexicon file is required.');
     Exit;
   end;
   if (AEspeakDataDir <> '') and (not DirectoryExists(AEspeakDataDir)) then
   begin
     FEngineKind := tekSapi;
-    Reason := Format('espeak-ng-data directory not found: %s', [AEspeakDataDir]);
-    DoFallback(Reason);
+    DoFallback(Format('espeak-ng-data directory not found: %s', [AEspeakDataDir]));
     Exit;
   end;
 
-  // --- reject unsupported non-Piper model architectures before calling C++ ---
-  if (Pos('kitten', LowerCase(ExtractFileName(AModelPath))) > 0) or
-     (Pos('kitten', LowerCase(ExtractFileName(ExtractFileDir(AModelPath)))) > 0) then
+  Result := InitOnBridge(FBridgeV1, AModelPath, ATokensPath, AEspeakDataDir, ALexiconPath, ADictDir);
+end;
+
+function TYutaniPiperTTS.SetupSupertonicVoice(const ASupertonicPath: string): Boolean;
+var
+  BundleDir: string;
+  MainModel: string;
+  SR: TSearchRec;
+begin
+  Result := False;
+
+  if FEngineKind <> tekUninitialized then
+  begin
+    DoError('SetupSupertonicVoice called twice - create a new TYutaniPiperTTS ' + 'instance to change the voice.');
+    Exit;
+  end;
+
+  EnsureBridgesLoaded;
+  if not FBridgeV2.Available then
   begin
     FEngineKind := tekSapi;
-    Reason := Format('Unsupported model architecture (%s): KittenTTS models are not compatible with the Piper VITS bridge - falling back to Windows SAPI.', [ExtractFileName(AModelPath)]);
-    DoFallback(Reason);
+    DoFallback(FBridgeV2.Status);
     Exit;
   end;
 
-  // --- init the TTS inside the bridge ---
-  // SherpaBridge_Init builds the sherpa-onnx config internally and returns
-  // the model sample rate (> 0) on success. Any exception here (missing
-  // DLL - delayed import -, model error, onnxruntime mismatch) lands in
-  // the SAPI fallback - never crash the avatar. The bridge does its own
-  // file IO relative to the current directory, so we switch to the model
-  // folder around the call like before.
-  OldDir := GetCurrentDir;
-  SetCurrentDir(ExtractFileDir(AModelPath));
-  try
-    try
-      SampleRate := SherpaBridge_Init(
-        FwdUtf8(AModelPath, ModelBuf),
-        FwdUtf8(ATokensPath, TokensBuf),
-        FwdUtf8(AEspeakDataDir, DataDirBuf),
-        FwdUtf8(ALexiconPath, LexiconBuf),
-        FwdUtf8(ADictDir, DictDirBuf),
-        FNoiseScale, FNoiseScaleW, FLengthScale, FSilenceScale,
-        FNumThreads, FMaxNumSentences, Ord(FDebug <> 0));
-    except
-      on E: Exception do
-      begin
-        SampleRate := 0;
-        Reason := 'SherpaBridge_Init raised (' + E.Message + ') - check the bridge DLL and the sherpa\ runtime DLLs.';
-      end;
-    end;
-  finally
-    SetCurrentDir(OldDir);
-  end;
-
-  if SampleRate <= 0 then
+  // Resolve file-or-folder: duration_predictor*.onnx / tts.json file
+  // path -> containing folder; folder -> itself.
+  BundleDir := '';
+  if DirectoryExists(ASupertonicPath) then
+    BundleDir := ExcludeTrailingPathDelimiter(ASupertonicPath)
+  else if FileExists(ASupertonicPath) then
   begin
-    if Reason = '' then
-      Reason := 'SherpaBridge_Init failed (returned <= 0) - check the model files / onnxruntime DLL versions.';
+    if (LowerCase(ExtractFileName(ASupertonicPath)) = 'tts.json') or
+       (Pos('duration_predictor', LowerCase(ExtractFileName(ASupertonicPath))) = 1) then
+      BundleDir := ExcludeTrailingPathDelimiter(ExtractFileDir(ASupertonicPath));
+  end;
+  if BundleDir = '' then
+  begin
     FEngineKind := tekSapi;
-    DoFallback(Reason);
+    DoFallback(Format('Not a Supertonic voice bundle: %s (expected the bundle folder or the full path to duration_predictor*.onnx / tts.json).', [ASupertonicPath]));
+    Exit;
+  end;
+  if not FileExists(IncludeTrailingPathDelimiter(BundleDir) + 'tts.json') then
+  begin
+    FEngineKind := tekSapi;
+    DoFallback(Format('tts.json not found in the Supertonic bundle folder: %s', [BundleDir]));
     Exit;
   end;
 
-  FDataSourceSampleRate := SampleRate;
-  FEngineKind := tekSherpaPiper;
-  Result := True;
+  { The v2 bridge auto-detects the Supertonic architecture from the model
+    path and derives the bundle folder itself (ExtractFilePath /
+    IncludeTrailingPathDelimiter on ModelPath). It accepts the full path
+    to duration_predictor*.onnx, tts.json OR the folder - we prefer the
+    main model file when it exists, else the folder. }
+  MainModel := '';
+  if FindFirst(IncludeTrailingPathDelimiter(BundleDir) + 'duration_predictor*.onnx', faAnyFile, SR) = 0 then
+  begin
+    MainModel := IncludeTrailingPathDelimiter(BundleDir) + SR.Name;
+    System.SysUtils.FindClose(SR);
+  end;
+  if MainModel = '' then
+    MainModel := BundleDir; // the bridge resolves the folder too
+
+  // remember the path (the worker switches the current dir around calls)
+  FModelPath := MainModel;
+  FTokensPath := '';
+  FEspeakDataDir := '';
+  FLexiconPath := '';
+  FDictDir := '';
+
+  Result := InitOnBridge(FBridgeV2, MainModel, '', '', '', '');
+end;
+
+function TYutaniPiperTTS.SetupKokoroVoice(const AModelPath, ATokensPath: string): Boolean;
+begin
+  Result := False;
+
+  if FEngineKind <> tekUninitialized then
+  begin
+    DoError('SetupKokoroVoice called twice - create a new TYutaniPiperTTS ' + 'instance to change the voice.');
+    Exit;
+  end;
+
+  EnsureBridgesLoaded;
+  if not FBridgeV2.Available then
+  begin
+    FEngineKind := tekSapi;
+    DoFallback(FBridgeV2.Status);
+    Exit;
+  end;
+
+  // Kokoro / KittenTTS: model .onnx + tokens.txt required; voices.bin is
+  // discovered by the bridge. No espeak-ng-data, no lexicon.
+  if (not FileExists(AModelPath)) or (not FileExists(ATokensPath)) then
+  begin
+    FEngineKind := tekSapi;
+    DoFallback(Format('Kokoro/Kitten model files not found: %s / %s', [AModelPath, ATokensPath]));
+    Exit;
+  end;
+
+  // remember the paths (the worker switches the current dir around calls)
+  FModelPath := AModelPath;
+  FTokensPath := ATokensPath;
+  FEspeakDataDir := '';
+  FLexiconPath := '';
+  FDictDir := '';
+
+  Result := InitOnBridge(FBridgeV2, AModelPath, ATokensPath, '', '', '');
 end;
 
 procedure TYutaniPiperTTS.AttachEngine(AEngine: ma_engine);

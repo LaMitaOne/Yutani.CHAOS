@@ -1,4 +1,4 @@
-unit uControls;
+﻿unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -1235,7 +1235,7 @@ begin
       DLLs, release v1.13.8 assets) is removed - the DLLs ship inside
       the release, so the link had no audience. Download Vosk Models /
       Download Piper Voices stay. }
-    AddLabel('Piper TTS Voice (auto-scan sherpa\\*):');
+    AddLabel('Piper TTS Voice (auto-scan sherpa\\* - sherpa_v2\\*):');
     FPiperCombo := TComboBox.Create(Self);
     FPiperCombo.Parent := FCurrentTab;
     FPiperCombo.Position.X := CTRL_X;
@@ -1269,6 +1269,17 @@ begin
     FSpeakerSpin.Value := 0;
     FSpeakerSpin.CanFocus := True;
     FSpeakerSpin.OnChange := OnSpeakerSpinChange;
+  with TButton.Create(Self) do
+  begin
+    Parent := FCurrentTab;
+    Position.X := CTRL_X + 130;
+    Position.Y := FNextY;
+    Width := 110;
+    Text := 'Test TTS';
+    OnClick := OnTestTts;
+  end;
+
+
     FNextY := FNextY + 44;
     {   - Fix 4: the Voice tab's OWN status label - pipeline states
       (Listening / Speaking / Fallback) belong to the voice stack, not to
@@ -3413,9 +3424,10 @@ begin
   FPiperPaths.Clear;
   { Vosk STT: every sub-folder of vosk\ (unpacked model directories). }
   FillCombo(FVoskCombo, ['vosk']);
-  { Piper TTS: every sub-folder of sherpa\ (voice folders with .onnx +
-    tokens.txt + optional espeak-ng-data / lexicon.txt inside). }
-  FillCombo(FPiperCombo, ['sherpa']);
+  { Piper / Sherpa TTS: every sub-folder of sherpa\ (v1) AND sherpa_v2\ (v2:
+    Supertonic, Kokoro, KittenTTS, Matcha, ZipVoice, PocketTTS). }
+  FillCombo(FPiperCombo, ['sherpa', 'sherpa_v2']);
+
   { Loose piper voice directly in sherpa\ (the .onnx + tokens.txt sit in
     the folder root): add the folder itself as an entry. FindFirst must run
     into its own try/finally so the handle is always closed. }

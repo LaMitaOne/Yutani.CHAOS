@@ -1051,21 +1051,32 @@ begin
     sidecar .onnx.json beside the model so the panel knows the valid id
     range (num_speakers, default 1). The clamp afterwards guarantees the
     stored id fits a voice that was exchanged for a single-speaker one. }
-  FTts.SpeakerId := FSpeakerId;
+  FTts.SetupPiperVoice(APiperModelPath, APiperTokensPath, AEspeakDataDir);
   FNumSpeakers := NumSpeakersFromOnnxJson(APiperModelPath);
+  if FTts.NumSpeakers > FNumSpeakers then
+    FNumSpeakers := FTts.NumSpeakers;
   if FSpeakerId > Max(0, FNumSpeakers - 1) then
     FSpeakerId := Max(0, FNumSpeakers - 1);
   FTts.SpeakerId := FSpeakerId;
-  FTts.SetupPiperVoice(APiperModelPath, APiperTokensPath, AEspeakDataDir);
+
   { Engine status AFTER SetupPiperVoice: the SAPI fallback decisions inside
     (missing DLL / model files / espeak data) all funnel into EngineKind.
     Reporting tekSherpaPiper vs tekSapi through OnFallback makes the
     "logged 'speaking' but silent" case diagnosable - UsePiper = EngineKind
     = tekSherpaPiper means the piper voice is REALLY rendering. }
   if FTts.EngineKind = tekSherpaPiper then
-    HandleFallback(Self, Format('Piper TTS active (sherpa-onnx v%s): %s', [SherpaTtsLibraryVersion, APiperModelPath]))
+  begin
+    if FTts.DetectedArch <> '' then
+      HandleFallback(Self, Format('Sherpa TTS active (v2, arch=%s, v%s): %s',
+        [FTts.DetectedArch, SherpaTtsBridgeV2Version, APiperModelPath]))
+    else
+      HandleFallback(Self, Format('Piper TTS active (v1, sherpa-onnx v%s): %s',
+        [SherpaTtsBridgeV1Version, APiperModelPath]));
+  end
   else
-    HandleFallback(Self, Format('TTS on SAPI fallback (EngineKind=%d): %s', [Ord(FTts.EngineKind), SherpaTtsLibraryStatus]));
+    HandleFallback(Self, Format('TTS on SAPI fallback (EngineKind=%d): v1=[%s] | v2=[%s]',
+      [Ord(FTts.EngineKind), SherpaTtsBridgeV1Status, SherpaTtsBridgeV2Status]));
+
   FTts.AttachEngine(FEngine);
   { WASAPI playback diagnosis (engine thread, right after the attach): engine
     volume and the permanent voice sound's is_playing state go to OnFallback
