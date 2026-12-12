@@ -44,7 +44,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
           
 ## ✨ Key Features      
     
-- **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 7 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
+- **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 8 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`,`Biomech Scales`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
 - **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com/LaMitaOne/Vosk4Delphi) speech-to-text, [`PiperTTS4Delphi`](https://github.com/LaMitaOne/PiperTTS4Delphi) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
 - **Autonomous AI & Living Expression:** Zero-dependency REST bridge with automatic multi-provider failover for local LLMs (`Ollama` / `LM Studio`) and cloud APIs (`Google Gemini`, `NVIDIA NIM`, `OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and expressive mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).
 - **Subsumption Instincts & System Senses (`Yutani.SystemSenses`):** Gives the avatar continuous low-level awareness of battery status, CPU/GPU load, time of day, open apps, and direct cursor pokes—triggering autonomous reactions, warnings, or sarcastic eye-poke defenses without burning API tokens when idle.
