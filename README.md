@@ -277,7 +277,8 @@ includes:
 - **[Vosk Speech-to-Text (STT) for Delphi](https://github.com/LaMitaOne/Vosk4Delphi)**   
 - **[Yutani-GPUInfo](https://github.com/LaMitaOne/Yutani-GPUInfo)**   
 - **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**   
-- **[Sedai Audio for Delphi](https://github.com/LaMitaOne/SedaiAudio4Delphi)**         
+- **[Sedai Audio for Delphi](https://github.com/LaMitaOne/SedaiAudio4Delphi)**
+- **[OpenRGB4Delphi](https://github.com/LaMitaOne/OpenRGB4Delphi)**       
     
 and some day maybe...     
 -Skia GPU Alive Particle Components     
