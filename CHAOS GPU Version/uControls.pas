@@ -190,6 +190,7 @@ type
     FAllowTsfCheck: TCheckBox;
     FAllowSedaiCheck: TCheckBox;
     FAllowMrxCheck: TCheckBox;
+    FAllowOpenRGBCheck: TCheckBox;
     {   - SF2 SoundFont picker (Voice tab's right column, right under the
       AllowTinySoundFont checkbox): the button opens the .sf2 file dialog,
       the label beside shows the active font file. The pick persists as
@@ -343,6 +344,7 @@ type
     procedure OnAllowTsfToggle(Sender: TObject);
     procedure OnAllowSedaiToggle(Sender: TObject);
     procedure OnAllowMrxToggle(Sender: TObject);
+    procedure OnAllowOpenRGBToggle(Sender: TObject);
     {   - SF2 SoundFont picker: the Load SF2... button's dialog handler
       (persists through SaveAiSettings + pushes the pick live onto
       GChaos.SynthSoundFontPath) and the ai.ini path resolver with the
@@ -1289,63 +1291,6 @@ begin
     FVoiceOnlyStatusLbl := AddLabel('Status: Idle');
     FVoiceOnlyStatusLbl.WordWrap := True;
     FVoiceOnlyStatusLbl.Height := 52;
-    FNextY := FNextY + 40;
-
-    { Right-hand AI TOOLS & PERMISSIONS column (same mechanics as the Mesh
-      tab's 3D ROTATION column): the row cursor is saved, rewound to the
-      tab's top and restored afterwards. Width 360 (610..970) leaves the
-      50-px gutter to the 1000-px panel edge. The checkboxes gate the
-      AI-triggerable tools on the avatar; every change persists through
-      ai.ini [Tools] and re-applies onto GChaos (which also refreshes the
-      client's system-prompt tool hints). }
-    LeftY := FNextY;
-    FNextY := 12;
-    AddLabelAt('-- AI TOOLS & PERMISSIONS --', 610, 360);
-    FNextY := FNextY + 24;
-    FAllowTsfCheck := TCheckBox.Create(Self);
-    FAllowTsfCheck.Parent := FCurrentTab;
-    FAllowTsfCheck.Position.X := 610;
-    FAllowTsfCheck.Position.Y := FNextY;
-    FAllowTsfCheck.Width := 360;
-    FAllowTsfCheck.Text := 'Allow TinySoundFont (SoundFont MIDI)';
-    FAllowTsfCheck.IsChecked := True;
-    FAllowTsfCheck.OnChange := OnAllowTsfToggle;
-    FNextY := FNextY + 30;
-    {   - SF2 picker right under the TinySoundFont permission: Load SF2...
-      opens the .sf2 file dialog (filter SoundFonts (*.sf2), EXE folder
-      preselected), the label beside shows the active font file. The pick
-      persists as ai.ini [Tools] SoundFontPath and goes live on the avatar
-      immediately; the startup load resolves it with the 8bitsf.SF2 EXE
-      fallback (see LoadAiSettings / ResolveSf2Path). }
-    FLoadSf2Btn := TButton.Create(Self);
-    FLoadSf2Btn.Parent := FCurrentTab;
-    FLoadSf2Btn.Position.X := 610;
-    FLoadSf2Btn.Position.Y := FNextY;
-    FLoadSf2Btn.Width := 110;
-    FLoadSf2Btn.Text := 'Load SF2...';
-    FLoadSf2Btn.OnClick := OnLoadSf2Click;
-    FSf2Lbl := AddLabelAt('SF2: 8bitsf.SF2', 726, 244);
-    FNextY := FNextY + 34;
-    FAllowSedaiCheck := TCheckBox.Create(Self);
-    FAllowSedaiCheck.Parent := FCurrentTab;
-    FAllowSedaiCheck.Position.X := 610;
-    FAllowSedaiCheck.Position.Y := FNextY;
-    FAllowSedaiCheck.Width := 360;
-    FAllowSedaiCheck.Text := 'Allow SedaiAudio (Synthesizer)';
-    FAllowSedaiCheck.IsChecked := True;
-    FAllowSedaiCheck.OnChange := OnAllowSedaiToggle;
-    FNextY := FNextY + 30;
-    FAllowMrxCheck := TCheckBox.Create(Self);
-    FAllowMrxCheck.Parent := FCurrentTab;
-    FAllowMrxCheck.Position.X := 610;
-    FAllowMrxCheck.Position.Y := FNextY;
-    FAllowMrxCheck.Width := 360;
-    FAllowMrxCheck.Text := 'Allow MediaRevolutionX Control (UDP Player)';
-    FAllowMrxCheck.IsChecked := True;
-    FAllowMrxCheck.OnChange := OnAllowMrxToggle;
-    FNextY := FNextY + 30;
-    { Back into the left column's flow for whatever follows. }
-    FNextY := LeftY;
 
     { ---- Tab: AI (endpoint / presets / live test) ----------------------
       Fix 4: the former 'AI ENDPOINT' + 'LIVE TEST' sections moved off the
@@ -1491,6 +1436,73 @@ begin
     FStatusLabel.WordWrap := True;
     FStatusLabel.Height := 52;
     FNextY := FNextY + 40;
+
+    { Right-hand AI TOOLS & PERMISSIONS column (same mechanics as the Mesh
+      tab's 3D ROTATION column): the row cursor is saved, rewound to the
+      tab's top and restored afterwards. Width 360 (610..970) leaves the
+      50-px gutter to the 1000-px panel edge. The checkboxes gate the
+      AI-triggerable tools on the avatar; every change persists through
+      ai.ini [Tools] and re-applies onto GChaos (which also refreshes the
+      client's system-prompt tool hints). }
+    LeftY := FNextY;
+    FNextY := 12;
+    AddLabelAt('-- AI TOOLS & PERMISSIONS --', 610, 360);
+    FNextY := FNextY + 24;
+    FAllowTsfCheck := TCheckBox.Create(Self);
+    FAllowTsfCheck.Parent := FCurrentTab;
+    FAllowTsfCheck.Position.X := 610;
+    FAllowTsfCheck.Position.Y := FNextY;
+    FAllowTsfCheck.Width := 360;
+    FAllowTsfCheck.Text := 'Allow TinySoundFont (SoundFont MIDI)';
+    FAllowTsfCheck.IsChecked := True;
+    FAllowTsfCheck.OnChange := OnAllowTsfToggle;
+    FNextY := FNextY + 30;
+
+
+    {   - SF2 picker right under the TinySoundFont permission: Load SF2...
+      opens the .sf2 file dialog (filter SoundFonts (*.sf2), EXE folder
+      preselected), the label beside shows the active font file. The pick
+      persists as ai.ini [Tools] SoundFontPath and goes live on the avatar
+      immediately; the startup load resolves it with the 8bitsf.SF2 EXE
+      fallback (see LoadAiSettings / ResolveSf2Path). }
+    FLoadSf2Btn := TButton.Create(Self);
+    FLoadSf2Btn.Parent := FCurrentTab;
+    FLoadSf2Btn.Position.X := 610;
+    FLoadSf2Btn.Position.Y := FNextY;
+    FLoadSf2Btn.Width := 110;
+    FLoadSf2Btn.Text := 'Load SF2...';
+    FLoadSf2Btn.OnClick := OnLoadSf2Click;
+    FSf2Lbl := AddLabelAt('SF2: 8bitsf.SF2', 726, 244);
+    FNextY := FNextY + 34;
+    FAllowSedaiCheck := TCheckBox.Create(Self);
+    FAllowSedaiCheck.Parent := FCurrentTab;
+    FAllowSedaiCheck.Position.X := 610;
+    FAllowSedaiCheck.Position.Y := FNextY;
+    FAllowSedaiCheck.Width := 360;
+    FAllowSedaiCheck.Text := 'Allow SedaiAudio (Synthesizer)';
+    FAllowSedaiCheck.IsChecked := True;
+    FAllowSedaiCheck.OnChange := OnAllowSedaiToggle;
+    FNextY := FNextY + 30;
+    FAllowMrxCheck := TCheckBox.Create(Self);
+    FAllowMrxCheck.Parent := FCurrentTab;
+    FAllowMrxCheck.Position.X := 610;
+    FAllowMrxCheck.Position.Y := FNextY;
+    FAllowMrxCheck.Width := 360;
+    FAllowMrxCheck.Text := 'Allow MediaRevolutionX Control (UDP Player)';
+    FAllowMrxCheck.IsChecked := True;
+    FAllowMrxCheck.OnChange := OnAllowMrxToggle;
+    FNextY := FNextY + 30;
+    FAllowOpenRGBCheck := TCheckBox.Create(Self);
+    FAllowOpenRGBCheck.Parent := FCurrentTab;
+    FAllowOpenRGBCheck.Position.X := 610;
+    FAllowOpenRGBCheck.Position.Y := FNextY;
+    FAllowOpenRGBCheck.Width := 360;
+    FAllowOpenRGBCheck.Text := 'Allow OpenRGB (PC RGB Lighting)';
+    FAllowOpenRGBCheck.IsChecked := True;
+    FAllowOpenRGBCheck.OnChange := OnAllowOpenRGBToggle;
+    FNextY := FNextY + 30;
+    { Back into the left column's flow for whatever follows. }
+    FNextY := LeftY;
 
     { ---- Webcam section -----------------------------------------------------
       Local face tracking + auto glance, all on the avatar's zero-dependency
@@ -1758,6 +1770,7 @@ begin
   FreeAndNil(FInnerPartLabels);
   FreeAndNil(FInnerPartColorBoxes);
 end;
+
 
 procedure TForm2.SaveSettingsIfBuilt;
 begin
@@ -3034,21 +3047,7 @@ end;
 
 procedure TForm2.OnFormHide(Sender: TObject);
 begin
-  { Drag mode intentionally survives hiding: it is part of the placement
-    presets and the tray menu can restore click-through while the panel
-    is closed. Kept as the OnFormHide hook so the intent stays explicit
-    where the close path cascades into it through caHide. }
-  { AI settings safety net: FormClose cascades into this hook through
-    caHide, so persisting here covers BOTH close paths (X button, tray
-    'close panel') plus every programmatic Hide - Base URL / Model /
-    API Key / System Prompt always land in ai.ini. Guarded against the
-    tab not being built (no combos = no settings worth saving). }
-  if FVoskCombo <> nil then
     SaveAiSettings;
-  { Head preset safety net on the same close paths: the per-change saves
-    in the visual handlers cover single tweaks, this closing write
-    catches everything else (mesh switches, placements) while the
-    avatar still exists. Without a loaded mesh the save stays a no-op. }
   SaveHeadPresetLive;
 end;
 
@@ -3581,6 +3580,11 @@ begin
         FAllowMrxCheck.IsChecked := B;
       if Assigned(GChaos) then
         GChaos.AllowMrxControl := B;
+      B := Ini.ReadBool('Tools', 'AllowOpenRGB', True);
+      if FAllowOpenRGBCheck <> nil then
+        FAllowOpenRGBCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.AllowOpenRGB := B;
       { '\n' -> real line break: the INI stores the prompt with escaped
         breaks (see SaveAiSettings) so a multi-line prompt round-trips.
         An ACTIVE preset with a persona of its own wins over the global
@@ -3629,6 +3633,8 @@ procedure TForm2.SaveAiSettings;
 var
   Ini: TMemIniFile;
 begin
+if not visible then Exit;
+
   { GUARD: never write ai.ini while LoadAiSettings is pushing values into
     the controls - the intermediate control state would hit the file. }
   if FLoadingAiSettings then
@@ -3719,6 +3725,12 @@ begin
       Ini.WriteBool('Tools', 'AllowMrxControl', GChaos.AllowMrxControl)
     else
       Ini.WriteBool('Tools', 'AllowMrxControl', True);
+    if FAllowOpenRGBCheck <> nil then
+      Ini.WriteBool('Tools', 'AllowOpenRGB', FAllowOpenRGBCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Tools', 'AllowOpenRGB', GChaos.AllowOpenRGB)
+    else
+      Ini.WriteBool('Tools', 'AllowOpenRGB', True);
     if FSystemPromptEdit <> nil then
       { TMemo keeps real line breaks; TMemIniFile.WriteString would put RAW
         CR/LF into the .ini and corrupt the file on the next read. Escape
@@ -3827,6 +3839,7 @@ begin
   GChaos.AllowTinySoundFont := (FAllowTsfCheck <> nil) and FAllowTsfCheck.IsChecked;
   GChaos.AllowSedaiAudio := (FAllowSedaiCheck <> nil) and FAllowSedaiCheck.IsChecked;
   GChaos.AllowMrxControl := (FAllowMrxCheck <> nil) and FAllowMrxCheck.IsChecked;
+  GChaos.AllowOpenRGB := (FAllowOpenRGBCheck <> nil) and FAllowOpenRGBCheck.IsChecked;
   GChaos.EnsureAIClient('', '', '', '');
   {   - SF2 SoundFont pick onto the avatar: the property setter forwards it
     to the live pipeline's LoadSoundfont and SetupVoicePipeline re-applies
@@ -3948,6 +3961,19 @@ begin
   begin
     GChaos.AllowMrxControl := FAllowMrxCheck.IsChecked;
     GChaos.EnsureAIClient('', '', '', '');
+  end;
+end;
+
+procedure TForm2.OnAllowOpenRGBToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+  begin
+    GChaos.AllowOpenRGB := FAllowOpenRGBCheck.IsChecked;
+    ApplyAiSettingsToChaos;
   end;
 end;
 

@@ -17,7 +17,8 @@ uses
   Yutani.AI.Client in 'Yutani.AI.Client.pas',
   uSidebar in 'uSidebar.pas',
   Yutani.Webcam in 'Yutani.Webcam.pas',
-  Yutani.SystemSenses in 'Yutani.SystemSenses.pas';
+  Yutani.SystemSenses in 'Yutani.SystemSenses.pas',
+  OpenRGB.Client in 'OpenRGB.Client.pas';
 
 {$R *.res}
 

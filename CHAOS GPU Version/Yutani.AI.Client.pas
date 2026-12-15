@@ -88,6 +88,7 @@ type
     FAllowMrxControl: Boolean;
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
+    FAllowOpenRGB: Boolean;
     {    pending screenshot for the NEXT request: when set, the
       worker builds the user turn as an OpenAI-compatible MULTIMODAL
       content array (text part + image_url part) instead of a plain
@@ -105,6 +106,7 @@ type
     procedure SetAllowMrxControl(const AValue: Boolean);
     procedure SetAllowSedaiAudio(const AValue: Boolean);
     procedure SetAllowTinySoundFont(const AValue: Boolean);
+    procedure SetAllowOpenRGB(const AValue: Boolean);
     { Base system prompt plus a usage hint per ENABLED tool (caller holds
       FLock). }
     function EffectiveSystemPromptLocked: string;
@@ -215,6 +217,7 @@ type
     property AllowMrxControl: Boolean read FAllowMrxControl write SetAllowMrxControl;
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write SetAllowSedaiAudio;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write SetAllowTinySoundFont;
+    property AllowOpenRGB: Boolean read FAllowOpenRGB write SetAllowOpenRGB;
     property MaxHistoryMessages: Integer read FMaxHistoryMessages write FMaxHistoryMessages;
 
     { ----  - preset state (thread-safe reads for the panel) ---------- }
@@ -265,10 +268,15 @@ const
     matching permission flag is on (EffectiveSystemPromptLocked); they
     mirror the avatar-side tag dispatch: mrx = MediaRevolutionX UDP remote
     control, the synth kinds = SedaiAudio synthesizer, sf2 = SoundFont MIDI
-    through tinysoundfont. }
+    through tinysoundfont, openrgb = OpenRGB PC RGB lighting. }
   MRX_TOOL_HINT = 'You can remote-control the local MRX media player with [mrx:command] tags: ' + '[mrx:MRPLAY], [mrx:MRSTOP], [mrx:MRBACKWARD], [mrx:MRFORWARD], [mrx:MRFULLSCREEN], ' + '[mrx:MRSETVOL<0..100>] (e.g. [mrx:MRSETVOL40]), and [mrx:MRSEARCH<title>] to search a title. ';
   SYNTH_TOOL_HINT = 'You can play synthesizer sounds, melodies and effects with [synth:kind] tags: ' + '[synth:beep], [synth:bell], [synth:epiano], [synth:supersaw], [synth:pluck], ' + '[synth:midi:<0..127>] (60 = middle C). ';
   SF2_TOOL_HINT = 'You can play SoundFont MIDI instrument sounds with [synth:sf2]. ';
+  OPENRGB_TOOL_HINT = 'You can control the user''s PC RGB lighting (OpenRGB) with [openrgb:command] tags: ' +
+    '[openrgb:color:<hex>] (e.g. [openrgb:color:FF0000] or [openrgb:color:00E5FF]), ' +
+    '[openrgb:mood] (sync RGB lights to your current mood/emotion color), ' +
+    '[openrgb:mode:<name>] (e.g. [openrgb:mode:Direct] or [openrgb:mode:Breathing]), ' +
+    '[openrgb:off] to turn LEDs off. ';
   { Mandatory opening gesture tags (parsed first, fired as the gesture event). }
   ALLOWED_TAGS: array[0..5] of string = ('neutral', 'nod', 'shake', 'tilt', 'think', 'alert');
   {  - optional control tags the parser strips from the text and fires
@@ -278,7 +286,7 @@ const
     'synth:beep', 'synth:midi:60') and the avatar-side dispatcher
     interprets it - the client never needs the MRX protocol or the synth
     kinds, it only fires the tag. }
-  CONTROL_TAGS: array[0..14] of string = ('look_left', 'look_right', 'look_up', 'look_down', 'look_user', 'despawn', 'spawn', 'open_controls', 'close', 'confirm_yes', 'confirm_no', 'open_app', 'click', 'mrx', 'synth');
+  CONTROL_TAGS: array[0..15] of string = ('look_left', 'look_right', 'look_up', 'look_down', 'look_user', 'despawn', 'spawn', 'open_controls', 'close', 'confirm_yes', 'confirm_no', 'open_app', 'click', 'mrx', 'synth', 'openrgb');
   { ----  - provider presets + automatic 429 failover ----------------
     FAILOVER_COOLDOWN_SEC: how long a preset stays parked after a quota /
     rate-limit rejection before it becomes a failover candidate again
@@ -486,6 +494,7 @@ begin
   FAllowMrxControl := True;
   FAllowSedaiAudio := True;
   FAllowTinySoundFont := True;
+  FAllowOpenRGB := True;
 end;
 
 destructor TYutaniAIClient.Destroy;
@@ -1333,6 +1342,16 @@ begin
   end;
 end;
 
+procedure TYutaniAIClient.SetAllowOpenRGB(const AValue: Boolean);
+begin
+  TMonitor.Enter(FLock);
+  try
+    FAllowOpenRGB := AValue;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
 function TYutaniAIClient.EffectiveSystemPromptLocked: string;
 begin
   { Caller holds FLock. The Pos guards keep a base prompt that already
@@ -1344,6 +1363,8 @@ begin
     Result := Result + ' ' + SYNTH_TOOL_HINT;
   if FAllowTinySoundFont and (Pos('[synth:sf2]', Result) = 0) then
     Result := Result + ' ' + SF2_TOOL_HINT;
+  if FAllowOpenRGB and (Pos('[openrgb:', Result) = 0) then
+    Result := Result + ' ' + OPENRGB_TOOL_HINT;
 end;
 
 function TYutaniAIClient.IsConfigured: Boolean;

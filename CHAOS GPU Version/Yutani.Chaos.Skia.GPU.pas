@@ -49,7 +49,8 @@ uses
   uSkiaCustomThreadedBase, Yutani.MeshLoader
   {$IFDEF MSWINDOWS}
   , uSkiaAliveHighlighter, Yutani.PhotoTo3D, Yutani.AI.Client,
-  Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam
+  Yutani.Audio.Pipeline, Yutani.GPUInfo, Yutani.SystemSenses, Yutani.Webcam,
+  OpenRGB.Client
   {$ELSE}
   , Posix.Dlfcn
   {$ENDIF};
@@ -1159,11 +1160,13 @@ type
       fully functional - the guard only fences the LLM chat path. }
     FAiEnabled: Boolean;
     { Tool permission gates (default True) for the AI-triggerable player /
-      synth tools; the panel's checkboxes write these and EnsureAIClient
-      forwards them into the client's system-prompt tool hints. }
+      synth / RGB-lighting tools; the panel's checkboxes write these and
+      EnsureAIClient forwards them into the client's system-prompt tool
+      hints. }
     FAllowMrxControl: Boolean;
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
+    FAllowOpenRGB: Boolean;
     {   - configured .sf2 SoundFont behind the [synth:sf2] tags (ai.ini
       [Tools] SoundFontPath, set by the panel's Load SF2 button / the
       startup load): stored here so the pick survives pipeline rebuilds -
@@ -1759,6 +1762,18 @@ type
 {$IFDEF MSWINDOWS}
     procedure HandleSynthCommandTag(const AArg: string);
 {$ENDIF}
+    {   - dispatcher for the [openrgb:*] RGB lighting family (OpenRGB SDK
+      client over local TCP, see OpenRGB.Client): color:<RRGGBB>, mood,
+      mode:<name> and off. The client is synchronous and blocking, so the
+      connection + command sequence runs inside TTask.Run with a
+      short-lived client instance per command (WaitForAck off, 800 ms
+      timeout) - the UI / render thread never stalls when OpenRGB is not
+      running, server restarts never leave a stale socket and every
+      failure logs silently instead of crashing or showing a dialog.
+      Called from HandleAICommandTag only. }
+{$IFDEF MSWINDOWS}
+    procedure HandleOpenRGBCommandTag(const AArg: string);
+{$ENDIF}
     {   - stores the .sf2 SoundFont pick and forwards it to the live
       pipeline's LoadSoundfont (thread-safe; falls back to 8bitsf.SF2 beside
       the EXE when the path is invalid); a later pipeline build re-applies
@@ -1865,12 +1880,14 @@ type
     property AiEnabled: Boolean read FAiEnabled write FAiEnabled default True;
     { Tool permission gates (default True): [mrx:*] tags and the 'mrx ...'
       direct trigger need AllowMrxControl; [synth:*] kinds other than sf2
-      need AllowSedaiAudio; [synth:sf2] needs AllowTinySoundFont. A
-      disabled tool logs and drops the command, and the client's system
-      prompt teaches a tool's tags only while it is allowed. }
+      need AllowSedaiAudio; [synth:sf2] needs AllowTinySoundFont; [openrgb:*]
+      tags need AllowOpenRGB. A disabled tool logs and drops the command,
+      and the client's system prompt teaches a tool's tags only while it is
+      allowed. }
     property AllowMrxControl: Boolean read FAllowMrxControl write FAllowMrxControl default True;
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write FAllowSedaiAudio default True;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write FAllowTinySoundFont default True;
+    property AllowOpenRGB: Boolean read FAllowOpenRGB write FAllowOpenRGB default True;
 {$IFDEF MSWINDOWS}
     {   - the .sf2 SoundFont behind the [synth:sf2] tags (see FSynthSoundFontPath
       above): writes forward to the live pipeline's LoadSoundfont immediately;
@@ -3289,6 +3306,7 @@ begin
   FAllowMrxControl := True;
   FAllowSedaiAudio := True;
   FAllowTinySoundFont := True;
+  FAllowOpenRGB := True;
   FRimLightStrength := 1.0;
   FHoloAlpha := 0.85;
   FJitterAmount := 0.4;
@@ -3648,6 +3666,7 @@ begin
   FAIClient.AllowMrxControl := FAllowMrxControl;
   FAIClient.AllowSedaiAudio := FAllowSedaiAudio;
   FAIClient.AllowTinySoundFont := FAllowTinySoundFont;
+  FAIClient.AllowOpenRGB := FAllowOpenRGB;
   { (Re)wire the events: assignments are idempotent, and a client recreated
     after a shutdown needs them again. }
   FAIClient.OnThinking := HandleAIThinking;
@@ -5418,6 +5437,15 @@ begin
     HandleSynthCommandTag(Arg);
     Exit;
   end;
+  {   - OpenRGB PC RGB lighting: [openrgb:<command>] - color:<RRGGBB>,
+    mood, mode:<name> and off ride into HandleOpenRGBCommandTag, which
+    pushes the blocking TCP work onto a background task and keeps the
+    main thread responsive. }
+  if LowTag = 'openrgb' then
+  begin
+    HandleOpenRGBCommandTag(Arg);
+    Exit;
+  end;
   AppendDebugLog('Unknown AI command tag: "' + ATag + '"');
 end;
 {$ENDIF}
@@ -5549,6 +5577,141 @@ begin
   end
   else
     AppendDebugLog('Unknown synth kind: "' + AArg + '"');
+end;
+{$ENDIF}
+
+{$IFDEF MSWINDOWS}
+procedure TSkChaos.HandleOpenRGBCommandTag(const AArg: string);
+var
+  ColonPos, Rgb: Integer;
+  Cmd, Sub, Hex: string;
+  Emotion: TEmotionMode;
+  Accent: TAlphaColor;
+begin
+  {   - [openrgb:<command>] dispatcher (Arg already split + lower-cased by
+    HandleAICommandTag): 'color:<RRGGBB>' (optional '#' prefix), 'mood'
+    (EmotionMode -> a fixed color per mood, emNeutral follows the accent
+    color), 'mode:<name>' (hardware mode activation) and 'off' (every LED
+    black). The OpenRGB client speaks a SYNCHRONOUS blocking TCP protocol
+    (127.0.0.1:6742), so the whole connect + command sequence runs inside
+    TTask.Run: the main thread only logs and returns, and a missing /
+    closed OpenRGB server costs nothing but a short background timeout -
+    never a stalled UI or render thread, never a crash or error dialog.
+    A short-lived client instance per command keeps the code stale-socket
+    free: a server restart is simply reconnected by the next command.
+    Everything the task touches is either a captured copy (the Emotion /
+    Accent snapshots below, taken on the main thread before the task
+    starts) or thread-safe (AppendDebugLog locks). }
+  if not FAllowOpenRGB then
+  begin
+    AppendDebugLog('openrgb command ignored (OpenRGB control disabled): "' + AArg + '"');
+    Exit;
+  end;
+  ColonPos := Pos(':', AArg);
+  if ColonPos > 0 then
+  begin
+    Cmd := Copy(AArg, 1, ColonPos - 1);
+    Sub := Copy(AArg, ColonPos + 1, MaxInt);
+  end
+  else
+  begin
+    Cmd := AArg;
+    Sub := '';
+  end;
+  { Mood snapshots BEFORE the task starts: reading the render-thread
+    fields inside a worker closure would race, and a plain copy is
+    exactly what a mood color needs. }
+  Emotion := FEmotionMode;
+  Accent := FAccentColor;
+  AppendDebugLog('AI command: openrgb "' + AArg + '"');
+  TTask.Run(
+    procedure
+    var
+      Client: TOpenRGBClient;
+      Dev: TOpenRGBDevice;
+      Mode: TOpenRGBMode;
+      MoodColor: TOpenRGBColor;
+      R, G, B: Byte;
+      I: Integer;
+    begin
+      Client := TOpenRGBClient.Create(nil);
+      try
+        { Fire-and-forget updates: skipping the protocol 6+ ACK wait keeps
+          every device update snappy, and the 800 ms timeout bounds the
+          whole task while the server is down. }
+        Client.WaitForAck := False;
+        Client.TimeoutMs := 800;
+        try
+          Client.Connect('127.0.0.1', 6742);
+          if Client.GetAllDevices > 0 then
+            for I := 0 to Client.Devices.Count - 1 do
+            begin
+              Dev := Client.Devices[I];
+              if Cmd = 'color' then
+              begin
+                { '#RRGGBB' / 'RRGGBB': parse and push the same color to
+                  every LED. Devices that name their custom mode 'Direct'
+                  get it activated, everything else takes the generic
+                  SETCUSTOMMODE packet - both enable per-LED colors. A
+                  malformed hex logs and skips the device. }
+                Hex := StringReplace(Sub, '#', '', [rfReplaceAll]);
+                if (Length(Hex) = 6) and TryStrToInt('$' + Hex, Rgb) then
+                begin
+                  Mode := Dev.FindMode('Direct');
+                  if Mode <> nil then
+                    Client.ActivateMode(Dev, Mode.Index)
+                  else
+                    Client.SetCustomMode(Dev);
+                  R := Byte((Rgb shr 16) and $FF);
+                  G := Byte((Rgb shr 8) and $FF);
+                  B := Byte(Rgb and $FF);
+                  Client.SetDeviceColor(Dev, TOpenRGBColor.Create(R, G, B));
+                end
+                else
+                  AppendDebugLog('OpenRGB: malformed color "' + Sub + '" - skipped');
+              end
+              else if Cmd = 'mood' then
+              begin
+                case Emotion of
+                  emAlert: MoodColor := TOpenRGBColor.Create(255, 0, 0);
+                  emHappy: MoodColor := TOpenRGBColor.Create(0, 255, 0);
+                  emThinking: MoodColor := TOpenRGBColor.Create(128, 0, 255);
+                else
+                  MoodColor := TOpenRGBColor.FromAlphaColor(Accent);
+                end;
+                Mode := Dev.FindMode('Direct');
+                if Mode <> nil then
+                  Client.ActivateMode(Dev, Mode.Index)
+                else
+                  Client.SetCustomMode(Dev);
+                Client.SetDeviceColor(Dev, MoodColor);
+              end
+              else if Cmd = 'mode' then
+              begin
+                { Hardware mode activation by name: the device's own mode
+                  list is the truth - a missing name logs and skips this
+                  device while the others still update. }
+                Mode := Dev.FindMode(Sub);
+                if Mode <> nil then
+                  Client.ActivateMode(Dev, Mode.Index)
+                else
+                  AppendDebugLog('OpenRGB: device "' + Dev.Name + '" has no mode "' + Sub + '"');
+              end
+              else if Cmd = 'off' then
+                Client.SetDeviceColor(Dev, TOpenRGBColor.Create(0, 0, 0));
+            end;
+        except
+          { Silent inside the task: an unreachable server, a timeout or a
+            protocol hiccup only lands in the debug log (the client's
+            exception messages already carry the connect details), the
+            avatar keeps talking. }
+          on E: Exception do
+            AppendDebugLog('OpenRGB: ' + E.Message);
+        end;
+      finally
+        Client.Free;
+      end;
+    end);
 end;
 {$ENDIF}
 

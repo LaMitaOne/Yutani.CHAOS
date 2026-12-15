@@ -152,6 +152,7 @@
         <DCCReference Include="uSidebar.pas"/>
         <DCCReference Include="Yutani.Webcam.pas"/>
         <DCCReference Include="Yutani.SystemSenses.pas"/>
+        <DCCReference Include="OpenRGB.Client.pas"/>
         <BuildConfiguration Include="Base">
             <Key>Base</Key>
         </BuildConfiguration>
