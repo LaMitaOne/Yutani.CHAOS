@@ -1,6 +1,6 @@
-﻿unit Yutani.Chaos.Skia.GPU;
+unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
- *  Yutani C.H.A.O.S. Skia GPU v0.53 - Holographic AI Desktop Overlay
+ *  Yutani C.H.A.O.S. Skia GPU v0.54 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
  *  Module : Yutani.Chaos.Skia.GPU
  *  Type   : GPU-Accelerated Holographic AI Interface & Desktop Canvas
@@ -1167,6 +1167,13 @@ type
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
     FAllowOpenRGB: Boolean;
+    {   - local in-process Llama backend picks (ai.ini [AI] LlamaUseGPU /
+      LlamaThreads, defaults True / 4): stored here so the panel and the
+      AI client share one truth across client (re)creations -
+      EnsureAIClient forwards both onto every TYutaniAIClient it touches,
+      and the client reloads its GGUF model when a value changed. }
+    FLlamaUseGPU: Boolean;
+    FLlamaThreads: Integer;
     {   - configured .sf2 SoundFont behind the [synth:sf2] tags (ai.ini
       [Tools] SoundFontPath, set by the panel's Load SF2 button / the
       startup load): stored here so the pick survives pipeline rebuilds -
@@ -1888,6 +1895,12 @@ type
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write FAllowSedaiAudio default True;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write FAllowTinySoundFont default True;
     property AllowOpenRGB: Boolean read FAllowOpenRGB write FAllowOpenRGB default True;
+    {   - local in-process Llama backend picks (see FLlamaUseGPU): stored
+      values the panel persists in ai.ini [AI]; EnsureAIClient forwards
+      them onto the AI client so the local://llama path loads its GGUF
+      model with these settings. }
+    property LlamaUseGPU: Boolean read FLlamaUseGPU write FLlamaUseGPU default True;
+    property LlamaThreads: Integer read FLlamaThreads write FLlamaThreads default 4;
 {$IFDEF MSWINDOWS}
     {   - the .sf2 SoundFont behind the [synth:sf2] tags (see FSynthSoundFontPath
       above): writes forward to the live pipeline's LoadSoundfont immediately;
@@ -3307,6 +3320,10 @@ begin
   FAllowSedaiAudio := True;
   FAllowTinySoundFont := True;
   FAllowOpenRGB := True;
+  { Local in-process Llama backend defaults (see the field block): GPU
+    offload on, 4 CPU threads - TYutaniLlama's own constructor defaults. }
+  FLlamaUseGPU := True;
+  FLlamaThreads := 4;
   FRimLightStrength := 1.0;
   FHoloAlpha := 0.85;
   FJitterAmount := 0.4;
@@ -3667,6 +3684,13 @@ begin
   FAIClient.AllowSedaiAudio := FAllowSedaiAudio;
   FAIClient.AllowTinySoundFont := FAllowTinySoundFont;
   FAIClient.AllowOpenRGB := FAllowOpenRGB;
+  { Local in-process GGUF backend picks onto the client: forwarded on
+    EVERY call (also with EnsureAIClient('', '', '', '')), so a fresh or
+    recreated client always carries the panel's stored GPU / thread
+    settings for the local://llama path - the selective endpoint updates
+    above never touch them. }
+  FAIClient.LlamaUseGPU := FLlamaUseGPU;
+  FAIClient.LlamaThreads := FLlamaThreads;
   { (Re)wire the events: assignments are idempotent, and a client recreated
     after a shutdown needs them again. }
   FAIClient.OnThinking := HandleAIThinking;

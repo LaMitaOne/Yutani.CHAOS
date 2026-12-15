@@ -1,4 +1,4 @@
-﻿unit uControls;
+unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -222,6 +222,16 @@ type
     FBaseUrlEdit: TEdit;
     FModelEdit: TEdit;
     FApiKeyEdit: TEdit;
+    { ---- Local Llama (in-process GGUF) controls -------------------------
+      Browse .gguf... picks a model file and switches the endpoint to the
+      built-in local://llama backend (BaseURL edit + model edit + persist
+      in one click); the checkbox / spin carry the GPU offload and CPU
+      thread picks for that backend. All three persist in ai.ini [AI]
+      (LlamaUseGPU / LlamaThreads) and go live through
+      ApplyAiSettingsToChaos / GChaos.LlamaUseGPU / GChaos.LlamaThreads. }
+    FBrowseGgufBtn: TButton;
+    FLlamaGpuCheck: TCheckBox;
+    FLlamaThreadsSpin: TSpinBox;
     { ----   - AI provider presets + auto failover --------------------
       Combo over the ai.ini [Preset_x] ring; Save / New / Delete manage the
       entries through the client's preset API; the checkbox toggles the
@@ -351,6 +361,13 @@ type
       8bitsf.SF2 EXE fallback. }
     procedure OnLoadSf2Click(Sender: TObject);
     function ResolveSf2Path(const AStored: string): string;
+    {   - Local Llama (in-process GGUF) controls: the Browse .gguf...
+      dialog handler (switches the endpoint to local://llama, fills the
+      model edit with the picked file and persists + pushes everything
+      through OnAiSettingChange) and the GPU / threads change handler
+      (guard-aware persist + apply, like the other AI controls). }
+    procedure OnBrowseGgufClick(Sender: TObject);
+    procedure OnLlamaSettingChange(Sender: TObject);
     {   - LLM master switch: pushes GChaos.AiEnabled and persists
       through the shared AI-settings save path (guard-aware). }
     procedure OnAiEnableToggle(Sender: TObject);
@@ -1373,11 +1390,51 @@ begin
     FModelEdit.Parent := FCurrentTab;
     FModelEdit.Position.X := CTRL_X;
     FModelEdit.Position.Y := FNextY;
-    FModelEdit.Width := CTRL_W;
+    { Shrunk by the Browse button's room: a local .gguf model path is much
+      longer than a REST model id, but the full path fits after the pick
+      (and the Browse .gguf... button beside keeps it one click away). }
+    FModelEdit.Width := CTRL_W - 110;
     FModelEdit.OnChange := OnAiSettingChange;
     FModelEdit.OnTyping := OnAiSettingChange;
     FModelEdit.OnExit := OnAiSettingChange;
     FModelEdit.OnKeyUp := OnAiKeyUp;
+    {   - Browse .gguf... on the model row: opens the GGUF file dialog,
+      and a pick switches the endpoint to the built-in in-process Llama
+      backend ('local://llama') + fills the model edit with the picked
+      file, persisted and pushed live through OnAiSettingChange. }
+    FBrowseGgufBtn := TButton.Create(Self);
+    FBrowseGgufBtn.Parent := FCurrentTab;
+    FBrowseGgufBtn.Position.X := CTRL_X + CTRL_W - 100;
+    FBrowseGgufBtn.Position.Y := FNextY;
+    FBrowseGgufBtn.Width := 100;
+    FBrowseGgufBtn.Text := 'Browse .gguf...';
+    FBrowseGgufBtn.OnClick := OnBrowseGgufClick;
+    FNextY := FNextY + 34;
+    {   - Local Llama (in-process GGUF) backend row: GPU offload (Vulkan /
+      CUDA when a backend DLL is present, CPU fallback otherwise) and CPU
+      threads for the local://llama path. Persisted in ai.ini [AI]
+      LlamaUseGPU / LlamaThreads (defaults True / 4); ApplyAiSettingsToChaos
+      forwards both onto the avatar's AI client, and a changed value
+      reloads the local model on the next ask. }
+    FLlamaGpuCheck := TCheckBox.Create(Self);
+    FLlamaGpuCheck.Parent := FCurrentTab;
+    FLlamaGpuCheck.Position.X := CTRL_X;
+    FLlamaGpuCheck.Position.Y := FNextY;
+    FLlamaGpuCheck.Width := 220;
+    FLlamaGpuCheck.Text := 'Local Llama GPU (Vulkan)';
+    FLlamaGpuCheck.IsChecked := True;
+    FLlamaGpuCheck.OnChange := OnLlamaSettingChange;
+    AddLabelAt('Threads', CTRL_X + 230, 60);
+    FLlamaThreadsSpin := TSpinBox.Create(Self);
+    FLlamaThreadsSpin.Parent := FCurrentTab;
+    FLlamaThreadsSpin.Position.X := CTRL_X + 290;
+    FLlamaThreadsSpin.Position.Y := FNextY;
+    FLlamaThreadsSpin.Width := 70;
+    FLlamaThreadsSpin.Min := 1;
+    FLlamaThreadsSpin.Max := 32;
+    FLlamaThreadsSpin.Value := 4;
+    FLlamaThreadsSpin.CanFocus := True;
+    FLlamaThreadsSpin.OnChange := OnLlamaSettingChange;
     FNextY := FNextY + 34;
     AddLabel('API Key (optional):');
     FApiKeyEdit := TEdit.Create(Self);
@@ -3538,6 +3595,22 @@ begin
         if Assigned(GChaos) then
           GChaos.AiEnabled := FAiEnableCheck.IsChecked;
       end;
+      {   - Local Llama (in-process GGUF) backend picks: GPU offload +
+        CPU threads for the local://llama path (older ai.ini files without
+        the keys keep the defaults True / 4). The checkboxes / spin fill
+        under the guard, and the values land on the avatar right here -
+        EnsureAIClient forwards them onto the AI client, so the next local
+        ask already loads the model with these settings. }
+      B := Ini.ReadBool('AI', 'LlamaUseGPU', True);
+      if FLlamaGpuCheck <> nil then
+        FLlamaGpuCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.LlamaUseGPU := B;
+      I := Ini.ReadInteger('AI', 'LlamaThreads', 4);
+      if FLlamaThreadsSpin <> nil then
+        FLlamaThreadsSpin.Value := I;
+      if Assigned(GChaos) then
+        GChaos.LlamaThreads := I;
       {   - webcam section (face follow / auto glance): the checkboxes + the
         interval spin mirror ai.ini [Webcam]; the GUARD keeps this fill from
         firing the toggle handlers (they would stop/start the camera while
@@ -3666,6 +3739,21 @@ if not visible then Exit;
       Ini.WriteBool('AI', 'Enabled', FAiEnableCheck.IsChecked)
     else if Assigned(GChaos) then
       Ini.WriteBool('AI', 'Enabled', GChaos.AiEnabled);
+    {   - Local Llama (in-process GGUF) backend picks: a missing control
+      (panel not built yet) falls back to the avatar's live value / the
+      defaults so a rebuild can never lose the settings. }
+    if FLlamaGpuCheck <> nil then
+      Ini.WriteBool('AI', 'LlamaUseGPU', FLlamaGpuCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('AI', 'LlamaUseGPU', GChaos.LlamaUseGPU)
+    else
+      Ini.WriteBool('AI', 'LlamaUseGPU', True);
+    if FLlamaThreadsSpin <> nil then
+      Ini.WriteInteger('AI', 'LlamaThreads', Round(FLlamaThreadsSpin.Value))
+    else if Assigned(GChaos) then
+      Ini.WriteInteger('AI', 'LlamaThreads', GChaos.LlamaThreads)
+    else
+      Ini.WriteInteger('AI', 'LlamaThreads', 4);
 
     {   - webcam section: face follow flag, auto glance flag + its
       interval (seconds, 15..300, default 60). A missing control (panel
@@ -3760,6 +3848,15 @@ procedure TForm2.ApplyAiSettingsToChaos;
 begin
   if not Assigned(GChaos) then
     Exit;
+  {   - Local Llama (in-process GGUF) backend picks onto the avatar FIRST:
+    EnsureAIClient below forwards them into the client (fresh or already
+    existing), so a local://llama endpoint always loads its GGUF model
+    with the panel's GPU / thread settings. }
+  GChaos.LlamaUseGPU := (FLlamaGpuCheck = nil) or FLlamaGpuCheck.IsChecked;
+  if FLlamaThreadsSpin <> nil then
+    GChaos.LlamaThreads := Round(FLlamaThreadsSpin.Value)
+  else
+    GChaos.LlamaThreads := 4;
   { AI client on demand - INDEPENDENT of both voice toggles: text chat works
     with the whole audio stack off. }
   GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
@@ -3923,6 +4020,44 @@ begin
   finally
     Dlg.Free;
   end;
+end;
+
+procedure TForm2.OnBrowseGgufClick(Sender: TObject);
+var
+  Dlg: TOpenDialog;
+begin
+  { Browse .gguf...: picks a local GGUF model for the built-in in-process
+    Llama backend. A pick switches the endpoint to local://llama, puts the
+    full path into the model edit and persists + pushes everything at once
+    (OnAiSettingChange -> ai.ini, live client AND the active preset ring,
+    so the pick survives restarts and preset switches). Cancel leaves
+    everything untouched. }
+  Dlg := TOpenDialog.Create(Self);
+  try
+    Dlg.Title := 'Select local GGUF model';
+    Dlg.Filter := 'GGUF Models (*.gguf)|*.gguf';
+    Dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if not Dlg.Execute then
+      Exit;
+    FBaseUrlEdit.Text := 'local://llama';
+    FModelEdit.Text := Dlg.FileName;
+    OnAiSettingChange(nil);
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnLlamaSettingChange(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle - the INI load fills the checkbox / spin
+    programmatically and must not re-save the file mid-load. }
+  if FLoadingAiSettings then
+    Exit;
+  { GPU offload / thread count for the in-process GGUF backend: persist
+    and re-apply onto the avatar - a changed value reloads the local
+    model with the new settings on the next ask. }
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
 end;
 
 procedure TForm2.OnAllowTsfToggle(Sender: TObject);

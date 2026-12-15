@@ -5,7 +5,11 @@ interface
 uses
   System.SysUtils, System.Classes, System.JSON, System.Net.HttpClient,
   System.NetConsts, System.Generics.Collections, System.Net.URLClient,
-  System.StrUtils, System.IniFiles, System.Diagnostics;
+  System.StrUtils, System.IniFiles, System.Diagnostics,
+  { In the INTERFACE uses (not implementation): the FLlama field below is
+    typed TYutaniLlama, so the unit must be visible to the class
+    declaration. }
+  Yutani.AI.Llama;
 
 type
   /// <summary>Event fired when an action tag like 'nod' or 'shake' was detected.</summary>
@@ -96,6 +100,25 @@ type
       models. Cleared after the request body was built so exactly ONE
       screenshot rides along; AskAsync's plain path never sees it. }
     FScreenshotDataUrl: string;
+    { ---- local in-process GGUF backend ('local://llama') ------------
+      FLlama owns the TYutaniLlama instance: created lazily by the ask
+      thread on the FIRST local ask and (re)created whenever the resolved
+      model path or one of the backend settings changes. FLlamaLoadedPath
+      plus the Loaded* mirrors remember the config the instance was built
+      with, so a changed path / GPU flag / thread count / context size
+      triggers exactly ONE reload instead of one per ask. FLlamaGenLock
+      serializes the local generate + (re)load section against concurrent
+      ask threads and the destructor (Cancel first, then free under the
+      same gate). }
+    FLlama: TYutaniLlama;
+    FLlamaLoadedPath: string;
+    FLlamaLoadedUseGPU: Boolean;
+    FLlamaLoadedThreads: Integer;
+    FLlamaLoadedContextSize: Integer;
+    FLlamaUseGPU: Boolean;
+    FLlamaThreads: Integer;
+    FLlamaContextSize: Integer;
+    FLlamaGenLock: TObject;
     function BuildMultimodalContent(const AUserText, ABase64ImageUrl: string): TJSONObject;
     {    setter for the SystemContext property (FLock-guarded;
       the worker thread reads the field inside BuildRequestBody under the
@@ -117,6 +140,18 @@ type
     procedure AddToHistory(const ARole, AContent: string);
     procedure TrimHistory;
     procedure ParseResponse(const AJSONText: string);
+    { Shared tail of ParseResponse WITHOUT the JSON extraction: gesture
+      tag detection, control-tag stripping / firing, history recording and
+      the spoken-response event. The local Llama path feeds its plain-text
+      reply through the SAME pipeline, so [nod] / [openrgb:...] / [synth:...]
+      behave identically no matter which backend answered. }
+    procedure HandleAssistantReply(const AContent: string);
+    { Resolves a local GGUF model value to an EXISTING file: the stored
+      value verbatim (absolute or working-directory relative), then
+      relative to the EXE folder, then inside .\models\ or .\llama\ next
+      to the EXE. '' when nothing exists - callers treat that as
+      "not configured". }
+    function ResolveLlamaModelPath(const AModel: string): string;
     procedure FireThinking;
     procedure FireActionTag(const ATag: string);
     procedure FireResponse(const ASpokenText: string);
@@ -172,8 +207,14 @@ type
     {  True when the endpoint is usable at all: a non-empty
       BaseURL and (an ApiKey OR a localhost / 127.0.0.1 endpoint - local
       Ollama never needs a key). The startup greeting and every internal
-      event gate on this instead of firing into an unconfigured void. }
+      event gate on this instead of firing into an unconfigured void.
+      A 'local://llama' BaseURL instead needs the resolved .gguf model
+      file to exist on disk. }
     function IsConfigured: Boolean;
+
+    { True when AUrl selects the built-in in-process GGUF backend instead
+      of an HTTP endpoint ('local://llama' prefix, case-insensitive). }
+    function IsLocalLlamaUrl(const AUrl: string): Boolean;
 
     { ----  provider preset API --------------------------------------
       LoadPresets reads ai.ini ([Preset_0], [Preset_1], ... plus the global
@@ -211,6 +252,16 @@ type
     property ApiKey: string read FApiKey write FApiKey;
     property Model: string read FModel write FModel;
     property SystemPrompt: string read FSystemPrompt write FSystemPrompt;
+
+    { ---- local in-process GGUF backend settings ----------------------
+      GPU offload / CPU threads / context size for TYutaniLlama. The panel
+      persists them in ai.ini [AI] and the host forwards them via
+      EnsureAIClient. They take effect when the backend is (re)loaded - a
+      changed value triggers exactly one reload on the next local ask. }
+    property LlamaUseGPU: Boolean read FLlamaUseGPU write FLlamaUseGPU;
+    property LlamaThreads: Integer read FLlamaThreads write FLlamaThreads;
+    property LlamaContextSize: Integer read FLlamaContextSize write FLlamaContextSize;
+
     { Tool permissions (default True): an enabled tool appends its tag usage
       hint to the effective system prompt; a disabled tool's hint is omitted
       so the model never learns its tags. }
@@ -395,8 +446,170 @@ var
     Result := (Pos('quota', LowBody) > 0) or (Pos('rate limit', LowBody) > 0) or (Pos('rate_limit', LowBody) > 0) or (Pos('too many requests', LowBody) > 0) or (Pos('resource_exhausted', LowBody) > 0) or (Pos('exceeded your current quota', LowBody) > 0);
   end;
 
+  { In-process local GGUF path (BaseURL 'local://llama'): resolves the
+    .gguf model file, (re)loads the TYutaniLlama backend lazily and runs
+    the generation synchronously on THIS worker thread. The plain-text
+    reply goes through HandleAssistantReply - the SAME tag parser /
+    event pipeline the HTTP JSON path uses, so [nod], [mrx:...],
+    [synth:...] and failover-adjacent plumbing all work unchanged. }
+
+  procedure ExecuteLocalLlama;
+  var
+    ResolvedPath: string;
+    FullSystemPrompt: string;
+    PromptWithHistory: string;
+    RecentTurns: string;
+    TurnLine: string;
+    Role, Content: string;
+    Reply: string;
+    NeedsReload: Boolean;
+    OldLlama, NewLlama: TYutaniLlama;
+    Msg: TJSONObject;
+    I: Integer;
+  begin
+    { ONE gate serializes the local generate + (re)load section against
+      concurrent ask threads and the client's destructor (which cancels
+      the backend first, then frees it under the same gate). }
+    TMonitor.Enter(FClient.FLlamaGenLock);
+    try
+      TMonitor.Enter(FClient.FLock);
+      try
+        ResolvedPath := FClient.ResolveLlamaModelPath(FClient.Model);
+        if ResolvedPath <> '' then
+        begin
+          { Reload only when something actually changed: a new model file,
+            a flipped GPU flag or different thread / context settings -
+            otherwise the loaded backend and its conversation-capable
+            context are reused as-is. }
+          NeedsReload := (FClient.FLlama = nil)
+            or (not SameText(FClient.FLlamaLoadedPath, ResolvedPath))
+            or (FClient.FLlamaLoadedUseGPU <> FClient.FLlamaUseGPU)
+            or (FClient.FLlamaLoadedThreads <> FClient.FLlamaThreads)
+            or (FClient.FLlamaLoadedContextSize <> FClient.FLlamaContextSize);
+          { Effective system prompt: the persona (with the enabled tools'
+            tag hints) plus the [SYSTEM_SENSES] snapshot when the host set
+            one. BuildRequestBody sends both as separate system messages;
+            the local chat template takes ONE combined prompt. }
+          FullSystemPrompt := FClient.EffectiveSystemPromptLocked;
+          if Trim(FClient.FSystemContext) <> '' then
+            FullSystemPrompt := FullSystemPrompt + ' ' + FClient.FSystemContext;
+          { Compact transcript of the recent turns (the SAME window
+            TrimHistory keeps, each side capped): the in-process backend
+            starts fresh every ask (ClearContext below), so the client's
+            own history stays the single conversation memory - provider
+            switches keep the context coherent either way. }
+          RecentTurns := '';
+          for I := 0 to FClient.FHistory.Count - 1 do
+          begin
+            if not (FClient.FHistory.Items[I] is TJSONObject) then
+              Continue;
+            Msg := TJSONObject(FClient.FHistory.Items[I]);
+            if not Msg.TryGetValue<string>('role', Role) then
+              Continue;
+            if not Msg.TryGetValue<string>('content', Content) then
+              Continue;
+            if Role = 'assistant' then
+              TurnLine := 'C.H.A.O.S.: '
+            else
+              TurnLine := 'User: ';
+            RecentTurns := RecentTurns + TurnLine + Copy(Content, 1, 300) + sLineBreak;
+          end;
+          if RecentTurns <> '' then
+            RecentTurns := 'Recent conversation (oldest first):' + sLineBreak + RecentTurns;
+          { The history entry for THIS question is recorded here -
+            BuildRequestBody (HTTP-only) would otherwise have done it,
+            and HandleAssistantReply only appends the assistant side. }
+          FClient.AddToHistory('user', FUserText);
+          FClient.TrimHistory;
+          { A text-only local model cannot see screenshots: drop a pending
+            one so it cannot ride a later HTTP request stale. }
+          FClient.FScreenshotDataUrl := '';
+          if RecentTurns <> '' then
+            PromptWithHistory := RecentTurns + 'User: ' + FUserText
+          else
+            PromptWithHistory := FUserText;
+        end;
+      finally
+        TMonitor.Exit(FClient.FLock);
+      end;
+      if ResolvedPath = '' then
+      begin
+        FClient.FireError('Local GGUF model not found: ' + FClient.Model);
+        Exit;
+      end;
+      { (Re)create the backend OUTSIDE the client lock (the model load can
+        take seconds) but inside the generation gate. The swap first makes
+        the old instance invisible (FLlama := nil under FLock), so a
+        concurrent Destroy never frees a half-swapped backend. }
+      if NeedsReload then
+      begin
+        TMonitor.Enter(FClient.FLock);
+        try
+          OldLlama := FClient.FLlama;
+          FClient.FLlama := nil;
+          FClient.FLlamaLoadedPath := '';
+        finally
+          TMonitor.Exit(FClient.FLock);
+        end;
+        if OldLlama <> nil then
+        begin
+          OldLlama.Cancel;
+          OldLlama.Free;
+        end;
+        NewLlama := TYutaniLlama.Create(ResolvedPath, FClient.FLlamaUseGPU,
+          FClient.FLlamaContextSize, FClient.FLlamaThreads);
+        TMonitor.Enter(FClient.FLock);
+        try
+          FClient.FLlama := NewLlama;
+          FClient.FLlamaLoadedPath := ResolvedPath;
+          FClient.FLlamaLoadedUseGPU := FClient.FLlamaUseGPU;
+          FClient.FLlamaLoadedThreads := FClient.FLlamaThreads;
+          FClient.FLlamaLoadedContextSize := FClient.FLlamaContextSize;
+        finally
+          TMonitor.Exit(FClient.FLock);
+        end;
+      end;
+      { The backend must be live before the prompt goes in: the wrapper
+        refuses to raise on a missing llama.dll / model and reports the
+        reason through LastError instead. }
+      if (FClient.FLlama = nil) or (not FClient.FLlama.Available) then
+      begin
+        if FClient.FLlama <> nil then
+          FClient.FireError('Local Llama backend unavailable: ' + FClient.FLlama.LastError)
+        else
+          FClient.FireError('Local Llama backend unavailable.');
+        Exit;
+      end;
+      { Short avatar replies: bounded token budget, mildly creative. }
+      FClient.FLlama.MaxTokens := 160;
+      FClient.FLlama.Temperature := 0.7;
+      { Fresh KV-cache + wrapper history per ask: the transcript embedded
+        in the prompt IS the conversation memory. }
+      FClient.FLlama.ClearContext;
+      Reply := FClient.FLlama.GenerateSync(PromptWithHistory, FullSystemPrompt);
+    finally
+      TMonitor.Exit(FClient.FLlamaGenLock);
+    end;
+    if Trim(Reply) = '' then
+    begin
+      FClient.FireError('Local Llama returned an empty answer.');
+      Exit;
+    end;
+    { Plain text -> the exact gesture / control-tag pipeline of the HTTP
+      path (HandleAssistantReply also records the assistant turn in the
+      shared history, so a later HTTP ask keeps the full context). }
+    FClient.HandleAssistantReply(Reply);
+  end;
+
 begin
   FClient.FireThinking;
+  { In-process local GGUF backend instead of an HTTP endpoint? Then no
+    THTTPClient is built at all - the generation runs right here. }
+  if FClient.IsLocalLlamaUrl(FClient.BaseURL) then
+  begin
+    ExecuteLocalLlama;
+    Exit;
+  end;
   RequestBody := FClient.BuildRequestBody(FUserText);
 
   HttpClient := THTTPClient.Create;
@@ -495,10 +708,37 @@ begin
   FAllowSedaiAudio := True;
   FAllowTinySoundFont := True;
   FAllowOpenRGB := True;
+  { Local GGUF backend: nothing loaded yet - the ask thread builds the
+    instance lazily on the first local ask. Defaults mirror TYutaniLlama's
+    own constructor defaults. }
+  FLlama := nil;
+  FLlamaLoadedPath := '';
+  FLlamaLoadedUseGPU := True;
+  FLlamaLoadedThreads := 4;
+  FLlamaLoadedContextSize := 2048;
+  FLlamaUseGPU := True;
+  FLlamaThreads := 4;
+  FLlamaContextSize := 2048;
+  FLlamaGenLock := TObject.Create;
 end;
 
 destructor TYutaniAIClient.Destroy;
 begin
+  { Local backend FIRST: Cancel stops a running in-process generation
+    between decode calls (bounded by one n_batch chunk); the generation
+    gate below makes the free wait until the ask thread left the section,
+    so the wrapper is never freed mid-generate. }
+  if FLlama <> nil then
+    FLlama.Cancel;
+  if FLlamaGenLock <> nil then
+    TMonitor.Enter(FLlamaGenLock);
+  try
+    FreeAndNil(FLlama);
+  finally
+    if FLlamaGenLock <> nil then
+      TMonitor.Exit(FLlamaGenLock);
+  end;
+  FLlamaGenLock.Free;
   FHistory.Free;
   FPresets.Free;
   FExhaustedUntil.Free;
@@ -636,12 +876,7 @@ procedure TYutaniAIClient.ParseResponse(const AJSONText: string);
 var
   Root, Choice, Message: TJSONObject;
   Choices: TJSONArray;
-  Content, Tag, Spoken: string;
-  P, I, ScanPos: Integer;
-  LowerContent: string;
-  Matched: Boolean;
-  TagBody, TagLower, TagArg: string;
-  IsControlTag: Boolean;
+  Content: string;
 begin
   try
     Root := TJSONObject.ParseJSONValue(AJSONText) as TJSONObject;
@@ -676,110 +911,155 @@ begin
       Exit;
     end;
 
-    Content := Content.Trim;
-    Spoken := Content;
-    Tag := '';
-
-    if (Length(Content) > 2) and (Content[1] = '[') then
-    begin
-      P := Pos(']', Content);
-      if P > 1 then
-      begin
-        LowerContent := LowerCase(Copy(Content, 2, P - 2));
-        Matched := False;
-        for I := Low(ALLOWED_TAGS) to High(ALLOWED_TAGS) do
-          if LowerContent = ALLOWED_TAGS[I] then
-          begin
-            Matched := True;
-            Break;
-          end;
-        if Matched then
-        begin
-          Tag := LowerContent;
-          Spoken := Copy(Content, P + 1, MaxInt).Trim;
-        end;
-      end;
-    end;
-
-    {  - optional control tags ([look_left] ... [open_app:<name>],
-      [confirm_yes] / [confirm_no], lifecycle commands) may appear anywhere
-      in the reply. Every one of them is stripped from the spoken text (the
-      TTS must never read bracket noise) and fired through the SAME
-      OnActionTag event the gesture tags use, so the avatar-side dispatcher
-      (HandleAIActionTag) receives them in order. [open_app:<arg>] carries
-      its argument after the colon; the fired tag is 'open_app:<arg>' with
-      the argument lower-cased and trimmed. }
-    ScanPos := 1;
-    while ScanPos <= Length(Spoken) do
-    begin
-      if Spoken[ScanPos] <> '[' then
-      begin
-        Inc(ScanPos);
-        Continue;
-      end;
-      P := PosEx(']', Spoken, ScanPos + 1);
-      if P <= ScanPos + 1 then
-      begin
-        Inc(ScanPos);
-        Continue;
-      end;
-      TagBody := Copy(Spoken, ScanPos + 1, P - ScanPos - 1);
-      TagLower := LowerCase(TagBody);
-      IsControlTag := False;
-      TagArg := '';
-      if Pos(':', TagLower) > 0 then
-      begin
-        { Parameterized form [open_app:<arg>]: compare the name part only,
-          keep the argument verbatim for the fired event. }
-        for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
-          if Copy(TagLower, 1, Length(CONTROL_TAGS[I]) + 1) = CONTROL_TAGS[I] + ':' then
-          begin
-            IsControlTag := True;
-            TagArg := Trim(Copy(TagBody, Length(CONTROL_TAGS[I]) + 2, MaxInt));
-            Break;
-          end;
-      end
-      else
-      begin
-        for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
-          if TagLower = CONTROL_TAGS[I] then
-          begin
-            IsControlTag := True;
-            Break;
-          end;
-      end;
-      if IsControlTag then
-      begin
-        if TagArg <> '' then
-          FireActionTag(CONTROL_TAGS[I] + ':' + TagArg)
-        else
-          FireActionTag(CONTROL_TAGS[I]);
-        Delete(Spoken, ScanPos, P - ScanPos + 1);
-        { Deleting shifts the rest left: the scan restarts at the same
-          position so back-to-back tags ("] [look_left] [nod]") are caught. }
-      end
-      else
-        Inc(ScanPos);
-    end;
-    Spoken := Spoken.Trim;
-    while Pos('  ', Spoken) > 0 do
-      Delete(Spoken, Pos('  ', Spoken), 1);
-
-    TMonitor.Enter(FLock);
-    try
-      AddToHistory('assistant', Content);
-      TrimHistory;
-    finally
-      TMonitor.Exit(FLock);
-    end;
-
-    if Tag <> '' then
-      FireActionTag(Tag);
-
-    FireResponse(Spoken);
+    { Everything below the JSON extraction (gesture tag, control tags,
+      history, events) is shared with the local Llama path. }
+    HandleAssistantReply(Content);
   finally
     Root.Free;
   end;
+end;
+
+procedure TYutaniAIClient.HandleAssistantReply(const AContent: string);
+var
+  Content, Tag, Spoken: string;
+  P, I, ScanPos: Integer;
+  LowerContent: string;
+  Matched: Boolean;
+  TagBody, TagLower, TagArg: string;
+  IsControlTag: Boolean;
+begin
+  Content := AContent.Trim;
+  Spoken := Content;
+  Tag := '';
+
+  if (Length(Content) > 2) and (Content[1] = '[') then
+  begin
+    P := Pos(']', Content);
+    if P > 1 then
+    begin
+      LowerContent := LowerCase(Copy(Content, 2, P - 2));
+      Matched := False;
+      for I := Low(ALLOWED_TAGS) to High(ALLOWED_TAGS) do
+        if LowerContent = ALLOWED_TAGS[I] then
+        begin
+          Matched := True;
+          Break;
+        end;
+      if Matched then
+      begin
+        Tag := LowerContent;
+        Spoken := Copy(Content, P + 1, MaxInt).Trim;
+      end;
+    end;
+  end;
+
+  {  - optional control tags ([look_left] ... [open_app:<name>],
+    [confirm_yes] / [confirm_no], lifecycle commands) may appear anywhere
+    in the reply. Every one of them is stripped from the spoken text (the
+    TTS must never read bracket noise) and fired through the SAME
+    OnActionTag event the gesture tags use, so the avatar-side dispatcher
+    (HandleAIActionTag) receives them in order. [open_app:<arg>] carries
+    its argument after the colon; the fired tag is 'open_app:<arg>' with
+    the argument lower-cased and trimmed. }
+  ScanPos := 1;
+  while ScanPos <= Length(Spoken) do
+  begin
+    if Spoken[ScanPos] <> '[' then
+    begin
+      Inc(ScanPos);
+      Continue;
+    end;
+    P := PosEx(']', Spoken, ScanPos + 1);
+    if P <= ScanPos + 1 then
+    begin
+      Inc(ScanPos);
+      Continue;
+    end;
+    TagBody := Copy(Spoken, ScanPos + 1, P - ScanPos - 1);
+    TagLower := LowerCase(TagBody);
+    IsControlTag := False;
+    TagArg := '';
+    if Pos(':', TagLower) > 0 then
+    begin
+      { Parameterized form [open_app:<arg>]: compare the name part only,
+        keep the argument verbatim for the fired event. }
+      for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
+        if Copy(TagLower, 1, Length(CONTROL_TAGS[I]) + 1) = CONTROL_TAGS[I] + ':' then
+        begin
+          IsControlTag := True;
+          TagArg := Trim(Copy(TagBody, Length(CONTROL_TAGS[I]) + 2, MaxInt));
+          Break;
+        end;
+    end
+    else
+    begin
+      for I := Low(CONTROL_TAGS) to High(CONTROL_TAGS) do
+        if TagLower = CONTROL_TAGS[I] then
+        begin
+          IsControlTag := True;
+          Break;
+        end;
+    end;
+    if IsControlTag then
+    begin
+      if TagArg <> '' then
+        FireActionTag(CONTROL_TAGS[I] + ':' + TagArg)
+      else
+        FireActionTag(CONTROL_TAGS[I]);
+      Delete(Spoken, ScanPos, P - ScanPos + 1);
+      { Deleting shifts the rest left: the scan restarts at the same
+        position so back-to-back tags ("] [look_left] [nod]") are caught. }
+    end
+    else
+      Inc(ScanPos);
+  end;
+  Spoken := Spoken.Trim;
+  while Pos('  ', Spoken) > 0 do
+    Delete(Spoken, Pos('  ', Spoken), 1);
+
+  TMonitor.Enter(FLock);
+  try
+    AddToHistory('assistant', Content);
+    TrimHistory;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+
+  if Tag <> '' then
+    FireActionTag(Tag);
+
+  FireResponse(Spoken);
+end;
+
+function TYutaniAIClient.ResolveLlamaModelPath(const AModel: string): string;
+var
+  Candidate, ExeDir: string;
+begin
+  { Local GGUF resolver: an existing absolute / working-directory path
+    wins, then the value relative to the EXE folder, then inside .\models\
+    and .\llama\ beside the EXE (the folders the llama.cpp DLLs and the
+    Hugging Face GGUF downloads live in). '' when nothing exists - the
+    callers treat that as "not configured" / "model missing". }
+  Result := '';
+  Candidate := Trim(AModel);
+  if Candidate = '' then
+    Exit;
+  if FileExists(Candidate) then
+    Exit(Candidate);
+  ExeDir := IncludeTrailingPathDelimiter(ExtractFilePath(ParamStr(0)));
+  if FileExists(ExeDir + Candidate) then
+    Exit(ExeDir + Candidate);
+  if FileExists(ExeDir + 'models\' + Candidate) then
+    Exit(ExeDir + 'models\' + Candidate);
+  if FileExists(ExeDir + 'llama\' + Candidate) then
+    Exit(ExeDir + 'llama\' + Candidate);
+end;
+
+function TYutaniAIClient.IsLocalLlamaUrl(const AUrl: string): Boolean;
+begin
+  { 'local://llama...' at the START of the (trimmed, case-folded) URL
+    selects the built-in in-process GGUF backend. }
+  Result := Pos('local://llama', LowerCase(Trim(AUrl))) = 1;
 end;
 { ---------------------------------------------------------------------------- }
 {  - provider presets + automatic 429 failover                           }
@@ -818,7 +1098,7 @@ procedure TYutaniAIClient.AddDefaultPresetsLocked;
 var
   P: TYutaniAiPreset;
 begin
-  { The six built-in provider templates, all with an EMPTY ApiKey: the user
+  { The built-in provider templates, all with an EMPTY ApiKey: the user
     pastes the real key once in the panel and Save Preset persists it.
     The local Ollama entry doubles as the last-resort failover target - no
     key needed, always reachable when a server runs on this machine. The
@@ -860,6 +1140,20 @@ begin
   P.BaseURL := 'https://openrouter.ai/api/v1/chat/completions';
   P.ApiKey := '';
   P.Model := 'meta-llama/llama-3.3-70b-instruct:free';
+  P.SystemPrompt := '';
+  FPresets.Add(P);
+  FExhaustedUntil.Add(0);
+
+  { The in-process GGUF template: no server, no key - inference runs
+    right inside the app through llama.dll (Yutani.AI.Llama). The model
+    value points into .\models\ beside the EXE; the panel's Browse .gguf...
+    button fills a concrete path. Appended BEFORE the Local Ollama entry
+    so the first-run selection (the LAST template) stays the plain Ollama
+    fallback. }
+  P.Name := 'Local Llama (In-Process GGUF)';
+  P.BaseURL := 'local://llama';
+  P.ApiKey := '';
+  P.Model := 'models\qwen2.5-0.5b-instruct-q4_k_m.gguf';
   P.SystemPrompt := '';
   FPresets.Add(P);
   FExhaustedUntil.Add(0);
@@ -907,14 +1201,19 @@ begin
   { Failover candidate check: outside its 5-minute cooldown and usable
     without further setup - either a key is stored or the endpoint is a
     local server (Ollama / LM Studio never need a key). Keyless cloud
-    presets are skipped: they would just 401/429 again. }
+    presets are skipped: they would just 401/429 again. An in-process
+    local://llama preset counts as usable when its .gguf model file
+    resolves on disk. }
   Result := False;
   if (AIndex < 0) or (AIndex >= FPresets.Count) then
     Exit;
   Preset := FPresets[AIndex];
   if (AIndex < FExhaustedUntil.Count) and (YutaniNowMillis < FExhaustedUntil[AIndex]) then
     Exit;
-  Result := (Preset.ApiKey <> '') or (Pos('localhost', LowerCase(Preset.BaseURL)) > 0) or (Pos('127.0.0.1', LowerCase(Preset.BaseURL)) > 0);
+  if IsLocalLlamaUrl(Preset.BaseURL) then
+    Result := ResolveLlamaModelPath(Preset.Model) <> ''
+  else
+    Result := (Preset.ApiKey <> '') or (Pos('localhost', LowerCase(Preset.BaseURL)) > 0) or (Pos('127.0.0.1', LowerCase(Preset.BaseURL)) > 0);
 end;
 
 function TYutaniAIClient.SwitchToNextUsablePresetLocked: Integer;
@@ -1374,11 +1673,18 @@ begin
   {    usable-at-all check for the internal event senders (the
     startup greeting, reflex events, the avatar touch poke). A local
     Ollama / LM Studio endpoint counts as configured WITHOUT a key - the
-    same rule PresetUsableForFailoverLocked applies. }
+    same rule PresetUsableForFailoverLocked applies. The in-process
+    local://llama backend instead needs its .gguf model file to resolve
+    on disk - no key, no server. }
   TMonitor.Enter(FLock);
   try
-    Low := LowerCase(FBaseURL);
-    Result := (Trim(FBaseURL) <> '') and ((Trim(FApiKey) <> '') or (Pos('localhost', Low) > 0) or (Pos('127.0.0.1', Low) > 0));
+    if IsLocalLlamaUrl(FBaseURL) then
+      Result := ResolveLlamaModelPath(FModel) <> ''
+    else
+    begin
+      Low := LowerCase(FBaseURL);
+      Result := (Trim(FBaseURL) <> '') and ((Trim(FApiKey) <> '') or (Pos('localhost', Low) > 0) or (Pos('127.0.0.1', Low) > 0));
+    end;
   finally
     TMonitor.Exit(FLock);
   end;
