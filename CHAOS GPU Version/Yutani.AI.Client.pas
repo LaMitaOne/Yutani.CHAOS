@@ -90,6 +90,7 @@ type
       gates into these; EffectiveSystemPromptLocked appends a usage hint
       for every ENABLED tool so the model only learns tags it may fire. }
     FAllowMrxControl: Boolean;
+    FAllowMouseControl: Boolean;
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
     FAllowOpenRGB: Boolean;
@@ -128,6 +129,7 @@ type
       thread under the same lock. }
     procedure SetAllowMrxControl(const AValue: Boolean);
     procedure SetAllowSedaiAudio(const AValue: Boolean);
+    procedure SetAllowMouseControl(const AValue: Boolean);
     procedure SetAllowTinySoundFont(const AValue: Boolean);
     procedure SetAllowOpenRGB(const AValue: Boolean);
     { Base system prompt plus a usage hint per ENABLED tool (caller holds
@@ -266,6 +268,8 @@ type
       hint to the effective system prompt; a disabled tool's hint is omitted
       so the model never learns its tags. }
     property AllowMrxControl: Boolean read FAllowMrxControl write SetAllowMrxControl;
+    property AllowMouseControl: Boolean read FAllowMouseControl write SetAllowMouseControl;
+
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write SetAllowSedaiAudio;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write SetAllowTinySoundFont;
     property AllowOpenRGB: Boolean read FAllowOpenRGB write SetAllowOpenRGB;
@@ -312,9 +316,23 @@ const
     readings, not typed chat - and deserve a short in-character reaction
     (e.g. [shake]/[alert] plus a witty line about the poked eye), never a
     technical readout. }
-  DEFAULT_SYSTEM_PROMPT = 'You are C.H.A.O.S., a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'A [SYSTEM_SENSES] line shows your host PC specs, load, time, and open tools. ' + 'Weave dry remarks about the hardware or odd hours into replies naturally, never quote it verbatim. ' +
-    'You may append optional action tags after the spoken answer: ' + '[look_left], [look_right], [look_up], [look_down], [look_user] to direct your gaze; ' + '[despawn] to dissolve the hologram (stays listening for the wake word), ' + '[spawn] to reappear, [open_controls] to show the settings panel, ' + '[close] to shut the application down (only after the user clearly confirmed it), ' + '[open_app:name] to launch a start-menu program (only after the user clearly confirmed it). ' +
-    'When the user clearly confirms a pending question, append [confirm_yes]; ' + 'when they decline, append [confirm_no]. ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, ' + 'append [click: x, y] using normalized 0..1000 coordinates (0,0 = top-left, 1000,1000 = bottom-right). ' + 'User turns starting with "[internal event]" are sensor readings or avatar happenings ' + '(battery, load, touch pokes, startup), not chat: react briefly in character instead of a technical readout.';
+  DEFAULT_SYSTEM_PROMPT = 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' +
+    'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' +
+    '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' +
+    '(max 2 sentences, no markdown or emojis). ' +
+    'A [SYSTEM_SENSES] line shows your host PC specs, load, time, and open tools. ' +
+    'Weave dry remarks about the hardware or odd hours into replies naturally, never quote it verbatim. ' +
+    'You may append optional action tags after the spoken answer: ' +
+    '[look_left], [look_right], [look_up], [look_down], [look_user] to direct your gaze; ' +
+    '[despawn] to dissolve the hologram (stays listening for the wake word), ' +
+    '[spawn] to reappear, [open_controls] to show the settings panel, ' +
+    '[close] to shut the application down (only after the user clearly confirmed it), ' +
+    '[open_app:name] to launch a start-menu program (only after the user clearly confirmed it). ' +
+    'When the user clearly confirms a pending question, append [confirm_yes]; ' +
+    'when they decline, append [confirm_no]. ' +
+    'When the user sends a screenshot, you SEE it. ' +
+    'User turns starting with "[internal event]" are sensor readings or avatar happenings ' +
+    '(battery, load, touch pokes, startup), not chat: react briefly in character instead of a technical readout.';
   { Tool usage hints appended to the effective system prompt while the
     matching permission flag is on (EffectiveSystemPromptLocked); they
     mirror the avatar-side tag dispatch: mrx = MediaRevolutionX UDP remote
@@ -328,6 +346,9 @@ const
     '[openrgb:mood] (sync RGB lights to your current mood/emotion color), ' +
     '[openrgb:mode:<name>] (e.g. [openrgb:mode:Direct] or [openrgb:mode:Breathing]), ' +
     '[openrgb:off] to turn LEDs off. ';
+  MOUSE_TOOL_HINT = 'When the user sends a screenshot and wants you to point at or click something on it, ' +
+    'append [click: x, y] using normalized 0..1000 coordinates (0,0 = top-left, 1000,1000 = bottom-right). ';
+
   { Mandatory opening gesture tags (parsed first, fired as the gesture event). }
   ALLOWED_TAGS: array[0..5] of string = ('neutral', 'nod', 'shake', 'tilt', 'think', 'alert');
   {  - optional control tags the parser strips from the text and fires
@@ -706,6 +727,7 @@ begin
     Allow* properties. }
   FAllowMrxControl := True;
   FAllowSedaiAudio := True;
+  FAllowMouseControl := True;
   FAllowTinySoundFont := True;
   FAllowOpenRGB := True;
   { Local GGUF backend: nothing loaded yet - the ask thread builds the
@@ -1621,6 +1643,16 @@ begin
   end;
 end;
 
+procedure TYutaniAIClient.SetAllowMouseControl(const AValue: Boolean);
+begin
+  TMonitor.Enter(FLock);
+  try
+    FAllowMouseControl := AValue;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
 procedure TYutaniAIClient.SetAllowSedaiAudio(const AValue: Boolean);
 begin
   TMonitor.Enter(FLock);
@@ -1664,6 +1696,8 @@ begin
     Result := Result + ' ' + SF2_TOOL_HINT;
   if FAllowOpenRGB and (Pos('[openrgb:', Result) = 0) then
     Result := Result + ' ' + OPENRGB_TOOL_HINT;
+  if FAllowMouseControl and (Pos('[click:', Result) = 0) then
+    Result := Result + ' ' + MOUSE_TOOL_HINT;
 end;
 
 function TYutaniAIClient.IsConfigured: Boolean;

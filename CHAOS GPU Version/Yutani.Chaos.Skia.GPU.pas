@@ -1,4 +1,4 @@
-unit Yutani.Chaos.Skia.GPU;
+﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
  *  Yutani C.H.A.O.S. Skia GPU v0.54 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
@@ -1164,6 +1164,7 @@ type
       EnsureAIClient forwards them into the client's system-prompt tool
       hints. }
     FAllowMrxControl: Boolean;
+    FAllowMouseControl: Boolean;
     FAllowSedaiAudio: Boolean;
     FAllowTinySoundFont: Boolean;
     FAllowOpenRGB: Boolean;
@@ -1892,6 +1893,8 @@ type
       and the client's system prompt teaches a tool's tags only while it is
       allowed. }
     property AllowMrxControl: Boolean read FAllowMrxControl write FAllowMrxControl default True;
+    property AllowMouseControl: Boolean read FAllowMouseControl write FAllowMouseControl default True;
+
     property AllowSedaiAudio: Boolean read FAllowSedaiAudio write FAllowSedaiAudio default True;
     property AllowTinySoundFont: Boolean read FAllowTinySoundFont write FAllowTinySoundFont default True;
     property AllowOpenRGB: Boolean read FAllowOpenRGB write FAllowOpenRGB default True;
@@ -3317,6 +3320,7 @@ begin
     (LLM Chat) checkbox mirrors it into ai.ini [AI] Enabled. }
   FAiEnabled := True;
   FAllowMrxControl := True;
+  FAllowMouseControl := True;
   FAllowSedaiAudio := True;
   FAllowTinySoundFont := True;
   FAllowOpenRGB := True;
@@ -3681,6 +3685,7 @@ begin
   { Tool permission mirror: the client appends a usage hint for exactly
     the enabled tools, so the model never learns tags it may not fire. }
   FAIClient.AllowMrxControl := FAllowMrxControl;
+  FAIClient.AllowMouseControl := FAllowMouseControl;
   FAIClient.AllowSedaiAudio := FAllowSedaiAudio;
   FAIClient.AllowTinySoundFont := FAllowTinySoundFont;
   FAIClient.AllowOpenRGB := FAllowOpenRGB;
@@ -5108,6 +5113,8 @@ var
   S: string;
   TargetX, TargetY: Integer;
 begin
+  if (FAIClient <> nil) and (not FAIClient.AllowMouseControl) then
+    Exit;
   {   - Paket 5: [click: x, y] target parser. The AI answers with
     normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 =
     bottom-right); this maps them onto the PRIMARY monitor's pixel space

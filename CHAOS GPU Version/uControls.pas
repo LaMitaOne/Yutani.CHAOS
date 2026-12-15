@@ -1,4 +1,4 @@
-unit uControls;
+﻿unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -190,6 +190,7 @@ type
     FAllowTsfCheck: TCheckBox;
     FAllowSedaiCheck: TCheckBox;
     FAllowMrxCheck: TCheckBox;
+    FAllowMouseCtrlCheck: TCheckBox;
     FAllowOpenRGBCheck: TCheckBox;
     {   - SF2 SoundFont picker (Voice tab's right column, right under the
       AllowTinySoundFont checkbox): the button opens the .sf2 file dialog,
@@ -354,6 +355,7 @@ type
     procedure OnAllowTsfToggle(Sender: TObject);
     procedure OnAllowSedaiToggle(Sender: TObject);
     procedure OnAllowMrxToggle(Sender: TObject);
+    procedure OnAllowMouseToggle(Sender: TObject);
     procedure OnAllowOpenRGBToggle(Sender: TObject);
     {   - SF2 SoundFont picker: the Load SF2... button's dialog handler
       (persists through SaveAiSettings + pushes the pick live onto
@@ -1549,6 +1551,18 @@ begin
     FAllowMrxCheck.IsChecked := True;
     FAllowMrxCheck.OnChange := OnAllowMrxToggle;
     FNextY := FNextY + 30;
+
+    FAllowMouseCtrlCheck := TCheckBox.Create(Self);
+    FAllowMouseCtrlCheck.Parent := FCurrentTab;
+    FAllowMouseCtrlCheck.Position.X := 610;
+    FAllowMouseCtrlCheck.Position.Y := FNextY;
+    FAllowMouseCtrlCheck.Width := 360;
+    FAllowMouseCtrlCheck.Text := 'Allow Mouse Control';
+    FAllowMouseCtrlCheck.IsChecked := True;
+    FAllowMouseCtrlCheck.OnChange := OnAllowMouseToggle;
+    FNextY := FNextY + 30;
+
+
     FAllowOpenRGBCheck := TCheckBox.Create(Self);
     FAllowOpenRGBCheck.Parent := FCurrentTab;
     FAllowOpenRGBCheck.Position.X := 610;
@@ -3653,6 +3667,12 @@ begin
         FAllowMrxCheck.IsChecked := B;
       if Assigned(GChaos) then
         GChaos.AllowMrxControl := B;
+   B := Ini.ReadBool('Tools', 'AllowMouseControl', True);
+      if FAllowMouseCtrlCheck <> nil then
+        FAllowMouseCtrlCheck.IsChecked := B;
+      if Assigned(GChaos) then
+        GChaos.AllowMouseControl := B;
+
       B := Ini.ReadBool('Tools', 'AllowOpenRGB', True);
       if FAllowOpenRGBCheck <> nil then
         FAllowOpenRGBCheck.IsChecked := B;
@@ -3768,9 +3788,7 @@ if not visible then Exit;
     if FCamAutoWatchCheck <> nil then
       Ini.WriteBool('Webcam', 'AutoWatch', FCamAutoWatchCheck.IsChecked)
     else if Assigned(GChaos) then
-      Ini.WriteBool('Webcam', 'AutoWatch', GChaos.AutoCamWatchEnabled)
-    else
-      Ini.WriteBool('Webcam', 'AutoWatch', False);
+      Ini.WriteBool('Webcam', 'AutoWatch', GChaos.AutoCamWatchEnabled);
     if FCamIntervalSpin <> nil then
       Ini.WriteInteger('Webcam', 'AutoWatchSec', Round(FCamIntervalSpin.Value))
     else if Assigned(GChaos) then
@@ -3792,9 +3810,7 @@ if not visible then Exit;
     if FAllowTsfCheck <> nil then
       Ini.WriteBool('Tools', 'AllowTinySoundFont', FAllowTsfCheck.IsChecked)
     else if Assigned(GChaos) then
-      Ini.WriteBool('Tools', 'AllowTinySoundFont', GChaos.AllowTinySoundFont)
-    else
-      Ini.WriteBool('Tools', 'AllowTinySoundFont', True);
+      Ini.WriteBool('Tools', 'AllowTinySoundFont', GChaos.AllowTinySoundFont);
     {   - SF2 SoundFont round-trip: the RESOLVED pick from the Load SF2...
       dialog / the startup load (ResolveSf2Path guarantees a concrete,
       existing file - or the 8bitsf.SF2 EXE fallback). A missing value
@@ -3819,6 +3835,13 @@ if not visible then Exit;
       Ini.WriteBool('Tools', 'AllowOpenRGB', GChaos.AllowOpenRGB)
     else
       Ini.WriteBool('Tools', 'AllowOpenRGB', True);
+
+    if FAllowMouseCtrlCheck <> nil then
+      Ini.WriteBool('Tools', 'AllowMouseControl', FAllowMouseCtrlCheck.IsChecked)
+    else if Assigned(GChaos) then
+      Ini.WriteBool('Tools', 'AllowMouseControl', GChaos.AllowMouseControl)
+    else
+      Ini.WriteBool('Tools', 'AllowMouseControl', True);
     if FSystemPromptEdit <> nil then
       { TMemo keeps real line breaks; TMemIniFile.WriteString would put RAW
         CR/LF into the .ini and corrupt the file on the next read. Escape
@@ -3937,6 +3960,8 @@ begin
   GChaos.AllowSedaiAudio := (FAllowSedaiCheck <> nil) and FAllowSedaiCheck.IsChecked;
   GChaos.AllowMrxControl := (FAllowMrxCheck <> nil) and FAllowMrxCheck.IsChecked;
   GChaos.AllowOpenRGB := (FAllowOpenRGBCheck <> nil) and FAllowOpenRGBCheck.IsChecked;
+  GChaos.AllowMouseControl := (FAllowMouseCtrlCheck <> nil) and FAllowMouseCtrlCheck.IsChecked;
+
   GChaos.EnsureAIClient('', '', '', '');
   {   - SF2 SoundFont pick onto the avatar: the property setter forwards it
     to the live pipeline's LoadSoundfont and SetupVoicePipeline re-applies
@@ -4082,6 +4107,21 @@ begin
   if Assigned(GChaos) then
   begin
     GChaos.AllowSedaiAudio := FAllowSedaiCheck.IsChecked;
+    GChaos.EnsureAIClient('', '', '', '');
+  end;
+end;
+
+
+
+procedure TForm2.OnAllowMouseToggle(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle. }
+  if FLoadingAiSettings then
+    Exit;
+  SaveAiSettings;
+  if Assigned(GChaos) then
+  begin
+    GChaos.AllowMouseControl := FAllowMouseCtrlCheck.IsChecked;
     GChaos.EnsureAIClient('', '', '', '');
   end;
 end;
