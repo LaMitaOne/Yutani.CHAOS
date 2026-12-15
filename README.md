@@ -102,7 +102,7 @@ Tested in transparent desktop overlay mode on Windows:
      
 *And yes, I even tested it on my legendary **ASUS UX305CA (Intel Core m3 / HD 515)**—it runs at just **9% CPU / 10% GPU** while active (barely more than Windows Task Manager itself uses). Honestly, he wasn't very impressed lol.*        
        
-Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.      
+Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot. With ai, voice, controls and everything we get around 400b now.        
      
 ---     
      
