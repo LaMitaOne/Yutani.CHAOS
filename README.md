@@ -1,4 +1,4 @@
-# Yutani C.H.A.O.S. – GPU Edition  v0.52
+# Yutani C.H.A.O.S. – GPU Edition  v0.53
            
 > 😼😵‍💫 *Waves hand* — You want to click on that **⭐ Star** button... you really want to click on that star...       
 > *Damn, the Force doesn't work online :P*     
@@ -68,6 +68,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 - **True Per-Pixel Desktop Transparency, Auto-Dim & DirtyRect Highlighter:** Renders premultiplied-alpha frames via zero-copy dual-PBO readback onto a borderless, transparent, click-through (`WS_EX_TRANSPARENT`) FireMonkey layered window with automatic hover dimming (`AutoDimOnHover`), interactive dragging, corner snapping, live avatar resizing, and a decoupled fullscreen Skia screen highlighter (`TAliveHighlighter`) with `DirtyRect` clipping (`0%` load when idle).   
 - **Per-Mesh Auto-Presets & Auto-Save on Exit:** Automatically saves and restores complete per-head setups (`heads/*.ini` + startup index) including outer & inner meshes, neck pivot, orientation, per-part colors/visibility, hologram style, eye style & front cutoff, appearance settings, feature toggles, avatar size, and screen position.   
 - **True `0%` CPU / GPU Despawn & Adaptive FPS:** Includes holographic top-to-bottom build-up (`Spawn`), gravity-driven tear-down (`Despawn` parking the overlay at `0.0–0.8%` CPU and `0%` GPU while keeping the OpenGL context warm), and automatic `ActiveTargetFPS` / `IdleTargetFPS` throttling.
+- **Asynchronous PC RGB Hardware Sync (`OpenRGB.Client`):** Connects directly to the local OpenRGB SDK Server (`127.0.0.1:6742`) via non-blocking background tasks (`[openrgb:color:<hex>]`, `[openrgb:mood]`, `[openrgb:mode:<name>]`, `[openrgb:off]`), letting the AI synchronize PC case, RAM, and peripheral lighting with its live emotion/accent color without stalling the render thread.    
 
     
 ---      
@@ -123,6 +124,7 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
 - `uControls.pas` — Runtime-generated tabbed control form (`Appearance`, `Mesh`, `Photo`, `Face / Animation`, `AI & Voice`, `Direct Speak`, `Config`, `Info / Debug`) including wake-word configuration, `.sf2` SoundFont selector, and AI tool permission toggles.  
 - `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.  
 - `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with DPI-aware bounds protection, full-resolution on-demand screen capture, human-like Bézier cursor movement, and live Windows Taskbar / `Alt+Tab` DWM hologram previews.  
+- `OpenRGB.Client.pas` — Zero-dependency, native TCP binary protocol client (`127.0.0.1:6742`) for OpenRGB SDK Server control, enabling asynchronous `[openrgb:...]` AI action tags for direct hex colors, mode switching, and live avatar mood/accent RGB lighting synchronization.   
 
       
 <img width="448" height="501" alt="Unbenannt" src="https://github.com/user-attachments/assets/97a950e3-a88a-4a1b-9292-8852d7848040" />
@@ -142,7 +144,24 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot.
 
 ---    
          
-## 📝 Changelog       
+## 📝 Changelog      
+  
+## Changelog — v0.53  
+  
+### ✨ New Features  
+- **OpenRGB Integration (`OpenRGB.Client`):**
+  - Added full local OpenRGB TCP control (`127.0.0.1:6742`) via `[openrgb:...]` AI action tags without blocking the render/UI thread.
+  - Supported commands: `[openrgb:color:<RRGGBB>]`, `[openrgb:mood]` (syncs PC RGB lighting to the avatar's current emotion/accent color), `[openrgb:mode:<name>]` (e.g. `Direct`, `Breathing`), and `[openrgb:off]`.
+  - Added **Allow OpenRGB (PC RGB Lighting)** permission toggle in the **Voice** controls tab (`ai.ini [Tools] AllowOpenRGB`) and conditional system prompt hint.  
+- **Clipboard Vision/Text Action (`Clip` Button in Director Sidebar):**  
+  - Added a **Clip** button next to `Send` / `Screen` / `Cam` in the Director Sidebar (`uSidebar`) to send clipboard text directly to C.H.A.O.S. (optionally combined with the current input line as instruction).    
+  
+### 🐛 Fixes & Improvements  
+- **AI Settings Persistence (`uControls`):**  
+  - Fixed an issue where closing or destroying the controls form could overwrite `ai.ini` with default checkbox states (`if not Visible then Exit` guard in `SaveAiSettings` + `OnFormHide` save path).  
+- **Director Sidebar Layout:**  
+  - Updated the bottom action bar layout (`Send` / `Screen` / `Cam` / `Clip` / `Stop`) in both portrait and landscape modes so all five buttons stay cleanly aligned.  
+   
      
 ## v0.52    
     
