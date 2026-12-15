@@ -297,7 +297,9 @@ includes:
 - **[Yutani-GPUInfo](https://github.com/LaMitaOne/Yutani-GPUInfo)**   
 - **[TinySoundFont for Delphi](https://github.com/LaMitaOne/TinySoundFont4Delphi)**   
 - **[Sedai Audio for Delphi](https://github.com/LaMitaOne/SedaiAudio4Delphi)**
-- **[OpenRGB4Delphi](https://github.com/LaMitaOne/OpenRGB4Delphi)**       
+- **[OpenRGB4Delphi](https://github.com/LaMitaOne/OpenRGB4Delphi)**
+- **[Whisper4Delphi](https://github.com/LaMitaOne/Whisper4Delphi)** 
+- **[Llama4Delphi](https://github.com/LaMitaOne/Llama4Delphi)**     
     
 and some day maybe...     
 -Skia GPU Alive Particle Components     
