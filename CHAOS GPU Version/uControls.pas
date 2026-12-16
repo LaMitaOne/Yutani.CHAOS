@@ -1,4 +1,4 @@
-﻿unit uControls;
+unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -35,7 +35,7 @@ uses
   FMX.Types, FMX.Controls, FMX.Forms, FMX.Dialogs, FMX.StdCtrls, FMX.ListBox,
   FMX.Colors, FMX.Layouts, FMX.TabControl, FMX.Menus, FMX.Edit, FMX.Memo,
   FMX.SpinBox, FMX.Platform, Yutani.Chaos.Skia.GPU, Yutani.MeshLoader,
-  Yutani.AI.Client, Yutani.Webcam, uSidebar;
+  Yutani.Audio.Pipeline, Yutani.AI.Client, Yutani.Webcam, uSidebar;
 
 type
   TForm2 = class(TForm)
@@ -208,8 +208,34 @@ type
     FAiEnableCheck: TCheckBox;
     FVoskCombo: TComboBox;
     FVoskBrowseBtn: TButton;
+    {   - STT engine selector row (Voice tab, right above the model combo):
+      Vosk = fast streaming recognizer (vosk\\* model directories), Whisper
+      = offline whisper.cpp (multilingual + punctuation, GPU via Vulkan,
+      whisper\\*.bin GGML model files). The model combo below switches its
+      scan source with the engine and the whisper option row (language +
+      GPU) enables only in the Whisper mode. Persisted in ai.ini [Voice]
+      SttEngine (0 = Vosk, 1 = Whisper) / WhisperLanguage / WhisperUseGPU. }
+    FSttEngineCombo: TComboBox;
+    { Compact Whisper option row (same row, only enabled in the Whisper
+      mode): the decoder language ('auto' / 'de' / 'en' - 'auto' lets
+      whisper detect per decode) and the Vulkan GPU toggle consumed at the
+      model load. }
+    FWhisperLangLbl: TLabel;
+    FWhisperLangCombo: TComboBox;
+    FWhisperGpuCheck: TCheckBox;
+    { The model combo's caption label - its text follows the engine
+      ('Vosk STT Model (auto-scan vosk\\*)' vs the whisper variant). }
+    FSttModelLbl: TLabel;
+    { What FVoskCombo / FVoskPaths currently list (set by FillModelCombos):
+      the whisper engine scans whisper\\*.bin model FILES, the Vosk engine
+      the vosk\\* model directories. SaveAiSettings writes the pick into
+      the matching INI key ([Voice] WhisperModel vs [Models] VoskModelDir)
+      only when combo mode and engine agree, so an engine switch can never
+      wipe the other engine's stored model. }
+    FModelComboListsWhisper: Boolean;
     { Download buttons next to Reload models: open the official model pages
       in the browser (ShellExecute). }
+    FDownloadWhisperBtn: TButton;
     FDownloadVoskBtn: TButton;
     FDownloadPiperBtn: TButton;
     FPiperCombo: TComboBox;
@@ -223,13 +249,20 @@ type
     FBaseUrlEdit: TEdit;
     FModelEdit: TEdit;
     FApiKeyEdit: TEdit;
-    { ---- Local Llama (in-process GGUF) controls -------------------------
-      Browse .gguf... picks a model file and switches the endpoint to the
-      built-in local://llama backend (BaseURL edit + model edit + persist
-      in one click); the checkbox / spin carry the GPU offload and CPU
-      thread picks for that backend. All three persist in ai.ini [AI]
-      (LlamaUseGPU / LlamaThreads) and go live through
-      ApplyAiSettingsToChaos / GChaos.LlamaUseGPU / GChaos.LlamaThreads. }
+    { ---- AI BACKEND switch + Local Llama (in-process GGUF) controls -----
+      The right column's top holds the backend radios (Cloud / API Presets
+      vs Local Llama (Offline GGUF)) and the offline backend's OWN row set:
+      Browse .gguf... fills the DEDICATED model edit and flips the radio -
+      the Cloud / API Presets endpoint edits (Base URL / Model / API key)
+      and the active [Preset_x] ring entry stay untouched, so switching
+      between the modes never loses a pick on either side. The checkbox /
+      spin carry the GPU offload and CPU thread picks for that backend.
+      All of it persists in ai.ini [AI] (LlamaUseLocal / LlamaModelPath /
+      LlamaUseGPU / LlamaThreads) and goes live through
+      ApplyAiSettingsToChaos. }
+    rbAiCloudPreset: TRadioButton;
+    rbAiLocalLlama: TRadioButton;
+    FLlamaModelEdit: TEdit;
     FBrowseGgufBtn: TButton;
     FLlamaGpuCheck: TCheckBox;
     FLlamaThreadsSpin: TSpinBox;
@@ -363,10 +396,16 @@ type
       8bitsf.SF2 EXE fallback. }
     procedure OnLoadSf2Click(Sender: TObject);
     function ResolveSf2Path(const AStored: string): string;
+    {   - AI backend mode switch (the AI BACKEND radios): flips the live
+      client between Cloud / API Presets (the endpoint edits + [Preset_x]
+      ring, pushed as-is) and Local Llama (Offline GGUF, 'local://llama' +
+      the dedicated model path with an empty API key) WITHOUT the modes
+      overwriting each other's stored picks. }
+    procedure OnAiBackendModeChange(Sender: TObject);
     {   - Local Llama (in-process GGUF) controls: the Browse .gguf...
-      dialog handler (switches the endpoint to local://llama, fills the
-      model edit with the picked file and persists + pushes everything
-      through OnAiSettingChange) and the GPU / threads change handler
+      dialog handler (fills the DEDICATED llama model edit and selects the
+      Local Llama radio - the cloud endpoint keys and the [Preset_x] ring
+      stay untouched) and the GPU / threads / GGUF path change handler
       (guard-aware persist + apply, like the other AI controls). }
     procedure OnBrowseGgufClick(Sender: TObject);
     procedure OnLlamaSettingChange(Sender: TObject);
@@ -392,9 +431,25 @@ type
     procedure OnPiperComboChange(Sender: TObject);
     procedure OnBrowseVosk(Sender: TObject);
     procedure OnBrowsePiper(Sender: TObject);
+    {   - STT engine handlers (Voice tab's engine selector row): the engine
+      combo change re-scans the model combo for the new engine's source
+      (vosk\\* directories vs whisper\\*.bin GGML files) and re-applies;
+      the whisper option row (language / GPU) writes through immediately
+      (language takes effect at the next decode, GPU at the next model
+      load - both ride into the next pipeline rebuild). UpdateSttEngineUi
+      toggles the whisper row's enabled state and the model combo caption,
+      WhisperEngineSelected reports the current engine pick,
+      SelectEngineModelFromIni re-selects the persisted model of the
+      ACTIVE engine after a combo re-fill. }
+    procedure OnSttEngineChange(Sender: TObject);
+    procedure OnWhisperOptionChange(Sender: TObject);
+    procedure UpdateSttEngineUi;
+    function WhisperEngineSelected: Boolean;
+    procedure SelectEngineModelFromIni;
     { Download buttons: open the official model pages in the default browser
       (ShellExecute 'open'), so the user lands on the right download source
       without hunting for it. }
+    procedure OnDownloadWhisperClick(Sender: TObject);
     procedure OnDownloadVoskModels(Sender: TObject);
     procedure OnDownloadPiperVoices(Sender: TObject);
     { ( : OnDownloadSherpaDlls is gone with its button - the
@@ -776,6 +831,10 @@ var
     right column and restored afterwards so the left flow continues
     exactly where it left off. }
   LeftY: Single;
+  { Voice tab's Reload models button: created explicitly (not through the
+    full-width AddButton helper) so its compact width leaves room for the
+    Download Whisper button on the same row. }
+  ReloadBtn: TButton;
 begin
   Caption := 'Yutani Chaos - Controls';
   Self.ClientWidth := PANEL_W;
@@ -1216,8 +1275,54 @@ begin
       about the pipeline / models, the mouth geometry tuning lives with
       the mesh now. }
     AddSection('STT / TTS MODELS');
-    { Vosk model combo: auto-scan of vosk\* folders + manual Browse. }
-    AddLabel('Vosk STT Model (auto-scan vosk\\*):');
+    {   - STT engine selector right above the model combo: Vosk (fast
+      streaming) or Whisper (multilingual + punctuation + GPU Vulkan).
+      The model combo below re-scans its source with the pick (vosk\*
+      folders vs whisper\*.bin GGML files) and the whisper option row
+      enables only in the Whisper mode. ItemIndex is assigned before
+      OnChange is wired so the programmatic setup cannot fire the handler. }
+    AddLabel('STT Engine:');
+    FSttEngineCombo := TComboBox.Create(Self);
+    FSttEngineCombo.Parent := FCurrentTab;
+    FSttEngineCombo.Position.X := CTRL_X;
+    FSttEngineCombo.Position.Y := FNextY;
+    FSttEngineCombo.Width := CTRL_W;
+    FSttEngineCombo.Tag := 66;
+    FSttEngineCombo.Items.Add('Vosk (Fast Streaming)');
+    FSttEngineCombo.Items.Add('Whisper (Multilingual + GPU)');
+    FSttEngineCombo.ItemIndex := 0;
+    FSttEngineCombo.OnChange := OnSttEngineChange;
+    FNextY := FNextY + 40;
+    { Compact Whisper option row: decoder language + GPU (Vulkan) toggle,
+      enabled only while the Whisper engine is selected (UpdateSttEngineUi
+      grays it out in the Vosk mode). Both persist in ai.ini [Voice]
+      (WhisperLanguage / WhisperUseGPU). }
+    FWhisperLangLbl := AddLabelAt('Whisper Language:', CTRL_X, 140);
+    FWhisperLangCombo := TComboBox.Create(Self);
+    FWhisperLangCombo.Parent := FCurrentTab;
+    FWhisperLangCombo.Position.X := CTRL_X;
+    FWhisperLangCombo.Position.Y := FNextY + 20;
+    FWhisperLangCombo.Width := 140;
+    FWhisperLangCombo.Tag := 67;
+    FWhisperLangCombo.Items.Add('auto');
+    FWhisperLangCombo.Items.Add('de');
+    FWhisperLangCombo.Items.Add('en');
+    FWhisperLangCombo.ItemIndex := 0;
+    FWhisperLangCombo.OnChange := OnWhisperOptionChange;
+    FWhisperGpuCheck := TCheckBox.Create(Self);
+    FWhisperGpuCheck.Parent := FCurrentTab;
+    FWhisperGpuCheck.Position.X := CTRL_X + 150;
+    FWhisperGpuCheck.Position.Y := FNextY + 26;
+    FWhisperGpuCheck.Width := 300;
+    FWhisperGpuCheck.Text := 'Whisper GPU (Vulkan)';
+    FWhisperGpuCheck.IsChecked := True;
+    FWhisperGpuCheck.OnChange := OnWhisperOptionChange;
+    FNextY := FNextY + 64;
+    UpdateSttEngineUi;
+    { Vosk model combo: auto-scan of vosk\* folders + manual Browse. The
+      caption's scan-source hint follows the engine pick; the label is
+      kept in FSttModelLbl so UpdateSttEngineUi can re-text it. }
+    FSttModelLbl := AddLabel('Vosk STT Model (auto-scan vosk\\*):');
     FVoskCombo := TComboBox.Create(Self);
     FVoskCombo.Parent := FCurrentTab;
     FVoskCombo.Position.X := CTRL_X;
@@ -1233,25 +1338,46 @@ begin
     FVoskBrowseBtn.Text := 'Browse...';
     FVoskBrowseBtn.OnClick := OnBrowseVosk;
     FNextY := FNextY + 40;
-    { Reload re-scans the model folders (new files / drives). }
-    AddButton('Reload models', OnReloadModels);
+    { Reload re-scans the model folders (new files / drives). Compact 110-px
+      width so the whole model-acquisition row fits: Reload models +
+      Download Whisper + Download Vosk Models + Download Piper Voices
+      share the 560-px row. }
+    ReloadBtn := TButton.Create(Self);
+    ReloadBtn.Parent := FCurrentTab;
+    ReloadBtn.Position.X := CTRL_X;
+    ReloadBtn.Position.Y := FNextY;
+    ReloadBtn.Width := 110;
+    ReloadBtn.Text := 'Reload models';
+    ReloadBtn.OnClick := OnReloadModels;
+    {   - Whisper model download: opens the whisper.cpp GGML model tree on
+      Hugging Face (the ggml-*.bin files the whisper\\*.bin scan expects)
+      - the same one-click source pattern as the Vosk / Piper buttons
+      beside it. }
+    FDownloadWhisperBtn := TButton.Create(Self);
+    FDownloadWhisperBtn.Parent := FCurrentTab;
+    FDownloadWhisperBtn.Position.X := CTRL_X + 120;
+    FDownloadWhisperBtn.Position.Y := FNextY;
+    FDownloadWhisperBtn.Width := 120;
+    FDownloadWhisperBtn.Text := 'Download Whisper';
+    FDownloadWhisperBtn.OnClick := OnDownloadWhisperClick;
     { Download buttons: open the official model download pages in the
       browser - compact width, placed right of Reload models so the whole
       model-acquisition row stays together. }
     FDownloadVoskBtn := TButton.Create(Self);
     FDownloadVoskBtn.Parent := FCurrentTab;
-    FDownloadVoskBtn.Position.X := CTRL_X + 270;
-    FDownloadVoskBtn.Position.Y := FNextY - 34;
+    FDownloadVoskBtn.Position.X := CTRL_X + 250;
+    FDownloadVoskBtn.Position.Y := FNextY;
     FDownloadVoskBtn.Width := 150;
     FDownloadVoskBtn.Text := 'Download Vosk Models';
     FDownloadVoskBtn.OnClick := OnDownloadVoskModels;
     FDownloadPiperBtn := TButton.Create(Self);
     FDownloadPiperBtn.Parent := FCurrentTab;
-    FDownloadPiperBtn.Position.X := CTRL_X + 430;
-    FDownloadPiperBtn.Position.Y := FNextY - 34;
+    FDownloadPiperBtn.Position.X := CTRL_X + 410;
+    FDownloadPiperBtn.Position.Y := FNextY;
     FDownloadPiperBtn.Width := 150;
     FDownloadPiperBtn.Text := 'Download Piper Voices';
     FDownloadPiperBtn.OnClick := OnDownloadPiperVoices;
+    FNextY := FNextY + 34;
     {   layout cleanup: the third download button (Sherpa-ONNX
       DLLs, release v1.13.8 assets) is removed - the DLLs ship inside
       the release, so the link had no audience. Download Vosk Models /
@@ -1392,51 +1518,14 @@ begin
     FModelEdit.Parent := FCurrentTab;
     FModelEdit.Position.X := CTRL_X;
     FModelEdit.Position.Y := FNextY;
-    { Shrunk by the Browse button's room: a local .gguf model path is much
-      longer than a REST model id, but the full path fits after the pick
-      (and the Browse .gguf... button beside keeps it one click away). }
-    FModelEdit.Width := CTRL_W - 110;
+    { Full CTRL_W width: the left column is strictly Cloud / API Presets -
+      the GGUF pick lives in its OWN row on the AI BACKEND column (right),
+      so the cloud model id edit shares its row with nothing. }
+    FModelEdit.Width := CTRL_W;
     FModelEdit.OnChange := OnAiSettingChange;
     FModelEdit.OnTyping := OnAiSettingChange;
     FModelEdit.OnExit := OnAiSettingChange;
     FModelEdit.OnKeyUp := OnAiKeyUp;
-    {   - Browse .gguf... on the model row: opens the GGUF file dialog,
-      and a pick switches the endpoint to the built-in in-process Llama
-      backend ('local://llama') + fills the model edit with the picked
-      file, persisted and pushed live through OnAiSettingChange. }
-    FBrowseGgufBtn := TButton.Create(Self);
-    FBrowseGgufBtn.Parent := FCurrentTab;
-    FBrowseGgufBtn.Position.X := CTRL_X + CTRL_W - 100;
-    FBrowseGgufBtn.Position.Y := FNextY;
-    FBrowseGgufBtn.Width := 100;
-    FBrowseGgufBtn.Text := 'Browse .gguf...';
-    FBrowseGgufBtn.OnClick := OnBrowseGgufClick;
-    FNextY := FNextY + 34;
-    {   - Local Llama (in-process GGUF) backend row: GPU offload (Vulkan /
-      CUDA when a backend DLL is present, CPU fallback otherwise) and CPU
-      threads for the local://llama path. Persisted in ai.ini [AI]
-      LlamaUseGPU / LlamaThreads (defaults True / 4); ApplyAiSettingsToChaos
-      forwards both onto the avatar's AI client, and a changed value
-      reloads the local model on the next ask. }
-    FLlamaGpuCheck := TCheckBox.Create(Self);
-    FLlamaGpuCheck.Parent := FCurrentTab;
-    FLlamaGpuCheck.Position.X := CTRL_X;
-    FLlamaGpuCheck.Position.Y := FNextY;
-    FLlamaGpuCheck.Width := 220;
-    FLlamaGpuCheck.Text := 'Local Llama GPU (Vulkan)';
-    FLlamaGpuCheck.IsChecked := True;
-    FLlamaGpuCheck.OnChange := OnLlamaSettingChange;
-    AddLabelAt('Threads', CTRL_X + 230, 60);
-    FLlamaThreadsSpin := TSpinBox.Create(Self);
-    FLlamaThreadsSpin.Parent := FCurrentTab;
-    FLlamaThreadsSpin.Position.X := CTRL_X + 290;
-    FLlamaThreadsSpin.Position.Y := FNextY;
-    FLlamaThreadsSpin.Width := 70;
-    FLlamaThreadsSpin.Min := 1;
-    FLlamaThreadsSpin.Max := 32;
-    FLlamaThreadsSpin.Value := 4;
-    FLlamaThreadsSpin.CanFocus := True;
-    FLlamaThreadsSpin.OnChange := OnLlamaSettingChange;
     FNextY := FNextY + 34;
     AddLabel('API Key (optional):');
     FApiKeyEdit := TEdit.Create(Self);
@@ -1505,6 +1594,88 @@ begin
       client's system-prompt tool hints). }
     LeftY := FNextY;
     FNextY := 12;
+    {   - AI BACKEND switch at the right column's top: Cloud / API Presets
+      (the classic endpoint edits + preset ring in the LEFT column) vs
+      Local Llama (Offline GGUF, in-process backend with its own model
+      path below). The hard split keeps a GGUF pick AWAY from the cloud
+      endpoint keys - the active [Preset_x] entry and the stored endpoint
+      survive every offline detour unchanged. }
+    AddLabelAt('-- AI BACKEND --', 610, 360);
+    FNextY := FNextY + 24;
+    rbAiCloudPreset := TRadioButton.Create(Self);
+    rbAiCloudPreset.Parent := FCurrentTab;
+    rbAiCloudPreset.Position.X := 610;
+    rbAiCloudPreset.Position.Y := FNextY;
+    rbAiCloudPreset.Width := 360;
+    rbAiCloudPreset.Text := 'Cloud / API Presets';
+    rbAiCloudPreset.GroupName := 'AiBackendMode';
+    { IsChecked is assigned before OnChange is wired so the programmatic
+      setup cannot fire the mode switch. }
+    rbAiCloudPreset.IsChecked := True;
+    rbAiCloudPreset.OnChange := OnAiBackendModeChange;
+    FNextY := FNextY + 28;
+    rbAiLocalLlama := TRadioButton.Create(Self);
+    rbAiLocalLlama.Parent := FCurrentTab;
+    rbAiLocalLlama.Position.X := 610;
+    rbAiLocalLlama.Position.Y := FNextY;
+    rbAiLocalLlama.Width := 360;
+    rbAiLocalLlama.Text := 'Local Llama (Offline GGUF)';
+    rbAiLocalLlama.GroupName := 'AiBackendMode';
+    rbAiLocalLlama.IsChecked := False;
+    rbAiLocalLlama.OnChange := OnAiBackendModeChange;
+    FNextY := FNextY + 28;
+    { Dedicated GGUF model row for the offline backend: the edit + Browse
+      .gguf... live ONLY here - the cloud column keeps the untouched
+      full-width model edit, and a pick can never overwrite it. }
+    FLlamaModelEdit := TEdit.Create(Self);
+    FLlamaModelEdit.Parent := FCurrentTab;
+    FLlamaModelEdit.Position.X := 610;
+    FLlamaModelEdit.Position.Y := FNextY;
+    FLlamaModelEdit.Width := 254;
+    FLlamaModelEdit.OnChange := OnLlamaSettingChange;
+    { OnTyping fires per keystroke - the GGUF path lands in ai.ini at every
+      intermediate state, matching the cloud edits' persistence behavior. }
+    FLlamaModelEdit.OnTyping := OnLlamaSettingChange;
+    FBrowseGgufBtn := TButton.Create(Self);
+    FBrowseGgufBtn.Parent := FCurrentTab;
+    FBrowseGgufBtn.Position.X := 610 + 258;
+    FBrowseGgufBtn.Position.Y := FNextY;
+    FBrowseGgufBtn.Width := 100;
+    FBrowseGgufBtn.Text := 'Browse .gguf...';
+    FBrowseGgufBtn.OnClick := OnBrowseGgufClick;
+    FNextY := FNextY + 32;
+    { GPU offload (Vulkan / CUDA when a backend DLL is present, CPU
+      fallback otherwise) and CPU threads for the local://llama path.
+      Persisted in ai.ini [AI] LlamaUseGPU / LlamaThreads (defaults
+      True / 4); ApplyAiSettingsToChaos forwards both onto the avatar's AI
+      client, and a changed value reloads the local model on the next ask. }
+    FLlamaGpuCheck := TCheckBox.Create(Self);
+    FLlamaGpuCheck.Parent := FCurrentTab;
+    FLlamaGpuCheck.Position.X := 610;
+    FLlamaGpuCheck.Position.Y := FNextY;
+    FLlamaGpuCheck.Width := 180;
+    FLlamaGpuCheck.Text := 'GPU (Vulkan)';
+    FLlamaGpuCheck.IsChecked := True;
+    FLlamaGpuCheck.OnChange := OnLlamaSettingChange;
+    AddLabelAt('Threads', 610 + 190, 60);
+    FLlamaThreadsSpin := TSpinBox.Create(Self);
+    FLlamaThreadsSpin.Parent := FCurrentTab;
+    FLlamaThreadsSpin.Position.X := 610 + 290;
+    FLlamaThreadsSpin.Position.Y := FNextY;
+    FLlamaThreadsSpin.Width := 70;
+    FLlamaThreadsSpin.Min := 1;
+    FLlamaThreadsSpin.Max := 32;
+    FLlamaThreadsSpin.Value := 4;
+    FLlamaThreadsSpin.CanFocus := True;
+    FLlamaThreadsSpin.OnChange := OnLlamaSettingChange;
+    FNextY := FNextY + 30;
+
+    { Right-hand AI TOOLS & PERMISSIONS column (same mechanics as the Mesh
+      tab's 3D ROTATION column): shifted cleanly below the AI BACKEND
+      switch and its Local Llama row. The checkboxes gate the
+      AI-triggerable tools on the avatar; every change persists through
+      ai.ini [Tools] and re-applies onto GChaos (which also refreshes the
+      client's system-prompt tool hints). }
     AddLabelAt('-- AI TOOLS & PERMISSIONS --', 610, 360);
     FNextY := FNextY + 24;
     FAllowTsfCheck := TCheckBox.Create(Self);
@@ -3475,6 +3646,7 @@ end;
 procedure TForm2.FillModelCombos;
 var
   SherpaDir: string;
+  WhisperDir: string;
   { Same System.SysUtils qualification as in FillCombo - see the note there. }
   SR: System.SysUtils.TSearchRec;
   ExePath: string;
@@ -3492,8 +3664,35 @@ begin
   FPiperCombo.Items.Clear;
   FVoskPaths.Clear;
   FPiperPaths.Clear;
-  { Vosk STT: every sub-folder of vosk\ (unpacked model directories). }
-  FillCombo(FVoskCombo, ['vosk']);
+  {   - STT engine decides the model combo's scan source: the Whisper mode
+    lists the GGML *.bin model FILES in whisper\ (whisper.cpp consumes a
+    single .bin file, not a directory), the Vosk mode keeps the classic
+    vosk\* model directories. }
+  FModelComboListsWhisper := WhisperEngineSelected;
+  if FModelComboListsWhisper then
+  begin
+    WhisperDir := IncludeTrailingPathDelimiter(ExePath) + 'whisper';
+    if DirectoryExists(WhisperDir) then
+    begin
+      if System.SysUtils.FindFirst(IncludeTrailingPathDelimiter(WhisperDir) + '*.bin', faAnyFile, SR) = 0 then
+      try
+        repeat
+          { Model FILES only (no '.' / '..' / sub-directories); the entry
+            shows the short file name, the parallel array keeps the full
+            path - same contract as FillCombo. }
+          if (SR.Name <> '.') and (SR.Name <> '..') and (SR.Attr and faDirectory = 0) then
+            SelectModelEntry(FVoskCombo, FVoskPaths, IncludeTrailingPathDelimiter(WhisperDir) + SR.Name);
+        until System.SysUtils.FindNext(SR) <> 0;
+      finally
+        System.SysUtils.FindClose(SR);
+      end;
+    end;
+  end
+  else
+  begin
+    { Vosk STT: every sub-folder of vosk\ (unpacked model directories). }
+    FillCombo(FVoskCombo, ['vosk']);
+  end;
   { Piper / Sherpa TTS: every sub-folder of sherpa\ (v1) AND sherpa_v2\ (v2:
     Supertonic, Kokoro, KittenTTS, Matcha, ZipVoice, PocketTTS). }
   FillCombo(FPiperCombo, ['sherpa', 'sherpa_v2']);
@@ -3558,11 +3757,42 @@ begin
         GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
         GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
       end;
+      {   - STT engine + whisper picks (the engine selector row above the
+        model combo): 0 = Vosk (fast streaming), 1 = Whisper (multilingual
+        + punctuation, GPU via Vulkan); older ai.ini files without the key
+        keep the Vosk default. The model combo's scan source follows this
+        pick - the startup fill ran with the default Vosk source, so a
+        stored Whisper engine re-fills the combo from whisper\\*.bin before
+        the stored model gets selected. Language / GPU mirror
+        [Voice] WhisperLanguage (an unknown code falls back to 'auto') and
+        [Voice] WhisperUseGPU (default True). }
+      I := EnsureRange(Ini.ReadInteger('Voice', 'SttEngine', 0), 0, 1);
+      if FSttEngineCombo <> nil then
+        FSttEngineCombo.ItemIndex := I;
+      if (FSttEngineCombo <> nil) and (FModelComboListsWhisper <> (FSttEngineCombo.ItemIndex = 1)) then
+        FillModelCombos;
+      if FWhisperLangCombo <> nil then
+      begin
+        S := Ini.ReadString('Voice', 'WhisperLanguage', 'auto');
+        FWhisperLangCombo.ItemIndex := FWhisperLangCombo.Items.IndexOf(S);
+        if FWhisperLangCombo.ItemIndex < 0 then
+          FWhisperLangCombo.ItemIndex := 0;
+      end;
+      if FWhisperGpuCheck <> nil then
+        FWhisperGpuCheck.IsChecked := Ini.ReadBool('Voice', 'WhisperUseGPU', True);
+      UpdateSttEngineUi;
       { Model folders: exact stored path wins when it still exists, otherwise
         the first scanned entry / empty. SelectModelEntry inserts the full
-        path (short display name) at the top when the scan did not know it. }
+        path (short display name) at the top when the scan did not know it.
+        Each engine's stored model selects only while THAT engine is the
+        active pick, so the combo never mixes the two engines' model kinds. }
       S := Ini.ReadString('Models', 'VoskModelDir', '');
-      if (S <> '') and DirectoryExists(S) and (FVoskCombo <> nil) then
+      if (S <> '') and DirectoryExists(S) and (FVoskCombo <> nil) and (not WhisperEngineSelected) then
+        SelectModelEntry(FVoskCombo, FVoskPaths, S);
+      {   - Whisper engine: the stored GGML model file ([Voice] WhisperModel)
+        selects into the whisper-scanned combo. }
+      S := Ini.ReadString('Voice', 'WhisperModel', '');
+      if (S <> '') and FileExists(S) and (FVoskCombo <> nil) and WhisperEngineSelected then
         SelectModelEntry(FVoskCombo, FVoskPaths, S);
       S := Ini.ReadString('Models', 'PiperVoice', '');
       if (S <> '') and ((DirectoryExists(S)) or FileExists(S)) and (FPiperCombo <> nil) then
@@ -3625,6 +3855,34 @@ begin
         FLlamaThreadsSpin.Value := I;
       if Assigned(GChaos) then
         GChaos.LlamaThreads := I;
+      {   - AI backend mode + dedicated GGUF model path: True = Local Llama
+        (Offline GGUF), False (default) = Cloud / API Presets. The radio
+        decides which endpoint EnsureAIClient / ApplyAiSettingsToChaos
+        push - the endpoint edits above stay the pure Cloud / API Presets
+        values, and 'local://llama' never lands in [AI] BaseUrl again.
+        Older ai.ini files without the keys keep the cloud mode with an
+        empty GGUF path (the migration below lifts an old in-place pick
+        over). }
+      if rbAiLocalLlama <> nil then
+        rbAiLocalLlama.IsChecked := Ini.ReadBool('AI', 'LlamaUseLocal', False);
+      if FLlamaModelEdit <> nil then
+        FLlamaModelEdit.Text := Ini.ReadString('AI', 'LlamaModelPath', '');
+      {   - OLD ai.ini migration: builds before the backend split stored a
+        picked GGUF model AS the endpoint ('local://llama' in [AI] BaseUrl
+        + the file path in [AI] Model). Lift that pick into the dedicated
+        llama fields and restore the default cloud endpoint, so a later
+        edit / SavePresetFromCurrent can never copy 'local://llama' over
+        the active [Preset_x] entry. A new-style file (LlamaModelPath
+        already set) keeps its stored path. }
+      if SameText(FBaseUrlEdit.Text, 'local://llama') then
+      begin
+        if rbAiLocalLlama <> nil then
+          rbAiLocalLlama.IsChecked := True;
+        if (FLlamaModelEdit <> nil) and (Trim(FLlamaModelEdit.Text) = '') then
+          FLlamaModelEdit.Text := FModelEdit.Text;
+        FBaseUrlEdit.Text := 'http://localhost:11434/v1/chat/completions';
+        FModelEdit.Text := 'llama3.2';
+      end;
       {   - webcam section (face follow / auto glance): the checkboxes + the
         interval spin mirror ai.ini [Webcam]; the GUARD keeps this fill from
         firing the toggle handlers (they would stop/start the camera while
@@ -3740,8 +3998,31 @@ if not visible then Exit;
       Ini.WriteBool('Voice', 'SttEnabled', FSttEnableCheck.IsChecked);
     if FMicLipSyncCheck <> nil then
       Ini.WriteBool('Voice', 'MicLipSyncOnly', FMicLipSyncCheck.IsChecked);
+    {   - STT engine + whisper options: 0 = Vosk (fast streaming), 1 =
+      Whisper (multilingual + GPU). The model path key is written by the
+      engine that currently OWNS the model combo (FModelComboListsWhisper):
+      in the Whisper mode the pick lands in [Voice] WhisperModel and
+      [Models] VoskModelDir keeps its stored Vosk directory, in the Vosk
+      mode the classic key is written and WhisperModel stays untouched -
+      an engine switch can never wipe the other engine's stored model. }
+    if FSttEngineCombo <> nil then
+      Ini.WriteInteger('Voice', 'SttEngine', FSttEngineCombo.ItemIndex);
+    if FWhisperLangCombo <> nil then
+    begin
+      if FWhisperLangCombo.ItemIndex >= 0 then
+        Ini.WriteString('Voice', 'WhisperLanguage', FWhisperLangCombo.Items[FWhisperLangCombo.ItemIndex])
+      else
+        Ini.WriteString('Voice', 'WhisperLanguage', 'auto');
+    end;
+    if FWhisperGpuCheck <> nil then
+      Ini.WriteBool('Voice', 'WhisperUseGPU', FWhisperGpuCheck.IsChecked);
     if FVoskCombo <> nil then
-      Ini.WriteString('Models', 'VoskModelDir', SelectedVoskDir);
+    begin
+      if WhisperEngineSelected and FModelComboListsWhisper then
+        Ini.WriteString('Voice', 'WhisperModel', SelectedVoskDir)
+      else if (not WhisperEngineSelected) and (not FModelComboListsWhisper) then
+        Ini.WriteString('Models', 'VoskModelDir', SelectedVoskDir);
+    end;
     if FPiperCombo <> nil then
       Ini.WriteString('Models', 'PiperVoice', SelectedPiperVoice);
     if FBaseUrlEdit <> nil then
@@ -3774,6 +4055,16 @@ if not visible then Exit;
       Ini.WriteInteger('AI', 'LlamaThreads', GChaos.LlamaThreads)
     else
       Ini.WriteInteger('AI', 'LlamaThreads', 4);
+    {   - AI backend mode + dedicated GGUF model path: True = Local Llama
+      (Offline GGUF), False (default) = Cloud / API Presets. The cloud
+      endpoint keys above never carry 'local://llama' anymore - the
+      offline pick lives in its own key, so a GGUF browse or a mode
+      switch can never overwrite the stored endpoint or the active
+      [Preset_x] ring entry. }
+    if rbAiLocalLlama <> nil then
+      Ini.WriteBool('AI', 'LlamaUseLocal', rbAiLocalLlama.IsChecked);
+    if FLlamaModelEdit <> nil then
+      Ini.WriteString('AI', 'LlamaModelPath', FLlamaModelEdit.Text);
 
     {   - webcam section: face follow flag, auto glance flag + its
       interval (seconds, 15..300, default 60). A missing control (panel
@@ -3882,7 +4173,14 @@ begin
     GChaos.LlamaThreads := 4;
   { AI client on demand - INDEPENDENT of both voice toggles: text chat works
     with the whole audio stack off. }
-  GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+  {   - backend split: Local Llama (Offline GGUF) runs the in-process
+    backend with the DEDICATED model path (empty API key) while the cloud
+    endpoint edits and the active [Preset_x] ring stay untouched; Cloud /
+    API Presets pushes the endpoint edits exactly as they stand. }
+  if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
+    GChaos.EnsureAIClient('local://llama', FLlamaModelEdit.Text, '', FSystemPromptEdit.Text)
+  else
+    GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
   {   - keep the failover notification wired after every (re)creation
     of the client: EnsureAIClient may have created a fresh instance whose
     OnPresetChanged is nil until this line runs. }
@@ -3897,6 +4195,33 @@ begin
     mic + Vosk, answers as text + gestures). }
   GChaos.VoiceTtsEnabled := FTtsEnableCheck.IsChecked;
   GChaos.VoiceSttEnabled := FSttEnableCheck.IsChecked;
+  {   - STT engine + whisper settings onto the avatar BEFORE the
+    activation: sttVosk keeps the classic fast streaming recognizer,
+    sttWhisper builds TYutaniWhisperSTT from the picked GGML *.bin file
+    (multilingual + punctuation, GPU via Vulkan). All four values ride
+    into the avatar's rebuild comparison, so an engine / whisper switch
+    tears down and rebuilds the pipeline cleanly. The whisper model file
+    is handed over only in the Whisper mode (the combo lists the scanned
+    whisper\\*.bin files there); the Vosk mode clears it - the pipeline
+    consumes it only when sttWhisper is active. }
+  if WhisperEngineSelected then
+    GChaos.SttEngine := sttWhisper
+  else
+    GChaos.SttEngine := sttVosk;
+  if WhisperEngineSelected and FModelComboListsWhisper then
+    GChaos.WhisperModelFile := SelectedVoskDir
+  else
+    GChaos.WhisperModelFile := '';
+  if FWhisperLangCombo <> nil then
+  begin
+    if FWhisperLangCombo.ItemIndex >= 0 then
+      GChaos.WhisperLanguage := FWhisperLangCombo.Items[FWhisperLangCombo.ItemIndex]
+    else
+      GChaos.WhisperLanguage := 'auto';
+  end
+  else
+    GChaos.WhisperLanguage := 'auto';
+  GChaos.WhisperUseGPU := (FWhisperGpuCheck = nil) or FWhisperGpuCheck.IsChecked;
   if FTtsEnableCheck.IsChecked or FSttEnableCheck.IsChecked then
     { Hand the LIVE model picks over so the pipeline loads exactly what the
       combos show (empty picks degrade to text chat + SAPI TTS). The heavy
@@ -4052,11 +4377,11 @@ var
   Dlg: TOpenDialog;
 begin
   { Browse .gguf...: picks a local GGUF model for the built-in in-process
-    Llama backend. A pick switches the endpoint to local://llama, puts the
-    full path into the model edit and persists + pushes everything at once
-    (OnAiSettingChange -> ai.ini, live client AND the active preset ring,
-    so the pick survives restarts and preset switches). Cancel leaves
-    everything untouched. }
+    Llama backend. The pick goes into the DEDICATED llama model edit and
+    selects the Local Llama radio - the Cloud / API Presets endpoint edits
+    (Base URL / Model / API key) and the active [Preset_x] ring entry are
+    NEVER written, so a later switch back to the cloud preset restores it
+    exactly as it stood. Cancel leaves everything untouched. }
   Dlg := TOpenDialog.Create(Self);
   try
     Dlg.Title := 'Select local GGUF model';
@@ -4064,23 +4389,54 @@ begin
     Dlg.InitialDir := ExtractFilePath(ParamStr(0));
     if not Dlg.Execute then
       Exit;
-    FBaseUrlEdit.Text := 'local://llama';
-    FModelEdit.Text := Dlg.FileName;
-    OnAiSettingChange(nil);
+    FLlamaModelEdit.Text := Dlg.FileName;
+    { Selecting the radio fires OnAiBackendModeChange (persist + push the
+      offline backend onto the live client). When Local Llama was already
+      the active mode the assignment is a no-op - persist + push
+      explicitly so the freshly typed path still goes live. }
+    if not rbAiLocalLlama.IsChecked then
+      rbAiLocalLlama.IsChecked := True
+    else
+      OnAiBackendModeChange(nil);
   finally
     Dlg.Free;
   end;
 end;
 
-procedure TForm2.OnLlamaSettingChange(Sender: TObject);
+procedure TForm2.OnAiBackendModeChange(Sender: TObject);
 begin
-  { GUARD: see OnTtsEnableToggle - the INI load fills the checkbox / spin
-    programmatically and must not re-save the file mid-load. }
+  { Group uncheck: FMX fires the group sibling's OnChange (IsChecked =
+    False) on every radio switch - only the CHECKED radio drives the
+    switch, an explicit nil-Sender call (Browse .gguf... pick) always
+    runs. }
+  if (Sender is TRadioButton) and (not TRadioButton(Sender).IsChecked) then
+    Exit;
+  { GUARD: the radio selection is also re-applied while LoadAiSettings
+    pushes INI values into the controls - those are not user picks. }
   if FLoadingAiSettings then
     Exit;
-  { GPU offload / thread count for the in-process GGUF backend: persist
-    and re-apply onto the avatar - a changed value reloads the local
-    model with the new settings on the next ask. }
+  { Backend switch: persist the new mode and re-apply onto the avatar.
+    Cloud / API Presets: the endpoint edits + system prompt go straight
+    into EnsureAIClient and the active [Preset_x] ring entry re-syncs -
+    the cloud pick is restored EXACTLY as the edits hold it. Local Llama
+    (Offline GGUF): 'local://llama' + the dedicated GGUF model path (with
+    an empty API key) go into EnsureAIClient while the cloud edits and
+    the [Preset_x] ring stay untouched. }
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnLlamaSettingChange(Sender: TObject);
+begin
+  { GUARD: see OnTtsEnableToggle - the INI load fills the checkbox / spin /
+    model edit programmatically and must not re-save the file mid-load. }
+  if FLoadingAiSettings then
+    Exit;
+  { GPU offload / thread count / GGUF model path for the in-process
+    backend: persist and re-apply onto the avatar - a changed value
+    reconfigures the local://llama endpoint (and reloads the local model
+    with the new settings on the next ask). The cloud endpoint keys and
+    the [Preset_x] ring are not touched. }
   SaveAiSettings;
   ApplyAiSettingsToChaos;
 end;
@@ -4427,6 +4783,12 @@ begin
       SaveAiSettings must not lose the switch. }
     if GChaos.AIClient <> nil then
       GChaos.AIClient.SavePresets(GetAiIniPath);
+    { An explicit preset pick is a Cloud / API Presets action: flip the
+      backend radio back (its OnChange persists + re-applies the preset's
+      endpoint through EnsureAIClient) so the panel state and the live
+      client agree on the cloud backend again. }
+    if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
+      rbAiCloudPreset.IsChecked := True;
     SaveAiSettings;
   end;
 end;
@@ -4437,6 +4799,12 @@ begin
     ini follows immediately. No combo rebuild needed - name and model may
     have changed though, so refresh for the label. }
   if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  { Local Llama (Offline GGUF) active: SavePresetFromCurrent would clone
+    the client's CURRENT state ('local://llama' + the GGUF path) over the
+    selected cloud preset - the [Preset_x] ring stays untouched in this
+    mode. }
+  if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
     Exit;
   if (FAiPresetCombo.ItemIndex >= 0) and GChaos.AIClient.SavePresetFromCurrent(Integer(FAiPresetCombo.Items.Objects[FAiPresetCombo.ItemIndex])) then
   begin
@@ -4451,6 +4819,11 @@ begin
     URL / key / model first, then presses New to keep the previous preset
     intact). The fresh entry becomes active; combo + ini follow. }
   if (not Assigned(GChaos)) or (GChaos.AIClient = nil) then
+    Exit;
+  { Local Llama (Offline GGUF) active: AddPresetFromCurrent would clone
+    the client's CURRENT state ('local://llama' + the GGUF path) into the
+    [Preset_x] ring - the cloud presets stay untouched in this mode. }
+  if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
     Exit;
   if GChaos.AIClient.AddPresetFromCurrent >= 0 then
   begin
@@ -4601,16 +4974,43 @@ end;
 procedure TForm2.OnBrowseVosk(Sender: TObject);
 var
   Dir: string;
+  Dlg: TOpenDialog;
 begin
-  { Manual folder pick: ANY path / language works (the INI stores it, the
-    pipeline loads it), independent of the auto-scan folders. The combo
-    shows the short folder name, the parallel array keeps the full path. }
-  Dir := '';
-  if SelectDirectory('Select Vosk model folder', ExtractFilePath(ParamStr(0)), Dir) then
+  {   - engine-aware browse: the Whisper mode picks a GGML model FILE
+    (whisper.cpp consumes single whisper\*.bin files) through an open
+    dialog filtered to *.bin and starting in <ExeDir>\whisper; the Vosk
+    mode keeps the folder picker. Both feed the SAME combo + parallel
+    array (short display name, full path) and persist + re-apply
+    immediately. }
+  if WhisperEngineSelected then
   begin
-    SelectModelEntry(FVoskCombo, FVoskPaths, Dir);
-    SaveAiSettings;
-    ApplyAiSettingsToChaos;
+    Dlg := TOpenDialog.Create(nil);
+    try
+      Dlg.Title := 'Select Whisper GGML model';
+      Dlg.Filter := 'Whisper GGML Models (*.bin)|*.bin';
+      Dlg.InitialDir := ExtractFilePath(ParamStr(0)) + 'whisper';
+      if Dlg.Execute then
+      begin
+        SelectModelEntry(FVoskCombo, FVoskPaths, Dlg.FileName);
+        SaveAiSettings;
+        ApplyAiSettingsToChaos;
+      end;
+    finally
+      Dlg.Free;
+    end;
+  end
+  else
+  begin
+    { Manual folder pick: ANY path / language works (the INI stores it, the
+      pipeline loads it), independent of the auto-scan folders. The combo
+      shows the short folder name, the parallel array keeps the full path. }
+    Dir := '';
+    if SelectDirectory('Select Vosk model folder', ExtractFilePath(ParamStr(0)), Dir) then
+    begin
+      SelectModelEntry(FVoskCombo, FVoskPaths, Dir);
+      SaveAiSettings;
+      ApplyAiSettingsToChaos;
+    end;
   end;
 end;
 
@@ -4627,6 +5027,112 @@ begin
   end;
 end;
 
+function TForm2.WhisperEngineSelected: Boolean;
+begin
+  { Current STT engine pick (0 = Vosk, 1 = Whisper); a nil combo (panel
+    not built) keeps the Vosk default. }
+  Result := (FSttEngineCombo <> nil) and (FSttEngineCombo.ItemIndex = 1);
+end;
+
+procedure TForm2.UpdateSttEngineUi;
+var
+  WhisperOn: Boolean;
+begin
+  { Whisper option row + model combo caption follow the engine pick: the
+    language / GPU row grays out in the Vosk mode (stays VISIBLE so the
+    tab layout never shifts) and the caption names the combo's active
+    scan source. }
+  if FSttEngineCombo = nil then
+    Exit;
+  WhisperOn := FSttEngineCombo.ItemIndex = 1;
+  if FWhisperLangLbl <> nil then
+    FWhisperLangLbl.Enabled := WhisperOn;
+  if FWhisperLangCombo <> nil then
+    FWhisperLangCombo.Enabled := WhisperOn;
+  if FWhisperGpuCheck <> nil then
+    FWhisperGpuCheck.Enabled := WhisperOn;
+  if FSttModelLbl <> nil then
+  begin
+    if WhisperOn then
+      FSttModelLbl.Text := 'Whisper GGML Model (auto-scan whisper\\*.bin):'
+    else
+      FSttModelLbl.Text := 'Vosk STT Model (auto-scan vosk\\*):';
+  end;
+end;
+
+procedure TForm2.SelectEngineModelFromIni;
+var
+  Ini: TMemIniFile;
+  S: string;
+begin
+  { Re-selects the persisted model of the ACTIVE engine after a re-fill of
+    the model combo (engine switch / reload): the Whisper mode restores
+    [Voice] WhisperModel, the Vosk mode [Models] VoskModelDir. A missing /
+    vanished path leaves the first scanned entry selected (the fill's own
+    default) - same degrade as LoadAiSettings. }
+  if FVoskCombo = nil then
+    Exit;
+  if not FileExists(GetAiIniPath) then
+    Exit;
+  Ini := TMemIniFile.Create(GetAiIniPath);
+  try
+    if WhisperEngineSelected then
+    begin
+      S := Ini.ReadString('Voice', 'WhisperModel', '');
+      if (S <> '') and FileExists(S) then
+        SelectModelEntry(FVoskCombo, FVoskPaths, S);
+    end
+    else
+    begin
+      S := Ini.ReadString('Models', 'VoskModelDir', '');
+      if (S <> '') and DirectoryExists(S) then
+        SelectModelEntry(FVoskCombo, FVoskPaths, S);
+    end;
+  finally
+    Ini.Free;
+  end;
+end;
+
+procedure TForm2.OnSttEngineChange(Sender: TObject);
+begin
+  { GUARD: the engine combo's selection is also re-applied while
+    LoadAiSettings pushes INI values into the controls - those are not
+    user picks. }
+  if FLoadingAiSettings then
+    Exit;
+  { Engine switch: persist the new pick FIRST (the model path keys are
+    guarded by the combo's scan mode, which still lists the OLD engine's
+    models here - so both engines' stored models survive), then re-scan
+    the model combo for the new engine's source and restore the persisted
+    model of the new engine. The re-fill runs under the load guard: the
+    combo's ItemIndex changes would otherwise fire OnVoskComboChange and
+    apply the FIRST scanned entry before the stored pick got re-selected. }
+  UpdateSttEngineUi;
+  SaveAiSettings;
+  FLoadingAiSettings := True;
+  try
+    FillModelCombos;
+    SelectEngineModelFromIni;
+  finally
+    FLoadingAiSettings := False;
+  end;
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
+procedure TForm2.OnWhisperOptionChange(Sender: TObject);
+begin
+  { GUARD: see OnSttEngineChange. }
+  if FLoadingAiSettings then
+    Exit;
+  { Whisper language / GPU pick: persist and re-apply - both ride into the
+    avatar's whisper settings; a live pipeline consumes the language at
+    its next decode after a rebuild and the GPU flag at the next model
+    load. }
+  SaveAiSettings;
+  ApplyAiSettingsToChaos;
+end;
+
 procedure TForm2.OnReloadModels(Sender: TObject);
 var
   VoskSel, PiperSel: string;
@@ -4637,8 +5143,11 @@ begin
   FillModelCombos;
   { Re-select the previously picked full paths (re-added on top when the
     re-scan no longer lists them - e.g. an external drive vanished and the
-    pick should still survive in the INI). }
-  if (VoskSel <> '') and (DirectoryExists(VoskSel)) then
+    pick should still survive in the INI). The Vosk slot holds a model
+    DIRECTORY in the Vosk mode and a GGML *.bin model FILE in the Whisper
+    mode, so both existence tests are tried - exactly the piper branch's
+    combined check. }
+  if (VoskSel <> '') and (DirectoryExists(VoskSel) or FileExists(VoskSel)) then
     SelectModelEntry(FVoskCombo, FVoskPaths, VoskSel);
   if (PiperSel <> '') and ((DirectoryExists(PiperSel)) or FileExists(PiperSel)) then
     SelectModelEntry(FPiperCombo, FPiperPaths, PiperSel);
@@ -4659,6 +5168,14 @@ begin
     archives (vits-piper-* folders) the auto-scan expects. }
   ShellExecute(0, 'open', 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models', nil, nil, SW_SHOWNORMAL);
 end;
+procedure TForm2.OnDownloadWhisperClick(Sender: TObject);
+begin
+  { Official whisper.cpp GGML model tree on Hugging Face: the ggml-*.bin
+    files the whisper\\*.bin model scan expects land here. ShellExecute
+    with 'open' launches the default browser. }
+  ShellExecute(0, 'open', 'https://huggingface.co/ggerganov/whisper.cpp/tree/main', nil, nil, SW_SHOWNORMAL);
+end;
+
 {  : OnDownloadSherpaDlls is gone with its button - the
   sherpa-onnx DLLs ship inside the release, nothing to fetch. }
 
@@ -4859,15 +5376,25 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
   begin
-    GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
-    { Keep the ACTIVE LLM preset synchronized with the edits: the client
-      stores its own [Preset_x] ring, and a stale ring entry would push
-      its old endpoint / API key / model back over these edits on the
-      next startup activation. }
-    if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+    { Local Llama (Offline GGUF) selected: the live client keeps running
+      the in-process backend with the DEDICATED model path (empty API
+      key). The cloud endpoint edits still persist above - but they must
+      NOT reach the client or the [Preset_x] ring here, so the active
+      cloud preset can never be overwritten with 'local://llama'. }
+    if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
+      GChaos.EnsureAIClient('local://llama', FLlamaModelEdit.Text, '', FSystemPromptEdit.Text)
+    else
     begin
-      GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
-      GChaos.AIClient.SavePresets(GetAiIniPath);
+      GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+      { Keep the ACTIVE LLM preset synchronized with the edits: the client
+        stores its own [Preset_x] ring, and a stale ring entry would push
+        its old endpoint / API key / model back over these edits on the
+        next startup activation. }
+      if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+      begin
+        GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
+        GChaos.AIClient.SavePresets(GetAiIniPath);
+      end;
     end;
   end;
 end;
@@ -4884,14 +5411,22 @@ begin
   SaveAiSettings;
   if Assigned(GChaos) then
   begin
-    GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
-    { Same active-preset sync as OnAiSettingChange: a pasted endpoint /
-      key / model must also reach the [Preset_x] ring or the next startup
-      activation overwrites it with the stale entry. }
-    if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+    { Local Llama (Offline GGUF) selected: keep the live client on the
+      in-process backend - see OnAiSettingChange (the [Preset_x] ring
+      stays untouched in this mode). }
+    if (rbAiLocalLlama <> nil) and rbAiLocalLlama.IsChecked then
+      GChaos.EnsureAIClient('local://llama', FLlamaModelEdit.Text, '', FSystemPromptEdit.Text)
+    else
     begin
-      GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
-      GChaos.AIClient.SavePresets(GetAiIniPath);
+      GChaos.EnsureAIClient(FBaseUrlEdit.Text, FModelEdit.Text, FApiKeyEdit.Text, FSystemPromptEdit.Text);
+      { Same active-preset sync as OnAiSettingChange: a pasted endpoint /
+        key / model must also reach the [Preset_x] ring or the next startup
+        activation overwrites it with the stale entry. }
+      if (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
+      begin
+        GChaos.AIClient.SavePresetFromCurrent(GChaos.AIClient.ActivePresetIndex);
+        GChaos.AIClient.SavePresets(GetAiIniPath);
+      end;
     end;
   end;
 end;

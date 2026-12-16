@@ -1,4 +1,4 @@
-﻿unit Yutani.Chaos.Skia.GPU;
+unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
  *  Yutani C.H.A.O.S. Skia GPU v0.54 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
@@ -1274,6 +1274,29 @@ type
       running pipeline, with changed paths tears it down and rebuilds. }
     FActiveVoskModelDir: string;
     FActivePiperVoice: string;
+{$IFDEF MSWINDOWS}
+    {   - STT engine pick + whisper settings the NEXT pipeline build uses
+      (ai.ini [Voice] SttEngine / WhisperModel / WhisperLanguage /
+      WhisperUseGPU, pushed by the panel's Voice tab): sttVosk keeps the
+      classic fast streaming recognizer (model DIRECTORY), sttWhisper
+      builds TYutaniWhisperSTT from a GGML *.bin model FILE (multilingual,
+      punctuation, GPU via Vulkan). Stored on the avatar so the picks
+      survive pipeline rebuilds - SetupVoicePipeline forwards them onto
+      the pipeline right before Setup. }
+    FSttEngine: TSttEngineType;
+    FWhisperModelFile: string;
+    FWhisperLanguage: string;
+    FWhisperUseGPU: Boolean;
+    { Last STT configuration a pipeline was actually built with (see
+      FActiveVoskModelDir above): the engine type and the whisper settings
+      join the same-paths comparison in ActivatePendingVoice, so an engine
+      / whisper pick change rebuilds the pipeline exactly like a changed
+      model path does. }
+    FActiveSttEngine: TSttEngineType;
+    FActiveWhisperModelFile: string;
+    FActiveWhisperLanguage: string;
+    FActiveWhisperUseGPU: Boolean;
+{$ENDIF}
     { ----   - Paket B: system senses + avatar touch poke ------------------
 
 
@@ -1880,7 +1903,21 @@ type
       .onnx.json sidecar, default 1) - the panel clamps its Speaker ID
       spinner against this. }
     property VoiceSpeakerCount: Integer read GetVoiceSpeakerCount;
-{$ENDIF}
+    {   - STT engine + whisper settings for the NEXT pipeline build (the
+      panel pushes the ai.ini [Voice] picks here before
+      ActivatePendingVoiceAsync): sttVosk = fast streaming Vosk recognizer,
+      sttWhisper = offline whisper.cpp (multilingual + punctuation, GPU
+      via Vulkan). WhisperModelFile is the GGML *.bin model FILE path,
+      consumed only in the sttWhisper mode (Vosk keeps its model
+      directory); WhisperLanguage is an ISO code or 'auto' (detect per
+      decode); WhisperUseGPU lets whisper.cpp enable its GPU backends at
+      model load. All four ride into ActivatePendingVoice's rebuild
+      comparison, so a changed pick tears down and rebuilds cleanly. }
+    property SttEngine: TSttEngineType read FSttEngine write FSttEngine;
+    property WhisperModelFile: string read FWhisperModelFile write FWhisperModelFile;
+    property WhisperLanguage: string read FWhisperLanguage write FWhisperLanguage;
+    property WhisperUseGPU: Boolean read FWhisperUseGPU write FWhisperUseGPU;
+  {$ENDIF}
     {   - LLM master switch: False makes AskAI ignore incoming chat
       requests (offline demos without HTTP-429 quota noise); voice /
       direct speak are unaffected. Mirrors the panel's "Enable AI (LLM
@@ -3403,6 +3440,18 @@ begin
 {$IFDEF MSWINDOWS}
   FAIClient := nil;
   FVoicePipeline := nil;
+  {   - STT engine defaults: the classic Vosk fast streaming recognizer
+    with the whisper settings inert ('auto' language, GPU on for the
+    whisper path); the panel pushes the ai.ini [Voice] picks onto these
+    before every pipeline activation. }
+  FSttEngine := sttVosk;
+  FWhisperModelFile := '';
+  FWhisperLanguage := 'auto';
+  FWhisperUseGPU := True;
+  FActiveSttEngine := sttVosk;
+  FActiveWhisperModelFile := '';
+  FActiveWhisperLanguage := '';
+  FActiveWhisperUseGPU := False;
 {$ENDIF}
   FVoiceTtsEnabled := False;
   FVoiceSttEnabled := False;
@@ -4131,6 +4180,7 @@ end;
 procedure TSkChaos.ActivatePendingVoice(const AVoskModelDir: string = ''; const APiperVoice: string = '');
 var
   AVoskModelDirBefore, APiperVoiceBefore: string;
+  AWhisperFileBefore: string;
 begin
   { Public entry point for the controls panel: mark the intent and try the
     setup right away with the given model paths (empty strings leave STT off
@@ -4139,15 +4189,21 @@ begin
     pipeline keeps a loaded Vosk model / piper voice that Setup refuses to
     swap (Setup called twice raises), so a fresh instance is the only way a
     new model pick takes effect without an app restart. Same paths (panel
-    re-sync at startup) keep the running pipeline untouched. }
+    re-sync at startup) keep the running pipeline untouched. The STT engine
+    pick and the whisper settings join the comparison - a switch between
+    Vosk and Whisper (or a changed whisper model / language / GPU pick)
+    rebuilds exactly like a changed model path. }
   FPendingVoiceActivation := True;
   if FVoicePipeline <> nil then
   begin
-    if SameText(FActiveVoskModelDir, AVoskModelDir) and SameText(FActivePiperVoice, APiperVoice) then
+    if SameText(FActiveVoskModelDir, AVoskModelDir) and SameText(FActivePiperVoice, APiperVoice) and
+       (FActiveSttEngine = FSttEngine) and SameText(FActiveWhisperModelFile, FWhisperModelFile) and
+       SameText(FActiveWhisperLanguage, FWhisperLanguage) and (FActiveWhisperUseGPU = FWhisperUseGPU) then
       Exit;
     AVoskModelDirBefore := FActiveVoskModelDir;
     APiperVoiceBefore := FActivePiperVoice;
-    AppendDebugLog(Format('Voice pipeline re-activation: vosk "%s" -> "%s", piper "%s" -> "%s" (rebuilding)', [AVoskModelDirBefore, AVoskModelDir, APiperVoiceBefore, APiperVoice]));
+    AWhisperFileBefore := FActiveWhisperModelFile;
+    AppendDebugLog(Format('Voice pipeline re-activation: stt engine %d, vosk "%s" -> "%s", whisper "%s" -> "%s", piper "%s" -> "%s" (rebuilding)', [Ord(FSttEngine), AVoskModelDirBefore, AVoskModelDir, AWhisperFileBefore, FWhisperModelFile, APiperVoiceBefore, APiperVoice]));
     try
       FreeAndNil(FVoicePipeline);
     except
@@ -4157,6 +4213,10 @@ begin
   end;
   FActiveVoskModelDir := AVoskModelDir;
   FActivePiperVoice := APiperVoice;
+  FActiveSttEngine := FSttEngine;
+  FActiveWhisperModelFile := FWhisperModelFile;
+  FActiveWhisperLanguage := FWhisperLanguage;
+  FActiveWhisperUseGPU := FWhisperUseGPU;
   if FVoiceTtsEnabled or FVoiceSttEnabled then
     SetupVoicePipeline(AVoskModelDir, APiperVoice);
 end;
@@ -4246,6 +4306,7 @@ end;
 procedure TSkChaos.SetupVoicePipeline(const AVoskModelDir, APiperVoice: string);
 var
   PiperModel, PiperTokens, PiperEspeak, PiperLexicon: string;
+  SttModel: string;
 begin
   { Never raise out of here on missing models: a broken microphone or
     MiniAudio failure raises from Setup and is caught below, but absent
@@ -4283,7 +4344,23 @@ begin
       PiperLexicon := '';
     end;
   end;
-  if AVoskModelDir <> '' then
+  {   - STT model resolution by engine: the whisper engine consumes a GGML
+    *.bin model FILE (WhisperModelFile, pushed by the panel from
+    ai.ini [Voice] WhisperModel), the Vosk engine keeps the scanned model
+    DIRECTORY (AVoskModelDir). An empty result leaves STT inactive and
+    degrades exactly like a missing Vosk model. }
+  if FSttEngine = sttWhisper then
+    SttModel := FWhisperModelFile
+  else
+    SttModel := AVoskModelDir;
+  if FSttEngine = sttWhisper then
+  begin
+    if SttModel <> '' then
+      AppendDebugLog(Format('Voice pipeline setup: whisper model file "%s" (gpu: %d, language: %s)', [SttModel, Ord(FWhisperUseGPU), FWhisperLanguage]))
+    else
+      AppendDebugLog('Voice pipeline setup: no Whisper model file (STT off)');
+  end
+  else if AVoskModelDir <> '' then
     AppendDebugLog(Format('Voice pipeline setup: vosk model dir "%s"', [AVoskModelDir]))
   else
     AppendDebugLog('Voice pipeline setup: no Vosk model dir (STT off)');
@@ -4304,13 +4381,27 @@ begin
     { The split toggles flow straight through: TTS-only builds engine + TTS
       (no capture device, no libvosk), STT-only builds capture + Vosk and
       answers arrive as text + gestures. }
-    FVoicePipeline.Setup(AVoskModelDir, PiperModel, PiperTokens, PiperEspeak, FVoiceTtsEnabled, FVoiceSttEnabled);
+    {   - STT engine + whisper settings BEFORE Setup: the engine pick
+      decides which recognizer the pipeline builds (sttVosk = fast
+      streaming, sttWhisper = whisper.cpp with GPU + language), and the
+      whisper settings are consumed right at the model load inside Setup. }
+    FVoicePipeline.SttEngine := FSttEngine;
+    FVoicePipeline.WhisperLanguage := FWhisperLanguage;
+    FVoicePipeline.WhisperUseGPU := FWhisperUseGPU;
+    FVoicePipeline.Setup(SttModel, PiperModel, PiperTokens, PiperEspeak, FVoiceTtsEnabled, FVoiceSttEnabled);
     { Setup survived: report which engine combination went live (Vosk status
       comes from the pipeline's own events - the OnFallback handler logs a
       missing model / DLL - so here the success side is all we know). }
     if FVoicePipeline <> nil then
     begin
-      if FVoiceSttEnabled and (AVoskModelDir <> '') then
+      if FVoiceSttEnabled and (FSttEngine = sttWhisper) then
+      begin
+        if SttModel <> '' then
+          AppendDebugLog('Whisper STT active: ' + SttModel)
+        else
+          AppendDebugLog('Whisper STT off (no model file)');
+      end
+      else if FVoiceSttEnabled and (AVoskModelDir <> '') then
         AppendDebugLog('Vosk STT active: ' + AVoskModelDir)
       else if FVoiceSttEnabled then
         AppendDebugLog('Vosk STT off (no model dir)')

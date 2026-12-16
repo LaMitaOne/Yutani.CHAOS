@@ -48,7 +48,7 @@ interface
 uses
   System.SysUtils, System.Classes, System.Math, System.IOUtils, Winapi.Windows,
   MMSystem, MiniAudio4Delphi, Yutani.Audio.Vosk,
-  Yutani.Audio.PiperTTS;
+  Yutani.Audio.PiperTTS, Yutani.Audio.Whisper;
 
 const
   // ma_device_config field offsets on Win64 (see miniaudio.h, struct
@@ -71,6 +71,11 @@ type
   TVoicePipelineHeard = procedure(Sender: TObject; const AText: string; AIsFinal: Boolean) of object;
 
   TVoicePipelineMessage = procedure(Sender: TObject; const AMsg: string) of object;
+  { STT engine the pipeline builds on Setup: sttVosk = fast streaming
+    recognizer (libvosk.dll, model DIRECTORY), sttWhisper = offline
+    whisper.cpp recognizer (whisper.dll, multilingual + punctuation, GPU
+    via Vulkan, GGML model FILE). }
+  TSttEngineType = (sttVosk, sttWhisper);
   { ----   - optional synthesizer & SoundFont audio tools ------------------
     Two independent, DYNAMICALLY loaded audio-tool DLLs (both optional, both
     silent no-ops when absent):
@@ -95,6 +100,22 @@ type
     FEngine: Pointer;              // ma_engine (allocated, owned)
     FDevice: Pointer;              // ma_device (allocated, owned)
     FStt: TYutaniVoskSTT;
+    {   - second recognizer flavor (whisper.cpp): only ONE of FStt /
+      FWhisperStt is alive at a time, chosen by SttEngine before Setup.
+      Whisper decodes asynchronously on its own worker thread, so the
+      capture callback only converts + ring-writes (FeedPCM16 is lock-free
+      SPSC) and never blocks the audio device. }
+    FWhisperStt: TYutaniWhisperSTT;
+    { STT engine pick consumed by Setup (default sttVosk = the classic
+      fast streaming recognizer). }
+    FSttEngine: TSttEngineType;
+    { Whisper decoder language: ISO code ('de' / 'en' / ...) or 'auto'
+      (default - whisper auto-detects per decode and handles code-switching). }
+    FWhisperLanguage: string;
+    { Whisper GPU (Vulkan) acceleration, consumed at the model load in
+      Setup: True (default) lets whisper.cpp enable its GPU backends
+      automatically with the built-in CPU fallback. }
+    FWhisperUseGPU: Boolean;
     FTts: TYutaniPiperTTS;
     FDeviceBuffer: TArray<Byte>;   // ma_device_config storage
     FAutoReply: Boolean;           // demo behavior: echo recognized text
@@ -226,6 +247,20 @@ type
       but FeedPCM16 discards all audio. Assigning False resumes live
       recognition on a clean recognizer. }
     property MicMuted: Boolean read GetMicMuted write SetMicMuted;
+
+    { STT engine the NEXT Setup call builds: sttVosk (fast streaming,
+      default) or sttWhisper (multilingual + punctuation, GPU via Vulkan).
+      Assign before Setup / pipeline activation - the recognizer kind is a
+      construction-time choice of the pipeline instance. }
+    property SttEngine: TSttEngineType read FSttEngine write FSttEngine;
+    { Whisper decoder language for the sttWhisper engine: ISO code
+      ('de', 'en', ...) or 'auto' (default). Applied to the recognizer
+      right after the model load in Setup; takes effect at the NEXT decode. }
+    property WhisperLanguage: string read FWhisperLanguage write FWhisperLanguage;
+    { Whisper GPU (Vulkan) acceleration for the sttWhisper engine,
+      consumed when Setup loads the GGML model: True (default) lets
+      whisper.cpp pick its GPU backends automatically. }
+    property WhisperUseGPU: Boolean read FWhisperUseGPU write FWhisperUseGPU;
 
     { Recognition results (worker thread of the capture callback!). }
     property OnHeard: TVoicePipelineHeard read FOnHeard write FOnHeard;
@@ -866,7 +901,12 @@ begin
     { Guard for the pure LipSyncOnly mode: the capture device runs without
       a Vosk model (FStt = nil), so feeding the recognizer would AV. }
     if Pipeline.FStt <> nil then
-      Pipeline.FStt.FeedPCM16(pInput, frameCount * 2); // s16 mono: 2 bytes/frame
+      Pipeline.FStt.FeedPCM16(pInput, frameCount * 2) // s16 mono: 2 bytes/frame
+    else if Pipeline.FWhisperStt <> nil then
+      {   - whisper feed: converts S16 -> float and publishes into the
+        lock-free SPSC ring buffer, so the audio callback thread never
+        blocks (the whisper decode itself runs on the worker thread). }
+      Pipeline.FWhisperStt.FeedPCM16(pInput, frameCount * 2);
   end;
 end;
 {------------------------------------------------------------------------------}
@@ -879,6 +919,10 @@ begin
   FEngine := nil;
   FDevice := nil;
   FStt := nil;
+  FWhisperStt := nil;
+  FSttEngine := sttVosk;
+  FWhisperLanguage := 'auto';
+  FWhisperUseGPU := True;
   FTts := nil;
   FAutoReply := True;
   FMicLipSyncOnly := False;
@@ -916,6 +960,7 @@ begin
   end;
 
   FreeAndNil(FStt);
+  FreeAndNil(FWhisperStt);
   {   - synth & SoundFont tools: cut both engines first, then tear the
     optional waveOut stream down (render thread join + device close) so
     nothing outlives the pipeline - the anonymous thread references the
@@ -942,21 +987,48 @@ begin
   // ---- 1. speech recognition (STT side only; a missing model just disables it) ----
   if ASttEnabled then
   begin
-    if (Trim(AVoskModelDir) <> '') and DirectoryExists(AVoskModelDir) then
+    {   - Whisper engine: AVoskModelDir carries the GGML model FILE path
+      in this mode (the panel hands the whisper\\*.bin pick over the same
+      parameter). A missing / unloadable model degrades exactly like the
+      Vosk path: STT stays off, text chat and TTS keep working, the host
+      reads the reason from OnFallback. }
+    if FSttEngine = sttWhisper then
     begin
-      FStt := TYutaniVoskSTT.Create(AVoskModelDir);
-      FStt.OnPartialResult := HandlePartial;
-      FStt.OnFinalResult := HandleFinal;
-      // Inactive (DLL/model problem) never raises here: text chat and TTS
-      // keep working, the host reads the reason from OnFallback instead.
-      if not FStt.Active then
+      if (Trim(AVoskModelDir) <> '') and FileExists(AVoskModelDir) then
       begin
-        HandleFallback(Self, Format('Vosk model could not be loaded from "%s": %s', [AVoskModelDir, FStt.LastError]));
-        FreeAndNil(FStt);
-      end;
+        FWhisperStt := TYutaniWhisperSTT.Create(AVoskModelDir, 16000, FWhisperUseGPU);
+        FWhisperStt.Language := FWhisperLanguage;
+        FWhisperStt.OnPartialResult := HandlePartial;
+        FWhisperStt.OnFinalResult := HandleFinal;
+        // Inactive (DLL/model problem) never raises here: text chat and TTS
+        // keep working, the host reads the reason from OnFallback instead.
+        if not FWhisperStt.Active then
+        begin
+          HandleFallback(Self, Format('Whisper model could not be loaded from "%s": %s', [AVoskModelDir, FWhisperStt.LastError]));
+          FreeAndNil(FWhisperStt);
+        end;
+      end
+      else
+        HandleFallback(Self, Format('Whisper model file not found: "%s" - running without speech recognition', [AVoskModelDir]));
     end
     else
-      HandleFallback(Self, Format('Vosk model directory not found: "%s" - running without speech recognition', [AVoskModelDir]));
+    begin
+      if (Trim(AVoskModelDir) <> '') and DirectoryExists(AVoskModelDir) then
+      begin
+        FStt := TYutaniVoskSTT.Create(AVoskModelDir);
+        FStt.OnPartialResult := HandlePartial;
+        FStt.OnFinalResult := HandleFinal;
+        // Inactive (DLL/model problem) never raises here: text chat and TTS
+        // keep working, the host reads the reason from OnFallback instead.
+        if not FStt.Active then
+        begin
+          HandleFallback(Self, Format('Vosk model could not be loaded from "%s": %s', [AVoskModelDir, FStt.LastError]));
+          FreeAndNil(FStt);
+        end;
+      end
+      else
+        HandleFallback(Self, Format('Vosk model directory not found: "%s" - running without speech recognition', [AVoskModelDir]));
+    end;
   end
   else
     HandleFallback(Self, 'STT disabled by toggle - recognizer not loaded.');
@@ -973,7 +1045,7 @@ begin
     lip-sync-only the microphone is plain unnecessary, so skip the device
     and keep engine + TTS working for text chat. TTS-only setups (ASttEnabled
     = False) NEVER open a capture device - no microphone, no libvosk. }
-  if ASttEnabled and ((FStt <> nil) or FMicLipSyncOnly) then
+  if ASttEnabled and ((FStt <> nil) or (FWhisperStt <> nil) or FMicLipSyncOnly) then
   begin
     SetLength(FDeviceBuffer, MADC_SIZE);
     FillChar(FDeviceBuffer[0], MADC_SIZE, 0);
@@ -1126,6 +1198,8 @@ begin
     transcribe its own voice through the microphone. }
   if FStt <> nil then
     FStt.Muted := True;
+  if FWhisperStt <> nil then
+    FWhisperStt.Muted := True;
   if Assigned(FOnTtsStart) then
     FOnTtsStart(Self, AText);
 end;
@@ -1136,6 +1210,8 @@ begin
     again; SetMuted already reset any half-utterance buffered on mute. }
   if FStt <> nil then
     FStt.Muted := False;
+  if FWhisperStt <> nil then
+    FWhisperStt.Muted := False;
   if Assigned(FOnTtsEnd) then
     FOnTtsEnd(Self, AText);
 end;
@@ -1286,15 +1362,25 @@ end;
 
 function TYutaniVoicePipeline.GetMicMuted: Boolean;
 begin
-  Result := (FStt <> nil) and FStt.Muted;
+  { The two recognizer kinds are mutually exclusive - exactly one is alive
+    after Setup (or none). }
+  if FStt <> nil then
+    Result := FStt.Muted
+  else if FWhisperStt <> nil then
+    Result := FWhisperStt.Muted
+  else
+    Result := False;
 end;
 
 procedure TYutaniVoicePipeline.SetMicMuted(const Value: Boolean);
 begin
   { Delegates to the recognizer's mute (thread-safe, resets any buffered
-    half-utterance on mute); no-op when STT is not available. }
+    half-utterance on mute); no-op when STT is not available. Both
+    recognizers are covered - only one of them is alive at a time. }
   if FStt <> nil then
     FStt.Muted := Value;
+  if FWhisperStt <> nil then
+    FWhisperStt.Muted := Value;
 end;
 
 procedure TYutaniVoicePipeline.ShutUp;
