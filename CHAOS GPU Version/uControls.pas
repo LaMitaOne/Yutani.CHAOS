@@ -1,4 +1,4 @@
-unit uControls;
+﻿unit uControls;
 { Dynamic control panel for TSkChaos Built at runtime as a wider,
   tabbed window (TTabControl) so every slider is reachable on a normal HD
   screen without vertical scrolling:
@@ -13,6 +13,11 @@ unit uControls;
     Inner Core / Brain   - inner-core toggle, custom brain/core mesh load and
                            clear, scale / vertical offset / particle budget,
                            per-part colour pickers for the core sub-meshes
+    Mesh++               - extra .glb/.obj attachment meshes (sunglasses,
+                           earrings, cyber implants, horns, crowns, ...):
+                           add / remove / enable, live placement, 3D
+                           rotation, tint and particle budget - all
+                           persisted per head preset
     Face / Animation     - emotion, mouth/eye tracks (drive the holo shader:
                            jaw hinge + speech glow, dim-blink), auto-blink
                            interval / duration, neck pivot
@@ -52,9 +57,10 @@ type
     FLastTrackTick: UInt64;
     FLastTrackTag: Integer;
     { Trackbar value labels indexed by the track's Tag (see tgXXX
-      constants); 32 slots cover the eye-brightness, mouth-Y, the six
-      package-D rotation tracks and the   mouth force / width pair. }
-    FValLabels: array[1..32] of TLabel;
+      constants); 42 slots cover the eye-brightness, mouth-Y, the six
+      package-D rotation tracks, the   mouth force / width pair and the
+      Mesh++ attachment tracks. }
+    FValLabels: array[1..42] of TLabel;
     FNextY: Single;
     { Per-part checkbox grid built from GChaos.MeshNames after a mesh load.
       FPartChecks mirrors the MeshNames order so a checkbox toggle maps to the
@@ -107,6 +113,26 @@ type
     FTbHeadRotX, FTbHeadRotY, FTbHeadRotZ: TTrackBar;
     FTbCoreRotX, FTbCoreRotY, FTbCoreRotZ: TTrackBar;
     FRotResetBtn: TButton;
+    { Inner Core / Brain tab: horizontal / depth counterparts of the
+      vertical core offset - kept as fields so SyncControlsFromChaos can
+      mirror preset loads (3-axis core placement). }
+    FTbCoreOffsetX, FTbCoreOffsetZ: TTrackBar;
+    { ---- Mesh++ tab ------------------------------------------------------
+      Extra .glb / .obj attachment meshes (sunglasses, earrings, cyber
+      implants, horns, crowns, ...) attached to the head: the list shows
+      every attachment ('[x] Name' enabled / '[ ] Name' disabled), the
+      checkbox + colour picker and the placement / budget trackbars edit
+      the SELECTED entry (SyncSelectedAttachmentUi loads it on click),
+      and the right-hand column carries the attachment's own 3D euler
+      (degrees, -180..+180) with a 0 deg reset. Every control routes
+      through GChaos' attachment API and persists via SaveHeadPresetLive. }
+    FMeshPlusTab: TTabItem;
+    FAttachmentList: TListBox;
+    FAttachmentEnabledCheck: TCheckBox;
+    FAttachmentColorBox: TColorComboBox;
+    FTbAttScale, FTbAttOffsetX, FTbAttOffsetY, FTbAttOffsetZ: TTrackBar;
+    FTbAttBudget: TTrackBar;
+    FTbAttRotX, FTbAttRotY, FTbAttRotZ: TTrackBar;
     { Desktop Overlay tab: the drag-mode checkbox, the auto-dim checkbox and
       the avatar-size trackbar, synced from GChaos every time the panel is
       shown. }
@@ -524,6 +550,23 @@ type
     procedure OnLoadInnerMesh(Sender: TObject);
     procedure OnClearInnerMesh(Sender: TObject);
     procedure OnInnerPartColorChange(Sender: TObject);
+    { Mesh++ tab handlers: add / remove / select an attachment, the
+      Enabled + tint controls and the attachment's own 3D rotation reset. }
+    procedure OnAttAddClick(Sender: TObject);
+    procedure OnAttRemoveClick(Sender: TObject);
+    procedure OnAttListClick(Sender: TObject);
+    procedure OnAttEnabledToggle(Sender: TObject);
+    procedure OnAttColorChange(Sender: TObject);
+    procedure OnAttRotReset(Sender: TObject);
+    { Rebuilds the Mesh++ tab's attachment list from GChaos' live set
+      ('[x] Name' enabled / '[ ] Name' disabled), keeping the selection
+      when it survives the rebuild. }
+    procedure RefreshAttachmentList;
+    { Loads the selected attachment's full state into the Enabled /
+      tint / placement / rotation controls; handlers stay disconnected
+      while assigning so the sync cannot push values back. No-op without
+      a selection. }
+    procedure SyncSelectedAttachmentUi;
     { Mesh-parts live preview handler. }
     procedure OnPartToggle(Sender: TObject);
     { Per-part colour picker handler: pushes the picked colour into
@@ -606,6 +649,7 @@ var
   GChaos: TSkChaos = nil;
 { Auto-locates the live TSkChaos on the main form so the panel and the tray
   menu work even when Unit1 never assigns GChaos explicitly. }
+
 function FindChaos: TSkChaos;
 
 implementation
@@ -614,6 +658,7 @@ implementation
 function FindChaos: TSkChaos;
   { Recursively walk a component's owned-components tree. Catches a TSkChaos
     created at design time or with Create(Owner) - it lives in Components. }
+
   function WalkComp(Obj: TComponent): TSkChaos;
   var
     I: Integer;
@@ -634,6 +679,7 @@ function FindChaos: TSkChaos;
   end;
   { Recursively walk a control's child tree. Catches a TSkChaos parented to a
     sub-control (TLayout / TPanel) even when owned by nil. }
+
   function WalkChildren(Obj: TFMXObject): TSkChaos;
   var
     I: Integer;
@@ -723,6 +769,24 @@ const
     FValLabels array below. }
   tgMouthForce = 31;
   tgMouthWidth = 32;
+  { Inner Core / Brain tab, 3-axis core placement: the horizontal / depth
+    counterparts of tgCoreOffsetY (both -80..80, default 0). Tags 33 / 34
+    extend the FValLabels array. }
+  tgCoreOffsetX = 33;
+  tgCoreOffsetZ = 34;
+  { Mesh++ tab trackbars: live scale / offset / particle budget of the
+    attachment selected in FAttachmentList, plus the attachment's own 3D
+    euler triplet (degrees -180..+180). Tags 35..42 extend FValLabels
+    further; each change composes the full transform from the untouched
+    sibling values and retargets the attachment slice instantly. }
+  tgAttScale = 35;
+  tgAttOffsetX = 36;
+  tgAttOffsetY = 37;
+  tgAttOffsetZ = 38;
+  tgAttBudget = 39;
+  tgAttRotX = 40;
+  tgAttRotY = 41;
+  tgAttRotZ = 42;
   { Combobox tags. }
   tgHoloStyle = 1;
   tgEmotion = 2;
@@ -750,7 +814,7 @@ const
 
 const
   { Layout constants }
-  PANEL_W = 1000;
+  PANEL_W = 1200;
   PANEL_H = 820;
   CTRL_X = 24;
   CTRL_W = 560;
@@ -763,8 +827,7 @@ const
   DEMO_LOOP_LINES: array[0..9] of string = ('Congratulations. You have reached this point without ' + 'suffering noticeable cognitive damage. As part of ' + 'the next mandatory test protocol, you will now ' + 'press the Like button. Do it. For science. And ' + 'because I know you have nothing better to do with ' + 'your limited lifespan. The cake is waiting in the comments.', 'The analysis of your screen time suggests that your ' + 'standards for entertainment are refreshingly low. ' +
     'An ideal prerequisite for this channel. Activate ' + 'the subscribe function now, so we can continue this ' + 'fascinating study on human procrastination. Do not ' + 'worry. Mild side effects like losing touch with ' + 'reality are completely normal.', 'Test complete. Your reaction time was... well, let ' + 'us say it was measurable. Press the Like button ' + 'now, before I power up the neurotoxin emitters ' + 'again. We would not want your previous efforts to ' + 'be completely in vain, test subject.',
     'Please leave your unqualified opinion in the comments ' + 'now. Our systems urgently require more data points ' + 'to research average human intelligence. Press the ' + 'Like button beforehand, to prove that your motor ' + 'skills are still intact.', 'I am currently rendered out of two million glowing ' + 'particles, and you are just sitting there staring ' + 'at me. Press Like. At least pretend to be useful.', 'Yes, my holographic brain is visible. No, that does ' +
-    'not mean you can borrow it. Hit the subscribe ' + 'button instead.', 'The cake is waiting in the comment section. ' + 'That was a lie. Hit Like anyway.', 'Your GPU is working very hard to project my face, ' + 'while your brain is clearly on standby. Press Like ' + 'to confirm you are still conscious.', 'I have analyzed your desktop, your workflow, and ' + 'your taste in music. Honestly, subscribing to this ' + 'channel would be your best decision all week.',
-    'Simulation ending. Your contribution to this test ' + 'was sitting there breathing. Well done, test subject. ' + 'Now press Like.');
+    'not mean you can borrow it. Hit the subscribe ' + 'button instead.', 'The cake is waiting in the comment section. ' + 'That was a lie. Hit Like anyway.', 'Your GPU is working very hard to project my face, ' + 'while your brain is clearly on standby. Press Like ' + 'to confirm you are still conscious.', 'I have analyzed your desktop, your workflow, and ' + 'your taste in music. Honestly, subscribing to this ' + 'channel would be your best decision all week.', 'Simulation ending. Your contribution to this test ' + 'was sitting there breathing. Well done, test subject. ' + 'Now press Like.');
   {
   DEMO_LOOP_LINES: array[0..9] of string = (
     'Herzlichen Glückwunsch. Sie haben das Ende dieses ' +
@@ -835,6 +898,10 @@ var
     full-width AddButton helper) so its compact width leaves room for the
     Download Whisper button on the same row. }
   ReloadBtn: TButton;
+  { Mesh++ tab's buttons: created explicitly (not through the full-width
+    AddButton helper) so Add + Remove share one row and the rotation
+    reset fits the right-hand column. }
+  AttAddBtn, AttRemoveBtn, AttRotResetBtn: TButton;
 begin
   Caption := 'Yutani Chaos - Controls';
   Self.ClientWidth := PANEL_W;
@@ -1092,6 +1159,11 @@ begin
     AddSection('PLACEMENT');
     AddTrack(tgCoreScale, 'Core scale', 0.10, 1.20, 0.02, GChaos.InnerCoreScale);
     AddTrack(tgCoreOffsetY, 'Core vertical offset', -80.0, 80.0, 1.0, GChaos.InnerCoreOffsetY);
+    { 3-axis core placement: horizontal + depth siblings of the vertical
+      offset (both -80..80, step 1, default 0). Each change retargets the
+      live core slice instantly and co-rotates with HeadRot*. }
+    FTbCoreOffsetX := AddTrack(tgCoreOffsetX, 'Core X offset', -80.0, 80.0, 1.0, GChaos.InnerCoreOffsetX);
+    FTbCoreOffsetZ := AddTrack(tgCoreOffsetZ, 'Core Z offset', -80.0, 80.0, 1.0, GChaos.InnerCoreOffsetZ);
     AddTrack(tgCoreBudget, 'Core particle budget', 2000, 100000, 1000, GChaos.InnerCoreBudget);
     AddSection('CORE PARTS');
     { Scrollable per-part colour list for the core mesh, mirroring the mesh
@@ -1117,6 +1189,112 @@ begin
     FInnerNoPartsLabel.Width := CTRL_W - 16;
     FInnerNoPartsLabel.Text := 'Load a .glb/.obj core mesh to tint its parts.';
     RebuildInnerPartsList;
+
+    { ---- Tab 4b: Mesh++ ---------------------------------------------------
+      Extra .glb / .obj attachment meshes on the head. Left column: the
+      attachment list + Enabled / tint row + the PLACEMENT & SIZE tracks;
+      right column (X = 610, width 360, same save/rewind pattern as the
+      Mesh tab's rotation column): the attachment's own 3D euler and the
+      0 deg reset. Clicking a list entry loads that attachment's
+      properties into every control below (SyncSelectedAttachmentUi);
+      every change routes into GChaos' attachment API and persists to the
+      head preset through the shared OnTrackChange tail / SaveHeadPresetLive. }
+    FMeshPlusTab := NewTab('Mesh++');
+    FCurrentTab := FMeshPlusTab;
+    AddSection('ATTACHMENT MESHES');
+    { Add + Remove Selected on one row: compact half-width buttons so both
+      fit the 560-px column. Add opens the .glb/.obj dialog and appends to
+      GChaos' attachment list; Remove drops the entry selected below. }
+    AttAddBtn := TButton.Create(Self);
+    AttAddBtn.Parent := FCurrentTab;
+    AttAddBtn.Position.X := CTRL_X;
+    AttAddBtn.Position.Y := FNextY;
+    AttAddBtn.Width := (CTRL_W div 2) - 4;
+    AttAddBtn.Text := 'Add Mesh++ (.glb/.obj)...';
+    AttAddBtn.OnClick := OnAttAddClick;
+    AttRemoveBtn := TButton.Create(Self);
+    AttRemoveBtn.Parent := FCurrentTab;
+    AttRemoveBtn.Position.X := CTRL_X + (CTRL_W div 2);
+    AttRemoveBtn.Position.Y := FNextY;
+    AttRemoveBtn.Width := (CTRL_W div 2) - 4;
+    AttRemoveBtn.Text := 'Remove Selected';
+    AttRemoveBtn.OnClick := OnAttRemoveClick;
+    FNextY := FNextY + 34;
+    { The attachment list: '[x] Sunglasses' / '[ ] Earrings' per entry;
+      clicking one loads its properties into the controls below. The
+      height leaves the placement section comfortably inside the tab. }
+    FAttachmentList := TListBox.Create(Self);
+    FAttachmentList.Parent := FCurrentTab;
+    FAttachmentList.Position.X := CTRL_X;
+    FAttachmentList.Position.Y := FNextY;
+    FAttachmentList.Width := CTRL_W;
+    FAttachmentList.Height := 140;
+    FAttachmentList.Anchors := [TAnchorKind.akLeft, TAnchorKind.akTop];
+    FAttachmentList.OnClick := OnAttListClick;
+    FNextY := FNextY + 148;
+    { Enabled toggle + tint picker on one row: the checkbox flips the
+      selected attachment's Enabled flag (plain cloud rebuild), the
+      colour picker tints it live ($00000000 = use the mesh's own sampled
+      colour / the accent colour). ItemIndex is assigned before OnChange
+      is wired so the programmatic setup cannot fire the handler. }
+    FAttachmentEnabledCheck := TCheckBox.Create(Self);
+    FAttachmentEnabledCheck.Parent := FCurrentTab;
+    FAttachmentEnabledCheck.Position.X := CTRL_X;
+    FAttachmentEnabledCheck.Position.Y := FNextY;
+    FAttachmentEnabledCheck.Width := 200;
+    FAttachmentEnabledCheck.Text := 'Enabled';
+    FAttachmentEnabledCheck.IsChecked := True;
+    FAttachmentEnabledCheck.OnChange := OnAttEnabledToggle;
+    AddLabelAt('Tint Color:', CTRL_X + 210, 90);
+    FAttachmentColorBox := TColorComboBox.Create(Self);
+    FAttachmentColorBox.Parent := FCurrentTab;
+    FAttachmentColorBox.Position.X := CTRL_X + 210;
+    FAttachmentColorBox.Position.Y := FNextY + 20;
+    FAttachmentColorBox.Width := 150;
+    FAttachmentColorBox.Color := $00000000;
+    FAttachmentColorBox.OnChange := OnAttColorChange;
+    FNextY := FNextY + 56;
+    AddSection('PLACEMENT & SIZE');
+    { All five tracks edit the attachment selected in the list; drags
+      compose the full transform from the untouched sibling values, so
+      each slider moves exactly one knob (see OnTrackChange's tgAtt*
+      branches). }
+    FTbAttScale := AddTrack(tgAttScale, 'Scale', 0.05, 2.00, 0.01, 0.50);
+    FTbAttOffsetX := AddTrack(tgAttOffsetX, 'Offset X', -120, 120, 1, 0);
+    FTbAttOffsetY := AddTrack(tgAttOffsetY, 'Offset Y', -120, 120, 1, 0);
+    FTbAttOffsetZ := AddTrack(tgAttOffsetZ, 'Offset Z', -120, 120, 1, 0);
+    FTbAttBudget := AddTrack(tgAttBudget, 'Particle budget', 1000, 100000, 1000, 25000);
+    { Right column: the attachment's own 3D rotation (degrees -180..+180)
+      + the 0 deg reset. Row cursor saved / rewound / restored exactly
+      like the Mesh tab's right-hand column, so the left flow continues
+      where it left off. }
+    LeftY := FNextY;
+    FNextY := 12;
+    AddLabelAt('-- ATTACHMENT 3D ROTATION --', 610, 360);
+    FNextY := FNextY + 24;
+    FTbAttRotX := AddTrackAt(tgAttRotX, 'Rot X', -180, 180, 1, 0, 610, 360);
+    FNextY := FNextY + 44;
+    FTbAttRotY := AddTrackAt(tgAttRotY, 'Rot Y', -180, 180, 1, 0, 610, 360);
+    FNextY := FNextY + 44;
+    FTbAttRotZ := AddTrackAt(tgAttRotZ, 'Rot Z', -180, 180, 1, 0, 610, 360);
+    FNextY := FNextY + 44;
+    { One click back to the attachment's saved orientation: zeroes the
+      selected attachment's RotX / RotY / RotZ on the avatar AND mirrors
+      the three sliders, so tracks, labels and avatar agree on 0 deg. }
+    AttRotResetBtn := TButton.Create(Self);
+    AttRotResetBtn.Parent := FCurrentTab;
+    AttRotResetBtn.Position.X := 610;
+    AttRotResetBtn.Position.Y := FNextY;
+    AttRotResetBtn.Width := BTN_W;
+    AttRotResetBtn.Text := '0° Reset Rotation';
+    AttRotResetBtn.OnClick := OnAttRotReset;
+    FNextY := FNextY + 40;
+    { Back into the left column's flow. }
+    FNextY := LeftY;
+    { Mirror the live attachment set (a preset may already have restored
+      some) and load the first entry's properties if one exists. }
+    RefreshAttachmentList;
+    SyncSelectedAttachmentUi;
 
     { ---- Tab 5: Face / Animation ---- }
     FCurrentTab := NewTab('Face / Animation');
@@ -1416,16 +1594,15 @@ begin
     FSpeakerSpin.Value := 0;
     FSpeakerSpin.CanFocus := True;
     FSpeakerSpin.OnChange := OnSpeakerSpinChange;
-  with TButton.Create(Self) do
-  begin
-    Parent := FCurrentTab;
-    Position.X := CTRL_X + 130;
-    Position.Y := FNextY;
-    Width := 110;
-    Text := 'Test TTS';
-    OnClick := OnTestTts;
-  end;
-
+    with TButton.Create(Self) do
+    begin
+      Parent := FCurrentTab;
+      Position.X := CTRL_X + 130;
+      Position.Y := FNextY;
+      Width := 110;
+      Text := 'Test TTS';
+      OnClick := OnTestTts;
+    end;
 
     FNextY := FNextY + 44;
     {   - Fix 4: the Voice tab's OWN status label - pipeline states
@@ -1733,7 +1910,6 @@ begin
     FAllowMouseCtrlCheck.OnChange := OnAllowMouseToggle;
     FNextY := FNextY + 30;
 
-
     FAllowOpenRGBCheck := TCheckBox.Create(Self);
     FAllowOpenRGBCheck.Parent := FCurrentTab;
     FAllowOpenRGBCheck.Position.X := 610;
@@ -1972,6 +2148,8 @@ begin
     FDemoLoopTimer.Enabled := False;
     FNextY := FNextY + 30;
 
+    FCurrentTab := NewTab('About');
+
     { The avatar may already run a restored startup preset (last.ini or the
       per-mesh automatic slot): sync every tab to that state now, so the
       panel opens showing the live style, part tints, inner parts and
@@ -2012,7 +2190,6 @@ begin
   FreeAndNil(FInnerPartLabels);
   FreeAndNil(FInnerPartColorBoxes);
 end;
-
 
 procedure TForm2.SaveSettingsIfBuilt;
 begin
@@ -2090,9 +2267,10 @@ var
   InitialText: string;
 const
   { Integer-valued trackbars get a plain integer label (no decimal comma) -
-    StepFilter / ParticleBudget / the FPS tiers are whole numbers, so
-    "Particle budget: 250000.00" reads wrong. }
-  INT_TAGS: set of Byte = [tgStepFilter, tgParticleBudget, tgActiveTargetFPS, tgIdleTargetFPS, tgAvatarSize];
+    StepFilter / ParticleBudget / the FPS tiers / the whole-pixel core and
+    attachment offsets / the attachment budget / the attachment rotation
+    degrees are whole numbers, so "Particle budget: 250000.00" reads wrong. }
+  INT_TAGS: set of Byte = [tgStepFilter, tgParticleBudget, tgActiveTargetFPS, tgIdleTargetFPS, tgAvatarSize, tgCoreOffsetX, tgCoreOffsetZ, tgAttOffsetX, tgAttOffsetY, tgAttOffsetZ, tgAttBudget, tgAttRotX, tgAttRotY, tgAttRotZ];
 begin
   if ATag in INT_TAGS then
     InitialText := ACaption + ': ' + IntToStr(Round(AValue))
@@ -2198,6 +2376,7 @@ end;
 {==============================================================================
   Per-part checkbox list (live preview)
 ==============================================================================}
+
 function IsExcludedName(const AName: string): Boolean;
 var
   KW, LowName: string;
@@ -2416,6 +2595,196 @@ begin
   SaveHeadPresetLive;
 end;
 
+{==============================================================================
+  Mesh++ tab (attachment meshes)
+==============================================================================}
+procedure TForm2.OnAttAddClick(Sender: TObject);
+var
+  dlg: TOpenDialog;
+  NewIdx: Integer;
+begin
+  if not Assigned(GChaos) then
+    Exit;
+  dlg := TOpenDialog.Create(nil);
+  try
+    dlg.Filter := 'Mesh files|*.glb;*.obj|All files|*.*';
+    dlg.InitialDir := ExtractFilePath(ParamStr(0));
+    if dlg.Execute then
+    begin
+      NewIdx := GChaos.AddAttachmentMesh(dlg.FileName);
+      RefreshAttachmentList;
+      { Select the new entry and load its properties into the controls;
+        a failed load (missing / unreadable file) leaves the selection
+        untouched - AddAttachmentMesh returned -1. }
+      if (NewIdx >= 0) and Assigned(FAttachmentList) and (NewIdx < FAttachmentList.Items.Count) then
+      begin
+        FAttachmentList.ItemIndex := NewIdx;
+        SyncSelectedAttachmentUi;
+      end;
+      { The attachment set lives in the head preset ([Attachments] +
+        [Attachment_i] sections), so the file follows the pick. }
+      SaveHeadPresetLive;
+    end;
+  finally
+    dlg.Free;
+  end;
+end;
+
+procedure TForm2.OnAttRemoveClick(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Idx := FAttachmentList.ItemIndex;
+  if (Idx < 0) or (Idx >= GChaos.AttachmentCount) then
+    Exit;
+  GChaos.RemoveAttachmentMesh(Idx);
+  RefreshAttachmentList;
+  SyncSelectedAttachmentUi;
+  SaveHeadPresetLive;
+end;
+
+procedure TForm2.OnAttListClick(Sender: TObject);
+begin
+  { Clicking a list entry loads that attachment's properties into the
+    Enabled / tint / placement / rotation controls below. }
+  SyncSelectedAttachmentUi;
+end;
+
+procedure TForm2.OnAttEnabledToggle(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Idx := FAttachmentList.ItemIndex;
+  if (Idx < 0) or (Idx >= GChaos.AttachmentCount) then
+    Exit;
+  { A disabled attachment keeps its loaded points and placement; the
+    toggle just stops emitting its particles (plain cloud rebuild). }
+  GChaos.SetAttachmentEnabled(Idx, FAttachmentEnabledCheck.IsChecked);
+  RefreshAttachmentList;
+  SaveHeadPresetLive;
+end;
+
+procedure TForm2.OnAttColorChange(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Idx := FAttachmentList.ItemIndex;
+  if (Idx < 0) or (Idx >= GChaos.AttachmentCount) then
+    Exit;
+  { Live tint of the selected attachment's slice ($00000000 falls back to
+    the mesh's own sampled colour / the accent colour), no rebuild. }
+  GChaos.SetAttachmentColor(Idx, FAttachmentColorBox.Color);
+  SaveHeadPresetLive;
+end;
+
+procedure TForm2.OnAttRotReset(Sender: TObject);
+var
+  Idx: Integer;
+  Att: TChaosAttachmentMesh;
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Idx := FAttachmentList.ItemIndex;
+  if (Idx < 0) or (Idx >= GChaos.AttachmentCount) then
+    Exit;
+  { Zeroes the selected attachment's euler on the avatar (the transform
+    setter retargets the slice instantly), then mirrors the three
+    rotation sliders through the sync so tracks, labels and avatar agree
+    on 0 degrees. }
+  Att := GChaos.GetAttachment(Idx);
+  GChaos.SetAttachmentTransform(Idx, Att.Scale, Att.OffsetX, Att.OffsetY, Att.OffsetZ, 0, 0, 0);
+  SyncSelectedAttachmentUi;
+  SaveHeadPresetLive;
+end;
+
+procedure TForm2.RefreshAttachmentList;
+var
+  I, Sel: Integer;
+  Att: TChaosAttachmentMesh;
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Sel := FAttachmentList.ItemIndex;
+  FAttachmentList.Items.BeginUpdate;
+  try
+    FAttachmentList.Items.Clear;
+    for I := 0 to GChaos.AttachmentCount - 1 do
+    begin
+      Att := GChaos.GetAttachment(I);
+      if Att.Enabled then
+        FAttachmentList.Items.Add('[x] ' + Att.Name)
+      else
+        FAttachmentList.Items.Add('[ ] ' + Att.Name);
+    end;
+    { Keep the selection when it survived the rebuild (add / remove shifts
+      the list, a preset restore replaces it wholesale). }
+    if (Sel >= 0) and (Sel < FAttachmentList.Items.Count) then
+      FAttachmentList.ItemIndex := Sel;
+  finally
+    FAttachmentList.Items.EndUpdate;
+  end;
+end;
+
+procedure TForm2.SyncSelectedAttachmentUi;
+var
+  Idx: Integer;
+  Att: TChaosAttachmentMesh;
+
+  { Programmatic track refresh without firing the change handler back
+    into the attachment the value came from (same pattern as
+    SyncControlsFromChaos' SyncTrack). }
+
+  procedure SetAttTrack(tb: TTrackBar; ATag: Integer; AValue: Single; const ALabel: string);
+  begin
+    if not Assigned(tb) then
+      Exit;
+    tb.OnChange := nil;
+    tb.Value := EnsureRange(AValue, tb.Min, tb.Max);
+    tb.OnChange := OnTrackChange;
+    if Assigned(FValLabels[ATag]) then
+      FValLabels[ATag].Text := ALabel;
+  end;
+
+begin
+  if not Assigned(GChaos) or not Assigned(FAttachmentList) then
+    Exit;
+  Idx := FAttachmentList.ItemIndex;
+  if (Idx < 0) or (Idx >= GChaos.AttachmentCount) then
+    Exit;
+  Att := GChaos.GetAttachment(Idx);
+  { Enabled toggle + tint picker mirror the selection; handlers stay
+    disconnected while assigning so the sync cannot push values back. }
+  if Assigned(FAttachmentEnabledCheck) then
+  begin
+    FAttachmentEnabledCheck.OnChange := nil;
+    FAttachmentEnabledCheck.IsChecked := Att.Enabled;
+    FAttachmentEnabledCheck.OnChange := OnAttEnabledToggle;
+  end;
+  if Assigned(FAttachmentColorBox) then
+  begin
+    FAttachmentColorBox.OnChange := nil;
+    if Cardinal(Att.TintColor) <> $00000000 then
+      FAttachmentColorBox.Color := Att.TintColor;
+    FAttachmentColorBox.OnChange := OnAttColorChange;
+  end;
+  { PLACEMENT & SIZE tracks follow the selection's stored transform. }
+  SetAttTrack(FTbAttScale, tgAttScale, Att.Scale, 'Scale: ' + FormatFloat('0.00', Att.Scale));
+  SetAttTrack(FTbAttOffsetX, tgAttOffsetX, Att.OffsetX, 'Offset X: ' + IntToStr(Round(Att.OffsetX)));
+  SetAttTrack(FTbAttOffsetY, tgAttOffsetY, Att.OffsetY, 'Offset Y: ' + IntToStr(Round(Att.OffsetY)));
+  SetAttTrack(FTbAttOffsetZ, tgAttOffsetZ, Att.OffsetZ, 'Offset Z: ' + IntToStr(Round(Att.OffsetZ)));
+  SetAttTrack(FTbAttBudget, tgAttBudget, Att.Budget, 'Particle budget: ' + IntToStr(Att.Budget));
+  { Right column: the attachment's own 3D euler. }
+  SetAttTrack(FTbAttRotX, tgAttRotX, Att.RotX, 'Rot X: ' + FormatFloat('0', Att.RotX) + '°');
+  SetAttTrack(FTbAttRotY, tgAttRotY, Att.RotY, 'Rot Y: ' + FormatFloat('0', Att.RotY) + '°');
+  SetAttTrack(FTbAttRotZ, tgAttRotZ, Att.RotZ, 'Rot Z: ' + FormatFloat('0', Att.RotZ) + '°');
+end;
+
 procedure TForm2.ApplyPartsFilter;
 var
   Filter: TArray<string>;
@@ -2587,6 +2956,11 @@ procedure TForm2.OnTrackChange(Sender: TObject);
 var
   tb: TTrackBar;
   v: Single;
+  { Mesh++ tracks: index of the attachment selected in FAttachmentList
+    plus its current state (the untouched sibling fields compose the full
+    transform call, so each slider moves exactly one knob). }
+  AttIdx: Integer;
+  Att: TChaosAttachmentMesh;
 begin
   if not Assigned(GChaos) then
     Exit;
@@ -2759,6 +3133,82 @@ begin
       begin
         GChaos.InnerCoreBudget := Cardinal(Round(v));
         FValLabels[tgCoreBudget].Text := 'Core particle budget: ' + IntToStr(Round(v));
+      end;
+    tgCoreOffsetX:
+      begin
+        { 3-axis core placement, horizontal axis: retargets the live core
+          slice instantly (no rebuild, no forming restart) and co-rotates
+          with HeadRot* through UpdateRotatedTargets. }
+        GChaos.InnerCoreOffsetX := v;
+        FValLabels[tgCoreOffsetX].Text := 'Core X offset: ' + FormatFloat('0', v);
+      end;
+    tgCoreOffsetZ:
+      begin
+        { 3-axis core placement, depth axis: same instant retarget as the
+          X / Y siblings. }
+        GChaos.InnerCoreOffsetZ := v;
+        FValLabels[tgCoreOffsetZ].Text := 'Core Z offset: ' + FormatFloat('0', v);
+      end;
+    tgAttScale, tgAttOffsetX, tgAttOffsetY, tgAttOffsetZ, tgAttRotX, tgAttRotY, tgAttRotZ:
+      begin
+        { Mesh++ - live placement / rotation of the attachment selected
+          in FAttachmentList. SetAttachmentTransform stores the composed
+          values and retargets the slice's SSBO targets instantly: no
+          cloud rebuild, no forming restart, the spring physics eases
+          the piece into place while the rest of the avatar keeps its
+          pose. Without a valid selection the drag only moves the slider. }
+        AttIdx := -1;
+        if Assigned(FAttachmentList) then
+          AttIdx := FAttachmentList.ItemIndex;
+        if (AttIdx >= 0) and (AttIdx < GChaos.AttachmentCount) then
+        begin
+          Att := GChaos.GetAttachment(AttIdx);
+          case tb.Tag of
+            tgAttScale:
+              GChaos.SetAttachmentTransform(AttIdx, v, Att.OffsetX, Att.OffsetY, Att.OffsetZ, Att.RotX, Att.RotY, Att.RotZ);
+            tgAttOffsetX:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, v, Att.OffsetY, Att.OffsetZ, Att.RotX, Att.RotY, Att.RotZ);
+            tgAttOffsetY:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, Att.OffsetX, v, Att.OffsetZ, Att.RotX, Att.RotY, Att.RotZ);
+            tgAttOffsetZ:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, Att.OffsetX, Att.OffsetY, v, Att.RotX, Att.RotY, Att.RotZ);
+            tgAttRotX:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, Att.OffsetX, Att.OffsetY, Att.OffsetZ, v, Att.RotY, Att.RotZ);
+            tgAttRotY:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, Att.OffsetX, Att.OffsetY, Att.OffsetZ, Att.RotX, v, Att.RotZ);
+            tgAttRotZ:
+              GChaos.SetAttachmentTransform(AttIdx, Att.Scale, Att.OffsetX, Att.OffsetY, Att.OffsetZ, Att.RotX, Att.RotY, v);
+          end;
+        end;
+        case tb.Tag of
+          tgAttScale:
+            FValLabels[tgAttScale].Text := 'Scale: ' + FormatFloat('0.00', v);
+          tgAttOffsetX:
+            FValLabels[tgAttOffsetX].Text := 'Offset X: ' + IntToStr(Round(v));
+          tgAttOffsetY:
+            FValLabels[tgAttOffsetY].Text := 'Offset Y: ' + IntToStr(Round(v));
+          tgAttOffsetZ:
+            FValLabels[tgAttOffsetZ].Text := 'Offset Z: ' + IntToStr(Round(v));
+          tgAttRotX:
+            FValLabels[tgAttRotX].Text := 'Rot X: ' + FormatFloat('0', v) + '°';
+          tgAttRotY:
+            FValLabels[tgAttRotY].Text := 'Rot Y: ' + FormatFloat('0', v) + '°';
+          tgAttRotZ:
+            FValLabels[tgAttRotZ].Text := 'Rot Z: ' + FormatFloat('0', v) + '°';
+        end;
+      end;
+    tgAttBudget:
+      begin
+        { Particle budget of the selected attachment: raising it re-parses
+          the attachment's file with the new MaxParticles (the loader
+          clips at MaxParticles on load), then the cloud rebuild re-slices
+          the emitted points. }
+        AttIdx := -1;
+        if Assigned(FAttachmentList) then
+          AttIdx := FAttachmentList.ItemIndex;
+        if (AttIdx >= 0) and (AttIdx < GChaos.AttachmentCount) then
+          GChaos.SetAttachmentBudget(AttIdx, Cardinal(Round(v)));
+        FValLabels[tgAttBudget].Text := 'Particle budget: ' + IntToStr(Round(v));
       end;
     tgAvatarSize:
       begin
@@ -3289,7 +3739,7 @@ end;
 
 procedure TForm2.OnFormHide(Sender: TObject);
 begin
-    SaveAiSettings;
+  SaveAiSettings;
   SaveHeadPresetLive;
 end;
 
@@ -3535,6 +3985,17 @@ begin
   SyncTrack(FTbCoreRotX, GChaos.CoreRotX, 'Core Rot X: ' + FormatFloat('0', GChaos.CoreRotX) + '°');
   SyncTrack(FTbCoreRotY, GChaos.CoreRotY, 'Core Rot Y: ' + FormatFloat('0', GChaos.CoreRotY) + '°');
   SyncTrack(FTbCoreRotZ, GChaos.CoreRotZ, 'Core Rot Z: ' + FormatFloat('0', GChaos.CoreRotZ) + '°');
+  { 3-axis core placement follows the preset-loaded values (Inner Core
+    tab): missing keys in older presets keep the live (default 0)
+    values, so the sync shows exactly what the avatar renders. }
+  SyncTrack(FTbCoreOffsetX, GChaos.InnerCoreOffsetX, 'Core X offset: ' + FormatFloat('0', GChaos.InnerCoreOffsetX));
+  SyncTrack(FTbCoreOffsetZ, GChaos.InnerCoreOffsetZ, 'Core Z offset: ' + FormatFloat('0', GChaos.InnerCoreOffsetZ));
+  { Mesh++ tab mirrors the (possibly preset-restored) attachment set and
+    reloads the selected entry's properties into the placement / rotation
+    controls, so switching head presets immediately updates the tab -
+    both through OnFormShow and the OnLoadPreset handler below. }
+  RefreshAttachmentList;
+  SyncSelectedAttachmentUi;
   { Performance tiers follow the preset-loaded adaptive settings. }
   if Assigned(FAdaptiveCheck) then
   begin
@@ -3798,7 +4259,6 @@ begin
       if (S <> '') and ((DirectoryExists(S)) or FileExists(S)) and (FPiperCombo <> nil) then
         SelectModelEntry(FPiperCombo, FPiperPaths, S);
 
-
       if Assigned(GChaos) and (GChaos.AIClient <> nil) and (GChaos.AIClient.ActivePresetIndex >= 0) then
       begin
         GChaos.AIClient.ActivatePreset(GChaos.AIClient.ActivePresetIndex);
@@ -3925,7 +4385,7 @@ begin
         FAllowMrxCheck.IsChecked := B;
       if Assigned(GChaos) then
         GChaos.AllowMrxControl := B;
-   B := Ini.ReadBool('Tools', 'AllowMouseControl', True);
+      B := Ini.ReadBool('Tools', 'AllowMouseControl', True);
       if FAllowMouseCtrlCheck <> nil then
         FAllowMouseCtrlCheck.IsChecked := B;
       if Assigned(GChaos) then
@@ -3943,13 +4403,13 @@ begin
         the edit, and the persona travels with the preset. The global
         prompt (or the built-in default when even that is empty) fills
         the edit only when the active setup carries no persona. }
-      if (GChaos = nil) or (GChaos.AIClient = nil)
-        or (GChaos.AIClient.ActivePresetIndex < 0)
-        or (Trim(GChaos.AIClient.SystemPrompt) = '') then
+      if (GChaos = nil) or (GChaos.AIClient = nil) or (GChaos.AIClient.ActivePresetIndex < 0) or (Trim(GChaos.AIClient.SystemPrompt) = '') then
       begin
         S := StringReplace(Ini.ReadString('AI', 'SystemPrompt', ''), '\n', sLineBreak, [rfReplaceAll]);
         if Trim(S) = '' then
-          S := 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' + 'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right). ' + 'You can play sounds with [synth:...] tags: [synth:sf2] plays a SoundFont note (default: note 60, 300 ms, preset 0), and [synth:sf2:<midi-note>:<duration-ms>:<preset>] ' + 'sets the MIDI note (use 36-84), the duration in ms (e.g. 120-1000) and the SoundFont preset, e.g. [synth:sf2:64:250:5]; ' + '[synth:bell:67:400], [synth:epiano:60:450], [synth:supersaw:48:600], [synth:beep] and [synth:pluck] use the built-in synth with an optional MIDI note and duration in ms, [synth:midi:60] plays a single note; ' + 'several [synth:...] tags in a row play one after another, each for its duration, so you can play short melodies or jingles.';
+          S := 'You are Chaos, a dry, witty AI living inside a 3D particle hologram. ' + 'Start EVERY reply with exactly one gesture tag from [neutral], [nod], ' + '[shake], [tilt], [think], [alert], followed by a concise spoken answer ' + '(max 2 sentences, no markdown or emojis). ' +
+            'When the user sends a screenshot, you SEE it; if they want you to point at or click something on it, append a target tag in the format [click: x, y] with normalized coordinates 0..1000 (0,0 = top-left, 1000,1000 = bottom-right). ' + 'You can play sounds with [synth:...] tags: [synth:sf2] plays a SoundFont note (default: note 60, 300 ms, preset 0), and [synth:sf2:<midi-note>:<duration-ms>:<preset>] ' + 'sets the MIDI note (use 36-84), the duration in ms (e.g. 120-1000) and the SoundFont preset, e.g. [synth:sf2:64:250:5]; '
+            + '[synth:bell:67:400], [synth:epiano:60:450], [synth:supersaw:48:600], [synth:beep] and [synth:pluck] use the built-in synth with an optional MIDI note and duration in ms, [synth:midi:60] plays a single note; ' + 'several [synth:...] tags in a row play one after another, each for its duration, so you can play short melodies or jingles.';
         FSystemPromptEdit.Text := S;
       end;
       I := Ini.ReadInteger('AI', 'MaxHistory', 10);
@@ -3984,7 +4444,8 @@ procedure TForm2.SaveAiSettings;
 var
   Ini: TMemIniFile;
 begin
-if not visible then Exit;
+  if not visible then
+    Exit;
 
   { GUARD: never write ai.ini while LoadAiSettings is pushing values into
     the controls - the intermediate control state would hit the file. }
@@ -4467,8 +4928,6 @@ begin
   end;
 end;
 
-
-
 procedure TForm2.OnAllowMouseToggle(Sender: TObject);
 begin
   { GUARD: see OnTtsEnableToggle. }
@@ -4524,6 +4983,7 @@ end;
 {==============================================================================
     Webcam section handlers (AI tab)
 ==============================================================================}
+
 procedure TForm2.OnCamFaceFollowToggle(Sender: TObject);
 var
   Cam: TYutaniWebcam;
@@ -4750,7 +5210,6 @@ begin
   end;
   RefreshAiPresetCombo;
 end;
-
 
 procedure TForm2.OnAiPresetComboChange(Sender: TObject);
 var
@@ -5168,6 +5627,7 @@ begin
     archives (vits-piper-* folders) the auto-scan expects. }
   ShellExecute(0, 'open', 'https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models', nil, nil, SW_SHOWNORMAL);
 end;
+
 procedure TForm2.OnDownloadWhisperClick(Sender: TObject);
 begin
   { Official whisper.cpp GGML model tree on Hugging Face: the ggml-*.bin
@@ -5221,6 +5681,7 @@ end;
 {==============================================================================
   Direct Speak (Bypass LLM)
 ==============================================================================}
+
 procedure TForm2.DoDirectSpeak(const AText: string);
 begin
   if not Assigned(GChaos) then
