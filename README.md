@@ -1,11 +1,12 @@
-# Yutani C.H.A.O.S. – GPU Edition  v0.53
+# Yutani C.H.A.O.S. – GPU Edition  v0.54
            
 > 😼😵‍💫 *Waves hand* — You want to click on that **⭐ Star** button... you really want to click on that star...       
 > *Damn, the Force doesn't work online :P*     
        
 **An ultra-lightweight, GPU-accelerated 3D holographic AI desktop companion written in Delphi (FireMonkey + Skia4Delphi + OpenGL 4.3 Compute Shaders).**
      
-Unlike heavy Electron or game-engine overlays, Yutani C.H.A.O.S. GPU runs natively on Windows at ~150 MB RAM with minimal system overhead (~5% CPU/GPU on integrated graphics, 0% when despawned)—combining up to 2,000,000 real-time compute particles across 8 holo & solid surface styles with offline wake-word speech recognition (Vosk STT), local neural text-to-speech (Piper / Sherpa-ONNX & SAPI), real-time `.sf2` SoundFont & synth music generation, on-demand screen & webcam vision, autonomous subsumption instincts & moods, human-like Bézier mouse control, and interactive GPU touch effects.    
+Unlike heavy Electron or game-engine overlays, **Yutani C.H.A.O.S. GPU** runs natively on Windows at ~350 MB RAM with minimal system overhead (~5% CPU/GPU on integrated graphics, 0% when despawned)—combining up to 2,000,000 real-time compute particles across 8 holo & solid surface styles and multi-mesh head, inner brain core, and **Mesh++** attachment layers with a full **100% offline AI stack**: local in-process LLM inference (`llama.cpp` / GGUF with Vulkan GPU acceleration) alongside cloud presets, offline wake-word & GPU speech recognition (Vosk & Whisper STT), local neural text-to-speech (Piper, Kokoro, Supertonic & Matcha via Sherpa-ONNX + SAPI), real-time `.sf2` SoundFont & synth music generation, on-demand screen & webcam vision, autonomous subsumption instincts & moods, gated human-like Bézier mouse control, and interactive GPU touch effects.     
+
       
      
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LaMitaOne/Yutani.CHAOS)  
@@ -45,7 +46,8 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 ## ✨ Key Features      
     
 - **Up to 2,000,000 Real-Time GPU Particles:** Driven by OpenGL 4.3 Compute Shaders with 8 render styles (`Hologram`, `Android Circuit`, `Cyber Matrix`, `Blueprint`, `Solid`, `Darkmode`, `Cartoon`,`Biomech Scales`) and interactive touch shaders (`Forcefield`, `Glow`, `ColorFade`, `Ripple`).   
-- **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com/LaMitaOne/Vosk4Delphi) speech-to-text, [`PiperTTS4Delphi`](https://github.com/LaMitaOne/PiperTTS4Delphi) neural voices (GLaDOS, Amy, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
+- **100% Offline Voice Pipeline:** Integrated [`Vosk4Delphi`](https://github.com/LaMitaOne/Vosk4Delphi) and GPU-accelerated [`Whisper4Delphi`](https://github.com/LaMitaOne/Whisper4Delphi) (`whisper.dll` + Vulkan/CPU) speech-to-text, [`PiperTTS4Delphi`](https://github.com/LaMitaOne/PiperTTS4Delphi) neural voices (GLaDOS, Amy, Kokoro, Supertonic, and 100+ languages), SAPI fallback, and a **Direct Speak** tab for instant offline voice output.  
+- **Local In-Process LLM & Hybrid AI Switcher:** Integrated [`Llama4Delphi`](https://github.com/LaMitaOne/Llama4Delphi) (`llama.dll` + Vulkan/CPU `ggml` backends) to run `.gguf` language models completely offline and in-process without Python or Ollama, paired with a non-destructive **Cloud / API Presets** vs. **Local Llama** backend selector and explicit **Mouse Control Safety Guard** (`AllowMouseControl`).  
 - **Autonomous AI & Living Expression:** Zero-dependency REST bridge with automatic multi-provider failover for local LLMs (`Ollama` / `LM Studio`) and cloud APIs (`Google Gemini`, `NVIDIA NIM`, `OpenRouter`), driving speech-reactive lip-slit forcefields, natural eye blinking, look-around motion, and expressive mood gestures (`[nod]`, `[shake]`, `[tilt]`, `[think]`, `[alert]`).
 - **Subsumption Instincts & System Senses (`Yutani.SystemSenses`):** Gives the avatar continuous low-level awareness of battery status, CPU/GPU load, time of day, open apps, and direct cursor pokes—triggering autonomous reactions, warnings, or sarcastic eye-poke defenses without burning API tokens when idle.
 - **On-Demand Screen & Webcam Vision + Human-Like Bézier Mouse Control:** Captures crisp full-resolution desktop screenshots (`1920px`) or live webcam frames (`BI_RGB`, `YUY2`, and `MJPG`) strictly on demand—never recording in the background—allowing the AI to inspect your screen, see you via camera, glance toward UI targets, and smoothly glide the cursor along curved Bézier trajectories to click elements (`[click: x, y]`). (no, i dont tried captchas so far :P)    
@@ -61,7 +63,7 @@ v0.4:  https://youtu.be/sGEjN7L1UJA
 - **8 Distinct Render Styles & 2D-to-3D Photo Mode:** Switch live between **Hologram** (classic scanlines & rim glow), **Android Circuit** (procedural circuit traces, vias & traveling data pulses), **Cyber Matrix** (vertical digital streams), **Blueprint** (topographic 3D contour grid), **Solid** (dense 3-point shaded 3D surface), **Darkmode** (*Black Obsidian* specular & Fresnel shading), **Cartoon** (3-step cel-shading with crisp ink outlines), **Biomech Scales** (shingled depth-layered armor plates), and **Photo** (`PNG`/`JPG` luma-to-depth + Sobel normal estimation) modes.   
 - **Independent Eye Styles & Depth Occlusion (`EyeStyle` & `EyeFrontRatio`):** Decouple eye rendering from the head preset (`Follow Head`, `Holo Glow`, `Solid Iris`, `Cyber Ring`, `Off / Hidden`) with fully opaque solid-mode rendering, per-eyeball front-hemisphere ring projection, brightness control, and an adjustable `Eye Front Visible` depth cutoff.
 - **Real-Time AI Synthesizer & `.sf2` SoundFont Engine:** Optional dynamic integration of `tinysoundfont.dll` (threaded `waveOut` double-buffering with custom `.sf2` loader) and `sedaiaudio.dll` lets the AI compose and play 8-bit chiptunes, FM bells, synth notes, and sound effects on the fly (`[synth:...]`), gated by granular runtime tool permissions and customizable wake words in `ai.ini`.
-- **Dual-Mesh Inner Core / Brain System with Instant Updates:** Load any independent `.glb` / `.obj` mesh (such as a multi-lobe brain or sci-fi energy core) inside the outer head with real-time SSBO offset/scale updates (no mesh rebuild required), per-lobe coloring, and separate outer vs. inner shader appearance parameters (`Glow`, `Particle Size`, `Softness`, `Rim Power`).
+- **Multi-Mesh Head, Inner Core & Mesh++ Attachment System:** Load an outer head mesh, an independent `.glb` / `.obj` inner brain/energy core with real-time 3-axis SSBO offset/scale updates, per-lobe coloring, and separate shader controls (`Glow`, `Particle Size`, `Softness`, `Rim Power`), plus unlimited **Mesh++** accessories (glasses, earrings, cyber implants, crowns) with live 3-axis offset, 3D rotation, scale, particle budget, tinting, full depth occlusion across all solid/hologram styles, and automatic per-preset saving.  
 - **Zero Alpha-Sorting Headaches:** Because everything is projected and splatted as additive compute particles onto a 2D Skia surface, you can stack multiple translucent shells, inner brain cores, and glowing layers behind each other with **zero Z-buffer / alpha-sorting artifacts** (anyone who has ever built layered transparent meshes in traditional 3D engines or Second Life knows how rare that is lol).     
 - **Live Per-Part Custom Coloring & Custom Eye-Part Detection:** Tint every outer or inner sub-mesh independently at runtime without reloading the model, paired with automatic or custom eye sub-mesh matching for eased dim-blinking and jaw-hinge speech animation.
 - **Anatomical Neck-Pivot & Mesh Orientation Control:** Smoothly tracks the cursor with spring-damped inertia and a `smoothstep` neck pivot—turning and nodding naturally while keeping shoulders steady, or switching to `0.00 (OFF)` for distortion-free rigid rotation on floating heads and skulls.    
@@ -125,6 +127,9 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot. 
 - `uAppTray.pas` — Standalone Win32 notification-area icon and popup menu wrapper for FireMonkey.  
 - `Unit1.pas` — Transparent, click-through, topmost multi-monitor desktop host window with DPI-aware bounds protection, full-resolution on-demand screen capture, human-like Bézier cursor movement, and live Windows Taskbar / `Alt+Tab` DWM hologram previews.  
 - `OpenRGB.Client.pas` — Zero-dependency, native TCP binary protocol client (`127.0.0.1:6742`) for OpenRGB SDK Server control, enabling asynchronous `[openrgb:...]` AI action tags for direct hex colors, mode switching, and live avatar mood/accent RGB lighting synchronization.   
+- `Yutani.AI.Llama.pas` — Zero-dependency, delayed-load wrapper for `llama.cpp` (`llama.dll` + Vulkan/CPU `ggml` backends), enabling 100% offline, in-process `.gguf` language model inference with streaming token callbacks and ChatML formatting.  
+- `Yutani.Audio.Whisper.pas` — Threaded, delayed-load wrapper for `whisper.cpp` (`whisper.dll` + Vulkan/CPU `ggml` backends), providing GPU-accelerated offline speech-to-text alongside Vosk with automatic language detection (`auto` / `de` / `en`).  
+
 
       
 <img width="448" height="501" alt="Unbenannt" src="https://github.com/user-attachments/assets/97a950e3-a88a-4a1b-9292-8852d7848040" />
@@ -145,8 +150,19 @@ Depends on loaded meshs, max particles, size, fps, etc settings sure too a lot. 
 ---    
          
 ## 📝 Changelog      
+   
+## v0.54   
+    
+### Latest Updates (Full Offline AI Stack, Mesh++ & Safety Controls)    
+- **Local In-Process LLM ([Llama4Delphi](https://github.com/LaMitaOne/Llama4Delphi)):** Integrated `Yutani.AI.Llama.pas` (`llama.dll` + Vulkan/CPU `ggml` backends) to run local `.gguf` language models completely offline and in-process without Python or Ollama.  
+- **Dedicated AI Backend Switcher:** Added a non-destructive **Cloud / API Presets** vs. **Local Llama (Offline GGUF)** backend selector with dedicated `.gguf` model browser, Vulkan GPU toggle, and thread-count settings in the AI control tab (preserving active cloud presets).  
+- **Offline GPU Speech-to-Text ([Whisper4Delphi](https://github.com/LaMitaOne/Whisper4Delphi)):** Added `Yutani.Audio.Whisper.pas` (`whisper.dll` + Vulkan/CPU backends) alongside Vosk in the voice pipeline, including STT engine selection, language picker (`auto` / `de` / `en`), Vulkan GPU toggle, and direct model download shortcut on the Voice tab.  
+- **Mesh++ Multi-Attachment System:** Added a dedicated **Mesh++** tab to attach multiple extra `.glb`/`.obj` accessories (glasses, earrings, cyber implants, crowns, etc.) with live 3-axis offset, 3D rotation, scale, particle budget, tint color, full depth occlusion across all solid/hologram styles, and automatic per-preset saving (`[Attachment_0..N]`).  
+- **3-Axis Inner Core / Brain Placement:** Extended the Inner Core positioning from vertical-only to full **X / Y / Z** offset controls (`InnerCoreOffsetX/Y/Z`) with preset persistence.
+- **Mouse Control Safety Guard (`AllowMouseControl`):** Added an explicit `Allow Mouse Control` toggle in the AI permissions panel and `ai.ini` that dynamically gates both `[click: x, y]` prompt instructions and desktop cursor actions.  
+    
   
-## Changelog — v0.53  
+## v0.53   
   
 ### ✨ New Features  
 - **OpenRGB Integration (`OpenRGB.Client`):**
