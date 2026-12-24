@@ -1,4 +1,4 @@
-unit Yutani.Chaos.Skia.GPU;
+﻿unit Yutani.Chaos.Skia.GPU;
 {==============================================================================*
  *  Yutani C.H.A.O.S. Skia GPU v0.54 - Holographic AI Desktop Overlay
  *------------------------------------------------------------------------------
@@ -63,6 +63,11 @@ const
     pool simply grows; the tier recommendation logic is untouched). }
   PARTICLE_MAX = 2000000;
   DEFAULT_PARTICLE_BUDGET = 250000;
+  { Mesh++ attachments: default particle budget per attachment mesh (the
+    sunglasses / earrings / implant class of props samples far fewer points
+    than a full head, so a fresh attachment starts well below the inner
+    core's 40k cap and the shell keeps the larger share of the pool). }
+  ATTACHMENT_DEFAULT_BUDGET = 25000;
   {   v0.53 - Mobile particle budget: phones / tablets get a reduced default
     so the compute dispatch, the SSBO upload and the per-particle splat loop
     all stay inside the thermal + memory envelope of a GLES 3.1 class GPU.
@@ -185,6 +190,8 @@ const
     carrying this flag with uEyeOpeness so a blink reads as a smooth
     holographic fade instead of a geometric lid displacement. }
   PARTICLE_FLAG_EYE = $00000200;
+  PARTICLE_FLAG_ATTACHMENT = $00000400;
+
   { Auto-dim on mouseover: alpha multiplier the avatar eases to while the
     cursor hovers its screen rect (0.22 keeps the avatar visible but easy
     to see through), and the interpolation speed in 1/s units. }
@@ -294,6 +301,30 @@ type
     photo and hybrid route through the holo shader. }
 
   TChaosSource = (srcDepthMap, srcMesh, srcPhoto, srcHybrid);
+  { Mesh++ attachment: one extra .glb / .obj mesh (sunglasses, earrings,
+    cyber implants, horns, crowns, ...) attached to the head. The loader
+    samples its surface into MeshResult.Points; BuildMeshTargets emits them
+    as a head-flagged slice of the live cloud so the piece rides the
+    neck-pivot gaze tracking and the HeadRot* / gaze rotation exactly like
+    the shell, and UpdateAttachmentTargets rewrites the slice's targets
+    live when scale / offset / rotation change (no cloud rebuild, no
+    forming restart). Name defaults to the file base name; TintColor
+    $00000000 means "use the mesh's own sampled colour, else the accent
+    colour"; StartIdx / Count mark the slice inside FParticleCPU (written
+    by BuildMeshTargets, consumed by the retarget + tint paths). }
+  TChaosAttachmentMesh = record
+    Name: string;
+    FileName: string;
+    Enabled: Boolean;
+    Scale: Single;
+    OffsetX, OffsetY, OffsetZ: Single;
+    RotX, RotY, RotZ: Single;
+    Budget: Cardinal;
+    TintColor: TAlphaColor;
+    MeshResult: TMeshLoadResult;
+    StartIdx: Integer;
+    Count: Integer;
+  end;
 
   TParticleCPU = packed record
     PX, PY, PZ: Single;
@@ -992,7 +1023,9 @@ type
     FInnerMeshResult: TMeshLoadResult;
     FInnerPartColors: TArray<TAlphaColor>;
     FInnerCoreScale: Single;
+    FInnerCoreOffsetX: Single;
     FInnerCoreOffsetY: Single;
+    FInnerCoreOffsetZ: Single;
     FInnerCoreBudget: Cardinal;
     { Package D - 3D rotation of the two meshes, in DEGREES (-180 .. +180,
       default 0): Sketchfab .glb exports frequently arrive pre-rotated by
@@ -1009,6 +1042,12 @@ type
       or offset change, without touching the outer cloud. }
     FInnerCoreStartIdx: Integer;
     FInnerCoreCount: Integer;
+    { Mesh++ attachment list: extra .glb / .obj meshes attached to the head
+      (see TChaosAttachmentMesh). BuildMeshTargets appends every enabled
+      attachment's sampled points as a head-flagged slice after the custom
+      core; the slice markers ride on each record so the retarget / tint
+      paths rewrite exactly their own range under the data lock. }
+    FAttachments: TArray<TChaosAttachmentMesh>;
     { Appearance split between the outer shell and the inner core: glow
       intensity, particle size, glow-kernel softness and rim falloff power.
       The inner set keeps the brain from over-glowing behind the eyes /
@@ -1530,6 +1569,8 @@ type
     procedure SetInnerCore(const Value: Boolean);
     procedure SetInnerCoreScale(const Value: Single);
     procedure SetInnerCoreOffsetY(const Value: Single);
+    procedure SetInnerCoreOffsetX(const Value: Single);
+    procedure SetInnerCoreOffsetZ(const Value: Single);
     { Instant retarget of the custom inner core after a scale / offset
       change: rewrites only the TX/TY/TZ of the core slice inside
       FParticleCPU under FDataLock and flags the SSBO dirty, so the live
@@ -1545,6 +1586,16 @@ type
       avatar visibly swings into the new orientation - no mesh reload,
       no forming scanline. }
     procedure UpdateRotatedTargets;
+    { Mesh++ - instant retarget of ONE attachment's slice after a live
+      transform change (SetAttachmentTransform): rewrites only that
+      attachment's TX/TY/TZ inside FParticleCPU under the data lock and
+      flags the SSBO for the deferred upload. The chain matches
+      BuildMeshTargets' emission exactly: scale the source points, spin
+      them by the attachment's own euler around its placed centre
+      (head centre + offset), then carry the result rigidly with the
+      head euler around FHeadCenter. No cloud rebuild, no forming
+      restart - the spring physics eases the piece into place. }
+    procedure UpdateAttachmentTargets(AIndex: Integer);
     procedure SetHeadRotX(const Value: Single);
     procedure SetHeadRotY(const Value: Single);
     procedure SetHeadRotZ(const Value: Single);
@@ -1754,6 +1805,52 @@ type
     { Drops the custom core mesh so the inner layer falls back to the
       procedural inner head points while InnerCore stays on. }
     procedure ClearInnerMesh;
+    { ---- Mesh++ attachment system ----------------------------------------
+      Extra .glb / .obj meshes (sunglasses, earrings, cyber implants,
+      horns, crowns, ...) attached to the head. Every enabled attachment's
+      sampled points ride the live particle cloud as a head-flagged slice,
+      so they move and rotate automatically with the neck-pivot gaze
+      tracking and the HeadRot* orientation; scale / offset / rotation /
+      tint / budget retarget or rebuild the affected slice only. All state
+      round-trips through the head presets ([Attachments] + [Attachment_i]
+      sections). }
+    { Number of attachments currently in the list (enabled + disabled). }
+    function AttachmentCount: Integer;
+    { Copy of one attachment's full state; Default record (all zero / '')
+      when AIndex is out of range. }
+    function GetAttachment(AIndex: Integer): TChaosAttachmentMesh;
+    { Loads AFileName through TYutaniMeshLoader (TargetRadius =
+      Min(Width, Height) * 0.45, MaxParticles = the attachment's budget),
+      appends it to the list with all-default placement (scale 0.50,
+      offsets / rotation 0, tint = mesh / accent colour) and rebuilds the
+      particle cloud so the piece appears at once. Returns the new
+      attachment's index, or -1 when the file is missing. }
+    function AddAttachmentMesh(const AFileName: string): Integer;
+    { Removes the attachment at AIndex and rebuilds the cloud (the
+      following slices shift, so their StartIdx markers are re-recorded
+      by the build). }
+    procedure RemoveAttachmentMesh(AIndex: Integer);
+    { Drops every attachment and rebuilds the cloud. }
+    procedure ClearAttachments;
+    { Enables / disables one attachment: a disabled attachment keeps its
+      loaded points and placement but emits no particles, so the toggle
+      just rebuilds the cloud. }
+    procedure SetAttachmentEnabled(AIndex: Integer; AEnabled: Boolean);
+    { Retunes one attachment's particle budget: the loader clips the
+      stored points at MaxParticles on load, so raising the budget
+      re-parses the same file before the cloud rebuild. }
+    procedure SetAttachmentBudget(AIndex: Integer; ABudget: Cardinal);
+    { Live placement / orientation of one attachment: stores scale, the
+      XYZ offset (relative to the head centre) and the XYZ euler in
+      degrees, then retargets the slice's TX/TY/TZ instantly through
+      UpdateAttachmentTargets - no cloud rebuild, no forming restart,
+      the spring physics eases the piece into the new placement. }
+    procedure SetAttachmentTransform(AIndex: Integer; AScale, AOffsetX, AOffsetY, AOffsetZ, ARotX, ARotY, ARotZ: Single);
+    { Live tint of one attachment: rewrites the slice's particle colours
+      directly (a $00000000 tint falls back to the mesh's own sampled
+      colour / the accent colour, any other colour carries the $FE alpha
+      marker the holo shader detects) and flags the SSBO for upload. }
+    procedure SetAttachmentColor(AIndex: Integer; AColor: TAlphaColor);
     { Per-part tint override for the custom inner mesh. AIndex indexes
       InnerMeshNames; $00000000 clears the override back to the accent
       colour. Rewrites the live core particles without a rebuild. }
@@ -2195,6 +2292,13 @@ type
       shader), Budget still needs the re-parse rebuild. }
     property InnerCoreScale: Single read FInnerCoreScale write SetInnerCoreScale;
     property InnerCoreOffsetY: Single read FInnerCoreOffsetY write SetInnerCoreOffsetY;
+    { 3-axis core placement: the X / Z counterparts of InnerCoreOffsetY
+      (clamped -80 .. +80, default 0). All three axes retarget the live
+      core slice instantly through UpdateInnerCoreTargets and co-rotate
+      with HeadRot* through UpdateRotatedTargets, so the brain can sit
+      anywhere inside (or pushed out of) the cranium. }
+    property InnerCoreOffsetX: Single read FInnerCoreOffsetX write SetInnerCoreOffsetX;
+    property InnerCoreOffsetZ: Single read FInnerCoreOffsetZ write SetInnerCoreOffsetZ;
     property InnerCoreBudget: Cardinal read FInnerCoreBudget write SetInnerCoreBudget;
     { Package D - 3D rotation per mesh, degrees (-180 .. +180, default 0):
       HeadRot* spins the whole outer cloud around the head centre,
@@ -2853,7 +2957,7 @@ const
     // words; needed here for the eye-sphere clip (front-facing test).
     'vec3 decodeNormal(uint pad0, uint pad1) {'#10 + '  float nx = float(pad0 & 0xFFFFu) / 65535.0 * 2.0 - 1.0;'#10 + '  float ny = float(pad0 >> 16u) / 65535.0 * 2.0 - 1.0;'#10 + '  float nz = float(pad1 & 0xFFFFu) / 65535.0 * 2.0 - 1.0;'#10 + '  vec3 n = vec3(nx, ny, nz);'#10 + '  if (dot(n, n) < 0.0001) return vec3(0.0, 0.0, 1.0);'#10 + '  return normalize(n);'#10 + '}'#10 + 'vec2 project3DDepth(vec3 p, out float outViewZ) {'#10 + '  float pivotY = uPivotY;'#10 +
     '  float w = (uPivotY <= -9000.0) ? 1.0 : (1.0 - smoothstep(pivotY - 14.0, pivotY + 18.0, p.y));'#10 + '  if (uPivotY <= -9000.0) pivotY = 0.0;'#10 + '  float cy = mix(uTrigY.z, uTrigY.x, w);'#10 + '  float sy = mix(uTrigY.w, uTrigY.y, w);'#10 + '  float cx = mix(1.0, uTrigX.x, w);'#10 + '  float sx = mix(0.0, uTrigX.y, w);'#10 + '  float py = p.y - pivotY;'#10 + '  float x1 = p.x * cy - p.z * sy;'#10 + '  float z1 = p.x * sy + p.z * cy;'#10 + '  float y1 = py * cx - z1 * sx;'#10 +
-    '  float z2 = py * sx + z1 * cx;'#10 + '  outViewZ = -z2;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 + 'void main() {'#10 + '  if (uState == 3) return;'#10 + '  if (uHoloStyle != 4 && uHoloStyle != 5 && uHoloStyle != 6 && uHoloStyle != 7) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  uint flags = P[idx].flags;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 +
+    '  float z2 = py * sx + z1 * cx;'#10 + '  outViewZ = -z2;'#10 + '  float persp = 1.0 + (z2 * 0.0022);'#10 + '  return vec2(x1 * persp, (y1 + pivotY) * persp + 15.0);'#10 + '}'#10 + 'void main() {'#10 + '  if (uState == 3) return;'#10 + '  if (uHoloStyle != 4 && uHoloStyle != 5 && uHoloStyle != 6 && uHoloStyle != 7) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  uint flags = P[idx].flags;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 + '  bool isAttachment = (flags & 0x400u) != 0u;'#10  +
     // Hidden eyes (uEyeStyle 4) must not write their depth either - the
     // frontmost-Z buffer would keep stale occluder values that punch
     // holes into the visible skin once the eye splats are gone.
@@ -2962,7 +3066,7 @@ const
     // main - one particle per invocation.
     'void main() {'#10 +
     // csFinished: overlay stays empty, bail before any work.
-    '  if (uState == 3) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  float dt = clamp(uDeltaTime, 0.0, 0.033);'#10 + '  uint flags = P[idx].flags;'#10 + '  uint region = flags & 0xFu;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 + '  int activeEyeStyle = (uEyeStyle == 0) ? uHoloStyle : uEyeStyle;'#10 + ''#10 + '  vec3 pos = vec3(P[idx].px, P[idx].py, P[idx].pz);'#10 + '  vec3 vel = vec3(P[idx].vx, P[idx].vy, P[idx].vz);'#10 + '  vec3 tgt = vec3(P[idx].tx, P[idx].ty, P[idx].tz);'#10 +
+  '  if (uState == 3) return;'#10 + '  uint idx = gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * 256u) + gl_GlobalInvocationID.x;'#10 + '  if (idx >= uParticleCount) return;'#10 + '  float dt = clamp(uDeltaTime, 0.0, 0.033);'#10 + '  uint flags = P[idx].flags;'#10 + '  uint region = flags & 0xFu;'#10 + '  bool innerCore = (flags & 0x100u) != 0u;'#10 + '  bool isEye = (flags & 0x200u) != 0u;'#10 + '  bool isAttachment = (flags & 0x400u) != 0u;'#10 + '  int activeEyeStyle = (uEyeStyle == 0) ? uHoloStyle : uEyeStyle;'#10 + ''#10 + '  vec3 pos = vec3(P[idx].px, P[idx].py, P[idx].pz);'#10 + '  vec3 vel = vec3(P[idx].vx, P[idx].vy, P[idx].vz);'#10 + '  vec3 tgt = vec3(P[idx].tx, P[idx].ty, P[idx].tz);'#10 +
     // Facial deformation (region 1 = head, front side only so the back of
     // the head never moves): normalized face coords rel = (tgt - center) /
     // size; +Y points down and +Z toward the viewer, so y: -0.5 = crown,
@@ -3076,8 +3180,8 @@ const
     // surface, while eyes keep their crisp particle size so pupil and iris
     // detail stays sharp. The eye kernels additionally shrink hard so the
     // eye glow cannot bleed out over the eyelids onto the skin.
-    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && isEye) { glowRadius *= 0.45; ir = min(ir, 2); }'#10 +
-    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 0.85; glowRadius *= 0.55; ir = min(ir, 2); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 24) ir = 24; '#10 + ''#10 +
+    '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && !isEye) { coreRadius *= 1.45; glowRadius *= 1.35; }'#10 + '  int ir = int(ceil(glowRadius));'#10 + '  if ((uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) && isEye) { glowRadius *= (activeEyeStyle == 2) ? 0.85 : 0.45; ir = min(ir, (activeEyeStyle == 2) ? 3 : 2); }'#10 +
+    '  if (isEye && activeEyeStyle == 2) { coreRadius *= 1.25; glowRadius *= 0.85; ir = min(ir, 3); }'#10 + '  if (ir < 1) ir = 1;'#10 + '  if (ir > 24) ir = 24; '#10 + ''#10 +
         // Base colour shared by every style: $FE marks a per-part/core tint, $FF
     // marks photo vertex colours, and $FD in colPacked marks a .glb texture/material sample.
     '  vec4 col = uFaceColor;'#10 + '  if (P[idx].color != 0xFFFFFFFFu) {'#10 + '    uint colMark = (P[idx].color >> 24u) & 0xFFu;'#10 + '    if (colMark == 0xFEu || colMark == 0xFFu)'#10 + '      col = unpackColor(P[idx].color);'#10 + '  }'#10 + '  vec4 texel = vec4(0.0);'#10 + '  if (((P[idx].colPacked >> 24u) & 0xFFu) == 0xFDu)'#10 + '    texel = unpackColor(P[idx].colPacked);'#10 +
@@ -3110,7 +3214,7 @@ const
     '                  clamp(dot(N, backDir), 0.0, 1.0) * 0.10;'#10 + '      vec3 halfV = normalize(keyDir + viewDir);'#10 + '      float spec = pow(max(dot(N, halfV), 0.0), 24.0) * 0.35;'#10 + '      float fres = pow(1.0 - clamp(dot(N, viewDir), 0.0, 1.0), 3.0) * 0.30;'#10 + '      col.rgb = albedo * (0.30 + 0.85 * ndl) + spec + fres * uAccentColor.rgb;'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, touchFade2 + touchGlow2);'#10 + '      baseIntensity *= (0.55 + 0.55 * ndl);'#10 + '      baseIntensity += rimN * 0.28;'#10 + '    } else {'#10 + '      if (texel.a > 0.5) col.rgb = mix(texel.rgb, uMoodAccentTint, moodTint);'#10 + '      baseIntensity += rim * 0.25;'#10 + '    }'#10 + '  } else if (uHoloStyle == 5) {'#10 +
     // Darkmode - Black Obsidian: polished dark shell with speculars and accent contour rim;
     // eyes, inner core, and speech energy keep full HDR glow while the Z-buffer resolves occlusion.
-    '    if (!isEye && !innerCore) {'#10 + '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 + '      float frontZ = clamp(N.z, 0.0, 1.0);'#10 + '      float frontRim = smoothstep(0.12, 0.72, frontZ) * (1.0 - smoothstep(0.68, 0.98, frontZ));'#10 + '      float outerEdge = pow(rimN, 2.4);'#10 + '      vec3 frontKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '      float spec = pow(max(dot(N, frontKeyDir), 0.0), 26.0);'#10 + '      float ndlFront = clamp(dot(N, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 +
+    '    if (!isEye && !innerCore && !isAttachment) {'#10 + '      vec3 obsidian = vec3(0.03, 0.035, 0.055);'#10 + '      float frontZ = clamp(N.z, 0.0, 1.0);'#10 + '      float frontRim = smoothstep(0.12, 0.72, frontZ) * (1.0 - smoothstep(0.68, 0.98, frontZ));'#10 + '      float outerEdge = pow(rimN, 2.4);'#10 + '      vec3 frontKeyDir = normalize(vec3(0.12, -0.32, 0.94));'#10 + '      float spec = pow(max(dot(N, frontKeyDir), 0.0), 26.0);'#10 + '      float ndlFront = clamp(dot(N, vec3(0.0, -0.22, 0.97)), 0.0, 1.0);'#10 +
     '      col.rgb = obsidian * (0.20 + 0.80 * ndlFront);'#10 + '      col.rgb += spec * mix(vec3(0.85, 0.92, 1.0), uAccentColor.rgb, 0.35);'#10 + '      col.rgb += (frontRim * 0.95 + outerEdge * 0.22) * uAccentColor.rgb * uRimLightStrength;'#10 + '      col.rgb = mix(col.rgb, uTouchEffectColor, touchFade2 + touchGlow2);'#10 + '      baseIntensity = mix(0.25, 1.0, ndlFront) + frontRim * 0.65 * uRimLightStrength + touchGlow2 * 1.4;'#10 + '    } else {'#10 + '      if (isEye && texel.a > 0.5) col.rgb = mix(texel.rgb, uMoodAccentTint, moodTint);'#10 + '      baseIntensity += rim * 0.25;'#10 + '    }'#10 + '  } else if (uHoloStyle == 6) {'#10 +
     // Cartoon - true cel shading on non-eye surfaces: the lighting terms are
     // evaluated on the world-space normal N, so the bands stay anchored in
@@ -3160,7 +3264,7 @@ const
     // Biomech scales: the splat key repeats the pass-1 layer offset so the
     // shingle winner resolves identically in both passes.
   '  if (uHoloStyle == 7 && !isEye) depthU32 += ((idx * 7u) % 3u) * 22u;'#10 + '  float coreR2 = coreRadius * coreRadius;'#10 + '  float glowR2 = glowRadius * glowRadius;'#10 + '  float glowDenom = glowR2 * (innerCore ? uInnerAppearance.z : uSoftness);'#10 + '  vec4 src = vec4(0.0);'#10 + '  vec4 dst = vec4(0.0);'#10 + '  float outA = 0.0;'#10 + '  vec3 outRGB = vec3(0.0);'#10 + '  for (int dy = -ir; dy <= ir; ++dy) {'#10 + '    for (int dx = -ir; dx <= ir; ++dx) {'#10 +
-  '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = 0.0;'#10 + '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) {'#10 + '        if (baseIntensity <= 0.01) continue;'#10 + '        uint frontDepth = uDepth[px.y * resX + px.x];'#10 + '        if (isEye) {'#10 + '          if (activeEyeStyle == 2 || activeEyeStyle == 3) {'#10 + '            if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 1600u) continue;'#10 +
+  '      ivec2 px = basePx + ivec2(dx, dy);'#10 + '      if (px.x < 0 || px.x >= resX || px.y < 0 || px.y >= resY) continue;'#10 + '      vec2 d2v = vec2(px) + 0.5 - center;'#10 + '      float dist2 = dot(d2v, d2v);'#10 + '      if (dist2 > glowR2) continue;'#10 + '      float core = exp(-dist2 / coreR2);'#10 + '      float glow = exp(-dist2 / glowDenom) * 0.35;'#10 + '      float a = 0.0;'#10 + '      if (uHoloStyle == 4 || uHoloStyle == 5 || uHoloStyle == 6 || uHoloStyle == 7) {'#10 + '        if (baseIntensity <= 0.01) continue;'#10 + '        uint frontDepth = uDepth[px.y * resX + px.x];'#10 + '        if (isEye) {'#10 + '          if (activeEyeStyle == 2 || activeEyeStyle == 3) {'#10 + '            if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 420u) continue;'#10 +
     // Solid Iris splats opaquely in the solid styles: the depth check
     // tolerates +120u so an outer cornea shell cannot clip away the iris /
     // pupil shell behind it, the coverage goes straight from splatCov to
@@ -3175,7 +3279,7 @@ const
     '            dst = imageLoad(uInput, px);'#10 +
     {$ENDIF}
     '            outA = clamp(dst.a + src.a * (1.0 - dst.a), 0.0, 1.0);'#10 + '            outRGB = clamp(dst.rgb + src.rgb * (1.0 - dst.a), 0.0, outA);'#10 + '          } else {'#10 +
-    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 16u) continue;'#10 + '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 +
+    '          if (frontDepth > 0u && frontDepth < 4294967295u && depthU32 > frontDepth + 420u) continue;'#10 + '          a = clamp((core + glow * 0.4) * baseIntensity * 0.65, 0.0, 1.0);'#10 + '          a = min(a, eyeAlpha);'#10 + '          if (a <= 0.004) continue;'#10 + '          src = vec4(col.rgb * a, a);'#10 +
     {$IFDEF MSWINDOWS}
     '          dst = imageLoad(uOutput, px);'#10 +
     {$ELSE}
@@ -3387,12 +3491,18 @@ begin
   FInnerCore := False;
   { Inner-core defaults: a 0.48-scaled core lifted 12 px toward the crown so
     a brain sits inside the cranium, capped at 40k points so the shell keeps
-    the larger share of the combined budget. }
+    the larger share of the combined budget. The X / Z offsets start at 0 -
+    the core is centred horizontally and in depth unless the user moves it. }
   FInnerCoreScale := 0.48;
   FInnerCoreOffsetY := -12.0;
+  FInnerCoreOffsetX := 0.0;
+  FInnerCoreOffsetZ := 0.0;
   FInnerCoreBudget := 40000;
   FInnerCoreStartIdx := 0;
   FInnerCoreCount := 0;
+  { Mesh++ attachments start empty; the panel's Mesh++ tab and the preset
+    load fill the list. }
+  FAttachments := nil;
   { Package D - mesh rotation defaults: 0 degrees on every axis = the
     loader's own orientation. Sketchfab .glb exports that arrive
     pre-rotated get straightened via the Mesh tab sliders instead of a
@@ -8435,10 +8545,18 @@ end;
 procedure TSkChaos.BuildMeshTargets(const APoints: TArray<TMeshParticlePoint>);
 var
   I, BudgetUsed, InnerCap: Integer;
+  AttIdx, ACap, BufferCap: Integer;
   P: ^TParticleCPU;
   Pos: TPoint3D;
   Region: Cardinal;
   IsHead, MakeInner, IsEyePart, UseCustomEye: Boolean;
+  { Attachment emission: head + attachment euler trig, hoisted out of the
+    point loops (same hoisting UpdateRotatedTargets uses). }
+  RX, RY, RZ: Single;
+  HCX, HCY, HCZ, HSX, HSY, HSZ: Single;
+  ACX, ACY, ACZ, ASX, ASY, ASZ: Single;
+  OX, OY, OZ, C0X, C0Y, C0Z: Single;
+  TX, TY, TZ, WX, WY, WZ: Single;
 begin
   UseCustomEye := (FCustomEyePartName <> '') and (FCustomEyePartName <> '(Auto)');
   { The whole build writes FParticleCPU / FParticleCount; keep it atomic
@@ -8579,7 +8697,7 @@ begin
           Break;
         P := @FParticleCPU[BudgetUsed * SSBO_PARTICLE_SIZE];
         FillChar(P^, SSBO_PARTICLE_SIZE, 0);
-        Pos := TPoint3D.Create(FInnerMeshResult.Points[I].Position.X * FInnerCoreScale + FHeadCenter.X, FInnerMeshResult.Points[I].Position.Y * FInnerCoreScale + FHeadCenter.Y + FInnerCoreOffsetY, FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale + FHeadCenter.Z);
+        Pos := TPoint3D.Create(FInnerMeshResult.Points[I].Position.X * FInnerCoreScale + FHeadCenter.X + FInnerCoreOffsetX, FInnerMeshResult.Points[I].Position.Y * FInnerCoreScale + FHeadCenter.Y + FInnerCoreOffsetY, FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale + FHeadCenter.Z + FInnerCoreOffsetZ);
         P^.PX := Pos.X;
         P^.PY := Pos.Y;
         P^.PZ := Pos.Z;
@@ -8602,6 +8720,123 @@ begin
     end
     else
       FInnerCoreCount := 0;
+    { Mesh++ attachments: emitted after the custom core, each as its own
+      head-flagged slice of the live cloud. The placement chain matches
+      UpdateAttachmentTargets / UpdateRotatedTargets exactly - scale the
+      source points, spin them by the attachment's own euler (RotX/Y/Z)
+      around its placed centre (head centre + OffsetX/Y/Z), then carry the
+      result rigidly with the head euler (HeadRotX/Y/Z) around FHeadCenter -
+      so a preset-restored rotation shows up correctly on the very first
+      build without an extra retarget pass. Flags = region 1 +
+      PARTICLE_FLAG_INNER_CORE make the slice follow the neck-pivot gaze
+      rotation with the head and render cleanly in every style without
+      being culled as hollow. Disabled or empty attachments record a zero
+      Count so the retarget / tint paths skip them. The per-attachment
+      budget caps each piece; the whole emission also respects the SSBO
+      pool's remaining room (PARTICLE_MAX on desktop, the actual FParticleCPU
+      size on the mobile builds). Interior decoration points never expand
+      the head bounds or the scanline range. }
+    BufferCap := Length(FParticleCPU) div SSBO_PARTICLE_SIZE;
+    for AttIdx := 0 to High(FAttachments) do
+    begin
+      FAttachments[AttIdx].Count := 0;
+      if (not FAttachments[AttIdx].Enabled) or (Length(FAttachments[AttIdx].MeshResult.Points) = 0) then
+        Continue;
+      ACap := Min(Min(Integer(FAttachments[AttIdx].Budget), PARTICLE_MAX - BudgetUsed), BufferCap - BudgetUsed);
+      if ACap <= 0 then
+        Continue;
+    { Remember where this attachment's slice starts and how many points it
+      has: UpdateAttachmentTargets / SetAttachmentColor rewrite exactly
+      this range instead of touching the rest of the cloud. }
+      FAttachments[AttIdx].StartIdx := BudgetUsed;
+      RX := DegToRad(FHeadRotX);
+      RY := DegToRad(FHeadRotY);
+      RZ := DegToRad(FHeadRotZ);
+      HCX := Cos(RX);
+      HSX := Sin(RX);
+      HCY := Cos(RY);
+      HSY := Sin(RY);
+      HCZ := Cos(RZ);
+      HSZ := Sin(RZ);
+      RX := DegToRad(FAttachments[AttIdx].RotX);
+      RY := DegToRad(FAttachments[AttIdx].RotY);
+      RZ := DegToRad(FAttachments[AttIdx].RotZ);
+      ACX := Cos(RX);
+      ASX := Sin(RX);
+      ACY := Cos(RY);
+      ASY := Sin(RY);
+      ACZ := Cos(RZ);
+      ASZ := Sin(RZ);
+      OX := FHeadCenter.X;
+      OY := FHeadCenter.Y;
+      OZ := FHeadCenter.Z;
+      C0X := OX + FAttachments[AttIdx].OffsetX;
+      C0Y := OY + FAttachments[AttIdx].OffsetY;
+      C0Z := OZ + FAttachments[AttIdx].OffsetZ;
+      for I := 0 to High(FAttachments[AttIdx].MeshResult.Points) do
+      begin
+        if ACap <= 0 then
+          Break;
+        P := @FParticleCPU[BudgetUsed * SSBO_PARTICLE_SIZE];
+        FillChar(P^, SSBO_PARTICLE_SIZE, 0);
+        { 1) Scaled source point, still relative to the attachment origin. }
+        TX := FAttachments[AttIdx].MeshResult.Points[I].Position.X * FAttachments[AttIdx].Scale;
+        TY := FAttachments[AttIdx].MeshResult.Points[I].Position.Y * FAttachments[AttIdx].Scale;
+        TZ := FAttachments[AttIdx].MeshResult.Points[I].Position.Z * FAttachments[AttIdx].Scale;
+        { 2) Attachment's own euler around its placed centre C0 (X -> Y -> Z). }
+        WX := TX;
+        WY := TY * ACX - TZ * ASX;
+        WZ := TY * ASX + TZ * ACX;
+        TX := WX * ACY + WZ * ASY;
+        TY := WY;
+        TZ := -WX * ASY + WZ * ACY;
+        WX := TX * ACZ - TY * ASZ;
+        WY := TX * ASZ + TY * ACZ;
+        TX := WX + C0X;
+        TY := WY + C0Y;
+        TZ := TZ + C0Z;
+        { 3) Head euler around FHeadCenter - identical math to the core's
+          co-rotation in UpdateRotatedTargets - carries the placed +
+          self-rotated piece rigidly with the skull. }
+        TX := TX - OX;
+        TY := TY - OY;
+        TZ := TZ - OZ;
+        WX := TX;
+        WY := TY * HCX - TZ * HSX;
+        WZ := TY * HSX + TZ * HCX;
+        TX := WX * HCY + WZ * HSY;
+        TY := WY;
+        TZ := -WX * HSY + WZ * HCY;
+        WX := TX * HCZ - TY * HSZ;
+        WY := TX * HSZ + TY * HCZ;
+        TX := WX + OX;
+        TY := WY + OY;
+        TZ := TZ + OZ;
+        P^.PX := TX;
+        P^.PY := TY;
+        P^.PZ := TZ;
+        P^.TX := TX;
+        P^.TY := TY;
+        P^.TZ := TZ;
+        { Tint: a set TintColor wins with the $FE marker the holo shader
+          detects; otherwise the mesh's own sampled colour applies, and a
+          white (= untinted source) point falls back to the accent colour. }
+        if Cardinal(FAttachments[AttIdx].TintColor) <> $00000000 then
+          P^.Color := (Cardinal(FAttachments[AttIdx].TintColor) and $00FFFFFF) or $FE000000
+        else if FAttachments[AttIdx].MeshResult.Points[I].Color <> $FFFFFFFF then
+          P^.Color := FAttachments[AttIdx].MeshResult.Points[I].Color
+        else
+          P^.Color := (Cardinal(FAccentColor) and $00FFFFFF) or $FE000000;
+        P^.Flags := 1 or PARTICLE_FLAG_ATTACHMENT;
+        { Pack the attachment surface normal so rim light and solid-style
+          shading keep working on the piece. }
+        P^.Pad0 := Cardinal(ClampNormal16(FAttachments[AttIdx].MeshResult.Points[I].Normal.X)) or (Cardinal(ClampNormal16(FAttachments[AttIdx].MeshResult.Points[I].Normal.Y)) shl 16);
+        P^.Pad1 := Cardinal(ClampNormal16(FAttachments[AttIdx].MeshResult.Points[I].Normal.Z));
+        Inc(BudgetUsed);
+        Dec(ACap);
+      end;
+      FAttachments[AttIdx].Count := BudgetUsed - FAttachments[AttIdx].StartIdx;
+    end;
     FParticleCount := BudgetUsed;
   finally
     FDataLock.Leave;
@@ -8912,11 +9147,22 @@ end;
 
 procedure TSkChaos.UpdateTargetsFromMesh;
 var
-  I: Integer;
+  I, A, StopIdx: Integer;
   P: ^TParticleCPU;
 begin
   if (FParticleCount = 0) or (Length(FMeshResult.Points) = 0) then
     Exit;
+  { Mesh++ attachment slices live behind the outer cloud too: a playing
+    vertex-frame sequence must stop before the first emitted attachment -
+    writing further would smear outer frame data over the piece's
+    placement (its targets belong to UpdateAttachmentTargets, not to the
+    morph track). The marker exists only while the attachment actually
+    emitted particles (Count > 0), so disabled / empty entries never
+    shrink the morph range. }
+  StopIdx := Integer(FParticleCount);
+  for A := 0 to High(FAttachments) do
+    if (FAttachments[A].Enabled) and (FAttachments[A].Count > 0) and (FAttachments[A].StartIdx >= 0) and (FAttachments[A].StartIdx < StopIdx) then
+      StopIdx := FAttachments[A].StartIdx;
   FDataLock.Enter;
   try
     { The outer cloud and the custom inner core share FParticleCPU: the
@@ -8927,6 +9173,8 @@ begin
     for I := 0 to Integer(FParticleCount) - 1 do
     begin
       if (FInnerCoreCount > 0) and (I >= FInnerCoreStartIdx) then
+        Break;
+      if I >= StopIdx then
         Break;
       if I > High(FMeshResult.Points) then
         Break;
@@ -9522,6 +9770,7 @@ function TSkChaos.PrimsUsedText: string;
   end;
 
 var
+  I: Integer;
   Objects: Integer;
   Verts: Int64;
   Tris: Int64;
@@ -9548,6 +9797,16 @@ begin
     Inc(Objects);
     Inc(Verts, Length(FInnerMeshResult.Points));
   end;
+  { Mesh++ attachments join the readout: every ENABLED attachment counts
+    as one object and contributes its sampled point count, so the stats
+    line always mirrors what the cloud actually renders (disabled pieces
+    emit no particles and stay uncounted). }
+  for I := 0 to High(FAttachments) do
+    if FAttachments[I].Enabled and (Length(FAttachments[I].MeshResult.Points) > 0) then
+    begin
+      Inc(Objects);
+      Inc(Verts, Length(FAttachments[I].MeshResult.Points));
+    end;
   Tris := Verts * 2;
   Result := Format('Objects: %d | Verts: %s | Tris: %s | Particles: %s / %s', [Objects, CountK(Verts), CountK(Tris), CountK(FParticleCount), CountK(FParticleBudget)]);
 end;
@@ -9752,8 +10011,14 @@ begin
     rebuild paths still place the core correctly in those cases. }
   if (Length(FInnerMeshResult.Points) = 0) or (not FInnerCore) or (FInnerCoreCount <= 0) or (FInnerCoreStartIdx < 0) then
     Exit;
-  if FInnerCoreStartIdx + FInnerCoreCount > Length(FParticleCPU) then
+  if FInnerCoreStartIdx + FInnerCoreCount > Length(FParticleCPU) div SSBO_PARTICLE_SIZE then
     Exit;
+  if (FHeadRotX <> 0) or (FHeadRotY <> 0) or (FHeadRotZ <> 0) or
+     (FCoreRotX <> 0) or (FCoreRotY <> 0) or (FCoreRotZ <> 0) then
+  begin
+    UpdateRotatedTargets;
+    Exit;
+  end;
   FDataLock.Enter;
   try
     if FInnerCoreCount > Length(FInnerMeshResult.Points) then
@@ -9762,22 +10027,23 @@ begin
     begin
       J := FInnerCoreStartIdx + I;
       P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
-      P^.TX := FInnerMeshResult.Points[I].Position.X * FInnerCoreScale + FHeadCenter.X;
+      P^.TX := FInnerMeshResult.Points[I].Position.X * FInnerCoreScale + FHeadCenter.X + FInnerCoreOffsetX;
       P^.TY := FInnerMeshResult.Points[I].Position.Y * FInnerCoreScale + FHeadCenter.Y + FInnerCoreOffsetY;
-      P^.TZ := FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale + FHeadCenter.Z;
+      P^.TZ := FInnerMeshResult.Points[I].Position.Z * FInnerCoreScale + FHeadCenter.Z + FInnerCoreOffsetZ;
     end;
   finally
     FDataLock.Leave;
   end;
   UploadSSBO;
 end;
+
 {------------------------------------------------------------------------------
   Package D - 3D mesh rotation (live, no reload)
 ------------------------------------------------------------------------------}
 
 procedure TSkChaos.UpdateRotatedTargets;
 var
-  I, J: Integer;
+  I, J, A: Integer;
   P: ^TParticleCPU;
   RX, RY, RZ: Single;
   { Head euler trig (rotation around FHeadCenter) - shared by the outer
@@ -9785,8 +10051,11 @@ var
   HCX, HCY, HCZ, HSX, HSY, HSZ: Single;
   { Core euler trig (the brain's own spin around its placed centre). }
   CCX, CCY, CCZ, CSX, CSY, CSZ: Single;
+  { Attachment euler trig (each piece's own spin around its placed centre). }
+  ACX, ACY, ACZ, ASX, ASY, ASZ: Single;
   OX, OY, OZ, TX, TY, TZ, WX, WY, WZ: Single;
-  { The custom core's placed centre C0 = head centre + core offset Y. }
+  { The custom core's placed centre C0 = head centre + core offset
+    (all three axes); re-used per attachment for their own centres. }
   C0X, C0Y, C0Z: Single;
 begin
   { Live retarget of both rotation groups in one SSBO pass. The outer
@@ -9899,9 +10168,9 @@ begin
       turns. OX / OY / OZ still hold FHeadCenter from the outer loop. }
     if (FInnerCoreCount > 0) and (FInnerCoreStartIdx >= 0) and (FInnerCoreStartIdx + FInnerCoreCount <= Integer(FParticleCount)) then
     begin
-      C0X := FHeadCenter.X;
+      C0X := FHeadCenter.X + FInnerCoreOffsetX;
       C0Y := FHeadCenter.Y + FInnerCoreOffsetY;
-      C0Z := FHeadCenter.Z;
+      C0Z := FHeadCenter.Z + FInnerCoreOffsetZ;
       for I := 0 to FInnerCoreCount - 1 do
       begin
         if I > High(FInnerMeshResult.Points) then
@@ -9927,6 +10196,72 @@ begin
         { 3) Head euler around FHeadCenter (X -> Y -> Z) - identical
           math to the outer cloud, applied to the placed + self-rotated
           point. }
+        TX := TX - OX;
+        TY := TY - OY;
+        TZ := TZ - OZ;
+        WX := TX;
+        WY := TY * HCX - TZ * HSX;
+        WZ := TY * HSX + TZ * HCX;
+        TX := WX * HCY + WZ * HSY;
+        TY := WY;
+        TZ := -WX * HSY + WZ * HCY;
+        WX := TX * HCZ - TY * HSZ;
+        WY := TX * HSZ + TY * HCZ;
+        P^.TX := WX + OX;
+        P^.TY := WY + OY;
+        P^.TZ := TZ + OZ;
+      end;
+    end;
+    { Mesh++ attachment slices: the same stacked rotation as the core,
+      per attachment - the piece's own euler (RotX/Y/Z) around its placed
+      centre C0 = head centre + OffsetX/Y/Z, then the HEAD euler around
+      FHeadCenter carries it rigidly with the skull. Runs for every
+      attachment with an emitted slice, so turning the head swings the
+      sunglasses / horns / earrings along with the face. The head trig
+      (HC*) is already computed above; each attachment's own euler is
+      hoisted once before its point loop. }
+    for A := 0 to High(FAttachments) do
+    begin
+      if (FAttachments[A].Count <= 0) or (FAttachments[A].StartIdx < 0) or
+         (FAttachments[A].StartIdx + FAttachments[A].Count > Integer(FParticleCount)) then
+        Continue;
+      RX := DegToRad(FAttachments[A].RotX);
+      RY := DegToRad(FAttachments[A].RotY);
+      RZ := DegToRad(FAttachments[A].RotZ);
+      ACX := Cos(RX);
+      ASX := Sin(RX);
+      ACY := Cos(RY);
+      ASY := Sin(RY);
+      ACZ := Cos(RZ);
+      ASZ := Sin(RZ);
+      C0X := FHeadCenter.X + FAttachments[A].OffsetX;
+      C0Y := FHeadCenter.Y + FAttachments[A].OffsetY;
+      C0Z := FHeadCenter.Z + FAttachments[A].OffsetZ;
+      for I := 0 to FAttachments[A].Count - 1 do
+      begin
+        if I > High(FAttachments[A].MeshResult.Points) then
+          Break;
+        J := FAttachments[A].StartIdx + I;
+        P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
+        { 1) Scaled source point, still relative to the attachment origin. }
+        TX := FAttachments[A].MeshResult.Points[I].Position.X * FAttachments[A].Scale;
+        TY := FAttachments[A].MeshResult.Points[I].Position.Y * FAttachments[A].Scale;
+        TZ := FAttachments[A].MeshResult.Points[I].Position.Z * FAttachments[A].Scale;
+        { 2) Attachment's own euler around C0 (X -> Y -> Z). }
+        WX := TX;
+        WY := TY * ACX - TZ * ASX;
+        WZ := TY * ASX + TZ * ACX;
+        TX := WX * ACY + WZ * ASY;
+        TY := WY;
+        TZ := -WX * ASY + WZ * ACY;
+        WX := TX * ACZ - TY * ASZ;
+        WY := TX * ASZ + TY * ACZ;
+        TX := WX + C0X;
+        TY := WY + C0Y;
+        TZ := TZ + C0Z;
+        { 3) Head euler around FHeadCenter (X -> Y -> Z) - identical math
+          to the outer cloud and the core, applied to the placed +
+          self-rotated point. }
         TX := TX - OX;
         TY := TY - OY;
         TZ := TZ - OZ;
@@ -9977,6 +10312,30 @@ begin
     { Same instant path as SetInnerCoreScale: rewrite the core slice's
       targets instead of rebuilding the cloud and restarting the forming
       animation. }
+    UpdateInnerCoreTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetInnerCoreOffsetX(const Value: Single);
+begin
+  if FInnerCoreOffsetX <> Value then
+  begin
+    FInnerCoreOffsetX := EnsureRange(Value, -80.0, 80.0);
+    { X counterpart of the vertical offset: instant core-slice retarget
+      along the horizontal axis, no cloud rebuild, no forming restart. }
+    UpdateInnerCoreTargets;
+    NotifyActivity;
+  end;
+end;
+
+procedure TSkChaos.SetInnerCoreOffsetZ(const Value: Single);
+begin
+  if FInnerCoreOffsetZ <> Value then
+  begin
+    FInnerCoreOffsetZ := EnsureRange(Value, -80.0, 80.0);
+    { Z counterpart of the vertical offset: instant core-slice retarget
+      along the depth axis, no cloud rebuild, no forming restart. }
     UpdateInnerCoreTargets;
     NotifyActivity;
   end;
@@ -10055,8 +10414,12 @@ begin
       file (or when lowering) a plain rebuild re-samples the stored points. }
     if FInnerMeshFile <> '' then
       LoadInnerMeshFile(FInnerMeshFile)
-    else
-      RebuildTargetCloud;
+    else if FGLReady and (FSourceType <> srcDepthMap) and (Length(FMeshResult.Points) > 0) then
+    begin
+      BuildMeshTargets(FMeshResult.Points);
+      UploadSSBO;
+    end;
+
     NotifyActivity;
   end;
 end;
@@ -10071,11 +10434,11 @@ begin
   Opt.TargetRadius := Min(Width, Height) * 0.45;
   Opt.MaxParticles := Integer(FInnerCoreBudget);
   { Parse into a temp first so a corrupt or empty file cannot leave the
-    live inner layer half-swapped; the swap below is atomic. }
-  NewResult := TYutaniMeshLoader.LoadFromFile(AFileName, Opt);
-  { A genuinely new file gets a fresh all-default tint table (the previous
+new file gets a fresh all-default tint table (the previous
     GroupTag mapping is meaningless for it); a same-file retune keeps the
-    overrides so lobe colours survive reloads. }
+    overrides so lo    live inner layer half-swapped; the swap below is atomic. }
+  NewResult := TYutaniMeshLoader.LoadFromFile(AFileName, Opt);
+  { A genuinely be colours survive reloads. }
   if not SameText(AFileName, FInnerMeshFile) then
   begin
     SetLength(FInnerPartColors, Length(NewResult.MeshNames));
@@ -10089,8 +10452,17 @@ begin
     wins so a saved "off" state stays off while keeping the mesh loaded. }
   if not FLoadingPreset then
     FInnerCore := True;
-  RebuildTargetCloud;
+  if FGLReady and (FSourceType <> srcDepthMap) and (Length(FMeshResult.Points) > 0) then
+  begin
+    BuildMeshTargets(FMeshResult.Points);
+    if (FHeadRotX <> 0) or (FHeadRotY <> 0) or (FHeadRotZ <> 0) or
+       (FCoreRotX <> 0) or (FCoreRotY <> 0) or (FCoreRotZ <> 0) then
+      UpdateRotatedTargets
+    else
+      UploadSSBO;
+  end;
   NotifyActivity;
+
 
 end;
 
@@ -10154,6 +10526,293 @@ begin
   if (AIndex < 0) or (AIndex >= Length(FInnerPartColors)) then
     Exit($00000000);
   Result := FInnerPartColors[AIndex];
+end;
+
+{==============================================================================
+  Mesh++ attachment system (multi-mesh head accessories)
+==============================================================================}
+
+function TSkChaos.AttachmentCount: Integer;
+begin
+  Result := Length(FAttachments);
+end;
+
+function TSkChaos.GetAttachment(AIndex: Integer): TChaosAttachmentMesh;
+begin
+  { Plain record copy - the caller sees a snapshot, never a live reference,
+    so the panel can read one attachment's state without holding the data
+    lock. Out-of-range indexes return the all-default record. }
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit(Default(TChaosAttachmentMesh));
+  Result := FAttachments[AIndex];
+end;
+
+function TSkChaos.AddAttachmentMesh(const AFileName: string): Integer;
+var
+  Opt: TMeshLoadOptions;
+  Att: TChaosAttachmentMesh;
+begin
+  Result := -1;
+  if (AFileName = '') or not FileExists(AFileName) then
+    Exit;
+  { Same loader + radius rule the outer mesh and the custom core use, so
+    the attachment lands in the same control-sized world units and its
+    default scale of 0.50 reads as "half the head's size". }
+  Opt := TMeshLoadOptions.Default;
+  Opt.TargetRadius := Min(Width, Height) * 0.45;
+  Att := Default(TChaosAttachmentMesh);
+  Att.Name := ChangeFileExt(ExtractFileName(AFileName), '');
+  Att.FileName := AFileName;
+  Att.Enabled := True;
+  Att.Scale := 0.50;
+  Att.OffsetX := 0.0;
+  Att.OffsetY := 0.0;
+  Att.OffsetZ := 0.0;
+  Att.RotX := 0.0;
+  Att.RotY := 0.0;
+  Att.RotZ := 0.0;
+  Att.Budget := ATTACHMENT_DEFAULT_BUDGET;
+  Att.TintColor := $00000000;
+  Opt.MaxParticles := Integer(Att.Budget);
+  { A corrupt / unsupported file yields an empty point set (the loader
+    degrades silently like for the outer mesh): the entry still lands in
+    the list so the panel shows it and the user can remove it again. }
+  Att.MeshResult := TYutaniMeshLoader.LoadFromFile(AFileName, Opt);
+  Att.StartIdx := 0;
+  Att.Count := 0;
+  Result := Length(FAttachments);
+  SetLength(FAttachments, Result + 1);
+  FAttachments[Result] := Att;
+  RebuildTargetCloud;
+  NotifyActivity;
+end;
+
+procedure TSkChaos.RemoveAttachmentMesh(AIndex: Integer);
+var
+  I: Integer;
+begin
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  { Compact the list; the next BuildMeshTargets re-records every slice's
+    StartIdx / Count, so the following attachments shift cleanly. }
+  for I := AIndex to High(FAttachments) - 1 do
+    FAttachments[I] := FAttachments[I + 1];
+  SetLength(FAttachments, Length(FAttachments) - 1);
+  RebuildTargetCloud;
+  NotifyActivity;
+end;
+
+procedure TSkChaos.ClearAttachments;
+begin
+  SetLength(FAttachments, 0);
+  RebuildTargetCloud;
+  NotifyActivity;
+end;
+
+procedure TSkChaos.SetAttachmentEnabled(AIndex: Integer; AEnabled: Boolean);
+begin
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  if FAttachments[AIndex].Enabled = AEnabled then
+    Exit;
+  FAttachments[AIndex].Enabled := AEnabled;
+  if FGLReady and (FSourceType <> srcDepthMap) and (Length(FMeshResult.Points) > 0) then
+  begin
+    BuildMeshTargets(FMeshResult.Points);
+    UploadSSBO;
+  end;
+  NotifyActivity;
+end;
+
+
+procedure TSkChaos.SetAttachmentBudget(AIndex: Integer; ABudget: Cardinal);
+var
+  Opt: TMeshLoadOptions;
+begin
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  if FAttachments[AIndex].Budget = ABudget then
+    Exit;
+  FAttachments[AIndex].Budget := ABudget;
+  { The loader clips the stored points at MaxParticles on load, so
+    raising the budget needs a fresh parse of the same file; lowering
+    re-samples the stored points on the rebuild anyway. }
+  if FAttachments[AIndex].FileName <> '' then
+  begin
+    Opt := TMeshLoadOptions.Default;
+    Opt.TargetRadius := Min(Width, Height) * 0.45;
+    Opt.MaxParticles := Integer(ABudget);
+    FAttachments[AIndex].MeshResult := TYutaniMeshLoader.LoadFromFile(FAttachments[AIndex].FileName, Opt);
+  end;
+  if FGLReady and (FSourceType <> srcDepthMap) and (Length(FMeshResult.Points) > 0) then
+  begin
+    BuildMeshTargets(FMeshResult.Points);
+    UploadSSBO;
+  end;
+  NotifyActivity;
+end;
+
+
+procedure TSkChaos.SetAttachmentTransform(AIndex: Integer; AScale, AOffsetX, AOffsetY, AOffsetZ, ARotX, ARotY, ARotZ: Single);
+begin
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  FAttachments[AIndex].Scale := AScale;
+  FAttachments[AIndex].OffsetX := AOffsetX;
+  FAttachments[AIndex].OffsetY := AOffsetY;
+  FAttachments[AIndex].OffsetZ := AOffsetZ;
+  FAttachments[AIndex].RotX := EnsureRange(ARotX, -180.0, 180.0);
+  FAttachments[AIndex].RotY := EnsureRange(ARotY, -180.0, 180.0);
+  FAttachments[AIndex].RotZ := EnsureRange(ARotZ, -180.0, 180.0);
+  { Instant SSBO retarget of exactly this attachment's slice - no cloud
+    rebuild, no forming restart: the spring physics in the shader eases
+    the piece into the new placement while the rest of the avatar keeps
+    its pose. }
+  UpdateAttachmentTargets(AIndex);
+  NotifyActivity;
+end;
+
+procedure TSkChaos.SetAttachmentColor(AIndex: Integer; AColor: TAlphaColor);
+var
+  I, J: Integer;
+  Stored: Cardinal;
+  P: ^TParticleCPU;
+begin
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  FAttachments[AIndex].TintColor := AColor;
+  { Rewrite the slice's colours live, exactly like SetPartColor does for
+    the outer parts: $00000000 means "default" and re-derives every
+    particle's colour from the build path's fallback chain (the mesh's
+    own sampled colour, else the accent colour), any other value carries
+    the $FE alpha marker the holo shader detects. }
+  FDataLock.Enter;
+  try
+    if (FAttachments[AIndex].Count > 0) and (FAttachments[AIndex].StartIdx >= 0) and
+       (FAttachments[AIndex].StartIdx + FAttachments[AIndex].Count <= Length(FParticleCPU) div SSBO_PARTICLE_SIZE) then
+      for I := 0 to FAttachments[AIndex].Count - 1 do
+      begin
+        if I > High(FAttachments[AIndex].MeshResult.Points) then
+          Break;
+        J := FAttachments[AIndex].StartIdx + I;
+        if Cardinal(AColor) <> $00000000 then
+          Stored := (Cardinal(AColor) and $00FFFFFF) or $FE000000
+        else if FAttachments[AIndex].MeshResult.Points[I].Color <> $FFFFFFFF then
+          Stored := FAttachments[AIndex].MeshResult.Points[I].Color
+        else
+          Stored := (Cardinal(FAccentColor) and $00FFFFFF) or $FE000000;
+        P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
+        P^.Color := Stored;
+      end;
+  finally
+    FDataLock.Leave;
+  end;
+  UploadSSBO;
+  NotifyActivity;
+end;
+
+procedure TSkChaos.UpdateAttachmentTargets(AIndex: Integer);
+var
+  I, J: Integer;
+  P: ^TParticleCPU;
+  RX, RY, RZ: Single;
+  { Head euler trig (rotation around FHeadCenter). }
+  HCX, HCY, HCZ, HSX, HSY, HSZ: Single;
+  { The attachment's own euler trig around its placed centre. }
+  ACX, ACY, ACZ, ASX, ASY, ASZ: Single;
+  OX, OY, OZ, C0X, C0Y, C0Z: Single;
+  TX, TY, TZ, WX, WY, WZ: Single;
+begin
+  { Instant retarget of ONE attachment's slice (SetAttachmentTransform's
+    worker): rewrite the slice's TX/TY/TZ under the data lock, then flag
+    the SSBO for the render thread's deferred upload. The chain matches
+    BuildMeshTargets' emission exactly - scale, own euler around the
+    placed centre, head euler around FHeadCenter - so the piece lands
+    precisely where a fresh build would put it, just eased in by the
+    spring physics. Guards: empty point set, no emitted slice (disabled /
+    not built yet) or a stale marker out of the buffer range leave the
+    cloud untouched; the regular rebuild paths still place the piece
+    correctly in those cases. }
+  if (AIndex < 0) or (AIndex >= Length(FAttachments)) then
+    Exit;
+  if FGLReady and FAttachments[AIndex].Enabled and (FAttachments[AIndex].Count <= 0) and
+     (Length(FAttachments[AIndex].MeshResult.Points) > 0) and (Length(FMeshResult.Points) > 0) then
+    BuildMeshTargets(FMeshResult.Points);
+  if (Length(FAttachments[AIndex].MeshResult.Points) = 0) or (FAttachments[AIndex].Count <= 0) or (FAttachments[AIndex].StartIdx < 0) then
+    Exit;
+
+  if FAttachments[AIndex].StartIdx + FAttachments[AIndex].Count > Length(FParticleCPU) div SSBO_PARTICLE_SIZE then
+    Exit;
+  RX := DegToRad(FHeadRotX);
+  RY := DegToRad(FHeadRotY);
+  RZ := DegToRad(FHeadRotZ);
+  HCX := Cos(RX);
+  HSX := Sin(RX);
+  HCY := Cos(RY);
+  HSY := Sin(RY);
+  HCZ := Cos(RZ);
+  HSZ := Sin(RZ);
+  RX := DegToRad(FAttachments[AIndex].RotX);
+  RY := DegToRad(FAttachments[AIndex].RotY);
+  RZ := DegToRad(FAttachments[AIndex].RotZ);
+  ACX := Cos(RX);
+  ASX := Sin(RX);
+  ACY := Cos(RY);
+  ASY := Sin(RY);
+  ACZ := Cos(RZ);
+  ASZ := Sin(RZ);
+  OX := FHeadCenter.X;
+  OY := FHeadCenter.Y;
+  OZ := FHeadCenter.Z;
+  C0X := OX + FAttachments[AIndex].OffsetX;
+  C0Y := OY + FAttachments[AIndex].OffsetY;
+  C0Z := OZ + FAttachments[AIndex].OffsetZ;
+  FDataLock.Enter;
+  try
+    for I := 0 to FAttachments[AIndex].Count - 1 do
+    begin
+      if I > High(FAttachments[AIndex].MeshResult.Points) then
+        Break;
+      J := FAttachments[AIndex].StartIdx + I;
+      P := @FParticleCPU[J * SSBO_PARTICLE_SIZE];
+      { 1) Scaled source point, still relative to the attachment origin. }
+      TX := FAttachments[AIndex].MeshResult.Points[I].Position.X * FAttachments[AIndex].Scale;
+      TY := FAttachments[AIndex].MeshResult.Points[I].Position.Y * FAttachments[AIndex].Scale;
+      TZ := FAttachments[AIndex].MeshResult.Points[I].Position.Z * FAttachments[AIndex].Scale;
+      { 2) Attachment's own euler around C0 (X -> Y -> Z). }
+      WX := TX;
+      WY := TY * ACX - TZ * ASX;
+      WZ := TY * ASX + TZ * ACX;
+      TX := WX * ACY + WZ * ASY;
+      TY := WY;
+      TZ := -WX * ASY + WZ * ACY;
+      WX := TX * ACZ - TY * ASZ;
+      WY := TX * ASZ + TY * ACZ;
+      TX := WX + C0X;
+      TY := WY + C0Y;
+      TZ := TZ + C0Z;
+      { 3) Head euler around FHeadCenter (X -> Y -> Z) - identical math to
+        the outer cloud's rotation pass, applied to the placed +
+        self-rotated point. }
+      TX := TX - OX;
+      TY := TY - OY;
+      TZ := TZ - OZ;
+      WX := TX;
+      WY := TY * HCX - TZ * HSX;
+      WZ := TY * HSX + TZ * HCX;
+      TX := WX * HCY + WZ * HSY;
+      TY := WY;
+      TZ := -WX * HSY + WZ * HCY;
+      WX := TX * HCZ - TY * HSZ;
+      WY := TX * HSZ + TY * HCZ;
+      P^.TX := WX + OX;
+      P^.TY := WY + OY;
+      P^.TZ := TZ + OZ;
+    end;
+  finally
+    FDataLock.Leave;
+  end;
+  UploadSSBO;
 end;
 
 {$IFDEF MSWINDOWS}
@@ -10788,6 +11447,19 @@ if (W = Round(Width)) and (H = Round(Height)) and (W = FBufW) and (H = FBufH) th
     FActiveSequence := SavedSequence;
     if FInnerCore and  (FInnerMeshFile <> '') and (Length(FInnerMeshResult.Points) > 0) then
       LoadInnerMeshFile(FInnerMeshFile);
+
+    for var AttI := 0 to High(FAttachments) do
+      if (FAttachments[AttI].FileName <> '') and FileExists(FAttachments[AttI].FileName) then
+      begin
+        var AttOpt := TMeshLoadOptions.Default;
+        AttOpt.TargetRadius := Min(W, H) * 0.45;
+        AttOpt.MaxParticles := Integer(FAttachments[AttI].Budget);
+        FAttachments[AttI].MeshResult := TYutaniMeshLoader.LoadFromFile(FAttachments[AttI].FileName, AttOpt);
+      end;
+    if Length(FAttachments) > 0 then
+      BuildMeshTargets(FMeshResult.Points);
+
+
     if (FHeadRotX <> 0) or (FHeadRotY <> 0) or (FHeadRotZ <> 0) or
        (FCoreRotX <> 0) or (FCoreRotY <> 0) or (FCoreRotZ <> 0) then
       UpdateRotatedTargets;
@@ -10950,6 +11622,7 @@ procedure TSkChaos.SavePresetToFile(const AIniFile: string);
 var
   Ini: TMemIniFile;
   I: Integer;
+  Sec: string;
   HasPoints: TArray<Boolean>;
 
   procedure WriteColor(const ASec, AIdent: string; AColor: TAlphaColor);
@@ -10970,6 +11643,8 @@ begin
     Ini.WriteBool('Mesh', 'InnerCore', FInnerCore);
     Ini.WriteFloat('Mesh', 'InnerCoreScale', FInnerCoreScale);
     Ini.WriteFloat('Mesh', 'InnerCoreOffsetY', FInnerCoreOffsetY);
+    Ini.WriteFloat('Mesh', 'InnerCoreOffsetX', FInnerCoreOffsetX);
+    Ini.WriteFloat('Mesh', 'InnerCoreOffsetZ', FInnerCoreOffsetZ);
     Ini.WriteInteger('Mesh', 'InnerCoreBudget', Integer(FInnerCoreBudget));
     Ini.WriteInteger('Mesh', 'ParticleBudget', Integer(FParticleBudget));
     Ini.WriteString('Mesh', 'CustomEyePartName', FCustomEyePartName);
@@ -10981,6 +11656,27 @@ begin
     Ini.WriteFloat('Mesh', 'CoreRotX', FCoreRotX);
     Ini.WriteFloat('Mesh', 'CoreRotY', FCoreRotY);
     Ini.WriteFloat('Mesh', 'CoreRotZ', FCoreRotZ);
+    { Mesh++ attachments: the count under [Attachments] plus one section
+      per entry. FileName re-loads through the mesh loader on restore,
+      every placement / tint / budget knob round-trips so a fully tuned
+      accessory set survives preset switches. }
+    Ini.WriteInteger('Attachments', 'Count', Length(FAttachments));
+    for I := 0 to High(FAttachments) do
+    begin
+      Sec := 'Attachment_' + IntToStr(I);
+      Ini.WriteString(Sec, 'FileName', FAttachments[I].FileName);
+      Ini.WriteString(Sec, 'Name', FAttachments[I].Name);
+      Ini.WriteBool(Sec, 'Enabled', FAttachments[I].Enabled);
+      Ini.WriteFloat(Sec, 'Scale', FAttachments[I].Scale);
+      Ini.WriteFloat(Sec, 'OffsetX', FAttachments[I].OffsetX);
+      Ini.WriteFloat(Sec, 'OffsetY', FAttachments[I].OffsetY);
+      Ini.WriteFloat(Sec, 'OffsetZ', FAttachments[I].OffsetZ);
+      Ini.WriteFloat(Sec, 'RotX', FAttachments[I].RotX);
+      Ini.WriteFloat(Sec, 'RotY', FAttachments[I].RotY);
+      Ini.WriteFloat(Sec, 'RotZ', FAttachments[I].RotZ);
+      Ini.WriteInteger(Sec, 'Budget', Integer(FAttachments[I].Budget));
+      WriteColor(Sec, 'TintColor', FAttachments[I].TintColor);
+    end;
 
     Ini.WriteInteger('Style', 'HoloStyle', Ord(FHoloStyle));
     WriteColor('Style', 'FaceColor', FFaceColor);
@@ -11080,9 +11776,13 @@ function TSkChaos.LoadPresetFromFile(const AIniFile: string): Boolean;
 var
   Ini: TMemIniFile;
   MeshFile, InnerFile: string;
-  I: Integer;
+  Sec, AttFile: string;
+  I, AttCount, LoadedAtts: Integer;
   X, Y, W: Single;
   VisibilityChanged, MeshSwitched: Boolean;
+  HadAttachments: Boolean;
+  Att: TChaosAttachmentMesh;
+  Opt: TMeshLoadOptions;
 begin
   Result := False;
   if not FileExists(AIniFile) then
@@ -11132,6 +11832,11 @@ begin
         the procedural-core toggle. }
       InnerCoreScale := Ini.ReadFloat('Mesh', 'InnerCoreScale', FInnerCoreScale);
       InnerCoreOffsetY := Ini.ReadFloat('Mesh', 'InnerCoreOffsetY', FInnerCoreOffsetY);
+      { 3-axis placement: the X / Z keys default to the live value (0.0)
+        so presets written before the third axis existed keep their
+        horizontal / depth centring. }
+      InnerCoreOffsetX := Ini.ReadFloat('Mesh', 'InnerCoreOffsetX', FInnerCoreOffsetX);
+      InnerCoreOffsetZ := Ini.ReadFloat('Mesh', 'InnerCoreOffsetZ', FInnerCoreOffsetZ);
       if (InnerFile <> '') and FileExists(InnerFile) then
         LoadInnerMeshFile(InnerFile)
       else
@@ -11148,6 +11853,58 @@ begin
       CoreRotX := Ini.ReadFloat('Mesh', 'CoreRotX', FCoreRotX);
       CoreRotY := Ini.ReadFloat('Mesh', 'CoreRotY', FCoreRotY);
       CoreRotZ := Ini.ReadFloat('Mesh', 'CoreRotZ', FCoreRotZ);
+
+      { Mesh++ attachments: the [Attachments] count defines the list, then
+        every [Attachment_i] with an existing FileName reloads through the
+        mesh loader (same radius rule + stored budget) and restores its
+        full transform / tint / enabled state. Missing keys keep the
+        built-in defaults, sections whose file vanished are dropped, and
+        the cloud rebuilds ONCE afterwards (not per attachment) so the
+        forming animation restarts a single time. During the startup
+        restore the rebuild no-ops (no GL context yet) - the render
+        thread's first frame builds the whole cloud including the
+        attachments. }
+      HadAttachments := Length(FAttachments) > 0;
+      SetLength(FAttachments, 0);
+      AttCount := Ini.ReadInteger('Attachments', 'Count', 0);
+      LoadedAtts := 0;
+      if AttCount > 0 then
+      begin
+        SetLength(FAttachments, AttCount);
+        for I := 0 to AttCount - 1 do
+        begin
+          Sec := 'Attachment_' + IntToStr(I);
+          AttFile := Ini.ReadString(Sec, 'FileName', '');
+          if (AttFile = '') or not FileExists(AttFile) then
+            Continue;
+          Att := Default(TChaosAttachmentMesh);
+          Att.Name := Ini.ReadString(Sec, 'Name', ChangeFileExt(ExtractFileName(AttFile), ''));
+          Att.FileName := AttFile;
+          Att.Enabled := Ini.ReadBool(Sec, 'Enabled', True);
+          Att.Scale := Ini.ReadFloat(Sec, 'Scale', 0.50);
+          Att.OffsetX := Ini.ReadFloat(Sec, 'OffsetX', 0.0);
+          Att.OffsetY := Ini.ReadFloat(Sec, 'OffsetY', 0.0);
+          Att.OffsetZ := Ini.ReadFloat(Sec, 'OffsetZ', 0.0);
+          Att.RotX := Ini.ReadFloat(Sec, 'RotX', 0.0);
+          Att.RotY := Ini.ReadFloat(Sec, 'RotY', 0.0);
+          Att.RotZ := Ini.ReadFloat(Sec, 'RotZ', 0.0);
+          Att.Budget := Cardinal(Ini.ReadInteger(Sec, 'Budget', ATTACHMENT_DEFAULT_BUDGET));
+          Att.TintColor := TAlphaColor(StrToIntDef(Ini.ReadString(Sec, 'TintColor', '$00000000'), 0));
+          Opt := TMeshLoadOptions.Default;
+          Opt.TargetRadius := Min(Width, Height) * 0.45;
+          Opt.MaxParticles := Integer(Att.Budget);
+          Att.MeshResult := TYutaniMeshLoader.LoadFromFile(AttFile, Opt);
+          Att.StartIdx := 0;
+          Att.Count := 0;
+          FAttachments[LoadedAtts] := Att;
+          Inc(LoadedAtts);
+        end;
+        { Trim the slots a vanished file left behind so AttachmentCount
+          and the panel list stay in sync with what actually loaded. }
+        SetLength(FAttachments, LoadedAtts);
+      end;
+      if (LoadedAtts > 0) or HadAttachments then
+        RebuildTargetCloud;
 
       { Per-style appearance slots: each style keeps its own tuned look in
         [StylePreset_0]..[StylePreset_7]; a section missing from an older
